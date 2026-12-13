@@ -1,0 +1,284 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "path": "src/net/retry.py",
+      "content": "import time\n\nMAX_ATTEMPTS = 5\n\ndef retry_with_backoff(fn, attempts=MAX_ATTEMPTS):\n    for i in range(attempts):\n        try:\n            return fn()\n        except IOError:\n            time.sleep(0.1 * (2 ** i))\n    raise IOError('gave up')\n\ndef replay_events(log, sink):\n    for ev in log:\n        sink.send(ev)\n"
+    },
+    {
+      "path": "src/net/client.ts",
+      "content": "export class HttpClient {\n  resendRequest(id: string): Promise<void> {\n    return this.send(id);\n  }\n  send(id: string): Promise<void> { return Promise.resolve(); }\n}\n\nexport function computeChecksum(buf: Uint8Array): number {\n  let c = 0;\n  for (const b of buf) c = (c >>> 8) ^ b;\n  return c;\n}\n"
+    },
+    {
+      "path": "src/fw/flash.h",
+      "content": "#define FLASH_MAGIC 0x5AA5\nint flash_write_sector(int sector, const unsigned char *data, int len);\n"
+    },
+    {
+      "path": "src/fw/flash.c",
+      "content": "#include \"flash.h\"\n\nint flash_erase_sector(int sector) {\n    return 0;\n}\n\nint flash_write_sector(int sector, const unsigned char *data, int len) {\n    if (len <= 0) return -1;\n    return len;\n}\n"
+    },
+    {
+      "path": "app/Billing.php",
+      "content": "<?php\nnamespace App;\n\nclass InvoiceService {\n    public function issueInvoice($customer, $amount, $currency = 'RSD') {\n        return ['customer' => $customer, 'amount' => $amount, 'currency' => $currency];\n    }\n}\n"
+    },
+    {
+      "path": "docs/ARCH.md",
+      "content": "# Architecture\n\nThe uploader talks to the API through HttpClient. Firmware lives in src/fw.\n"
+    },
+    {
+      "path": "src/ui/theme.css",
+      "content": "body { color: #333; }\n"
+    }
+  ],
+  "memories": [
+    {
+      "days_ago": 20,
+      "kind": "decision",
+      "text": "Retry koristi eksponencijalni backoff sa najviše 5 pokušaja",
+      "rationale": "API vraća 429 pri naletu zahteva",
+      "alternatives": [
+        "fiksni interval od 1s"
+      ],
+      "paths": [
+        "src/net/retry.py"
+      ]
+    },
+    {
+      "days_ago": 15,
+      "kind": "decision",
+      "text": "Checksum je CRC32, ne MD5",
+      "rationale": "brže na MCU i dovoljno za detekciju grešaka u prenosu",
+      "alternatives": [
+        "MD5",
+        "SHA-1"
+      ],
+      "paths": [
+        "src/net/client.ts"
+      ]
+    },
+    {
+      "days_ago": 25,
+      "kind": "decision",
+      "text": "Fakture se izdaju samo u RSD",
+      "rationale": "početni zahtev knjigovodstva"
+    },
+    {
+      "days_ago": 5,
+      "kind": "decision",
+      "text": "Fakture se izdaju u RSD i EUR",
+      "rationale": "novi klijenti iz EU",
+      "supersedes_text": "Fakture se izdaju samo u RSD"
+    },
+    {
+      "days_ago": 10,
+      "kind": "failure_cause",
+      "text": "flash_write_sector pada jer sektor nije obrisan pre upisa",
+      "rationale": "erase mora prethoditi write-u",
+      "paths": [
+        "src/fw/flash.c"
+      ]
+    },
+    {
+      "days_ago": 9,
+      "kind": "attempt",
+      "text": "Probali smo DMA za upis u flash — nestabilno na 3.3V, vraćeno na polling"
+    },
+    {
+      "days_ago": 12,
+      "kind": "constraint",
+      "text": "Ne menjati FLASH_MAGIC 0x5AA5 jer ga bootloader proverava",
+      "paths": [
+        "src/fw/flash.h"
+      ]
+    },
+    {
+      "days_ago": 7,
+      "kind": "decision",
+      "text": "U grani other HttpClient prelazi na HTTP/2",
+      "worktree": "other"
+    }
+  ],
+  "events": [
+    {
+      "days_ago": 12,
+      "event": "UserPromptSubmit",
+      "payload": {
+        "session_id": "ev1",
+        "prompt": "dodaj CRC32 proveru u firmware upload"
+      }
+    },
+    {
+      "days_ago": 9,
+      "event": "PreToolUse",
+      "payload": {
+        "session_id": "ev1",
+        "tool_name": "Bash",
+        "tool_use_id": "f1",
+        "tool_input": {
+          "command": "make flash-test"
+        }
+      }
+    },
+    {
+      "days_ago": 9,
+      "event": "PostToolUseFailure",
+      "payload": {
+        "session_id": "ev1",
+        "tool_name": "Bash",
+        "tool_use_id": "f1",
+        "tool_input": {
+          "command": "make flash-test"
+        },
+        "error": "Exit code 2\nflash_write_sector: sector not erased"
+      }
+    },
+    {
+      "days_ago": 8,
+      "event": "PreToolUse",
+      "payload": {
+        "session_id": "ev1",
+        "tool_name": "Bash",
+        "tool_use_id": "f2",
+        "tool_input": {
+          "command": "make test"
+        }
+      }
+    },
+    {
+      "days_ago": 8,
+      "event": "PostToolUse",
+      "payload": {
+        "session_id": "ev1",
+        "tool_name": "Bash",
+        "tool_use_id": "f2",
+        "tool_input": {
+          "command": "make test"
+        },
+        "tool_response": {
+          "stdout": "12 passed",
+          "stderr": "",
+          "interrupted": false
+        }
+      }
+    }
+  ],
+  "questions": [
+    {
+      "kind": "exact_symbol",
+      "query": "retry_with_backoff",
+      "expect": "retry.py"
+    },
+    {
+      "kind": "exact_symbol",
+      "query": "replay_events",
+      "expect": "retry.py"
+    },
+    {
+      "kind": "exact_symbol",
+      "query": "resendRequest",
+      "expect": "client.ts"
+    },
+    {
+      "kind": "exact_symbol",
+      "query": "flash_write_sector",
+      "expect": "flash.c"
+    },
+    {
+      "kind": "exact_symbol",
+      "query": "issueInvoice",
+      "expect": "Billing.php"
+    },
+    {
+      "kind": "exact_symbol",
+      "query": "computeChecksum",
+      "expect": "client.ts"
+    },
+    {
+      "kind": "exact_symbol",
+      "query": "InvoiceService",
+      "expect": "Billing.php"
+    },
+    {
+      "kind": "hex",
+      "query": "0x5AA5",
+      "expect": "flash.h"
+    },
+    {
+      "kind": "why",
+      "query": "zašto koristimo CRC32 umesto MD5",
+      "expect": "brže na MCU"
+    },
+    {
+      "kind": "why",
+      "query": "zašto eksponencijalni backoff",
+      "expect": "429"
+    },
+    {
+      "kind": "where",
+      "query": "gde smo rešili ponovno slanje",
+      "expect": "retry.py"
+    },
+    {
+      "kind": "tried",
+      "query": "šta smo probali za upis u flash",
+      "expect": "DMA"
+    },
+    {
+      "kind": "why",
+      "query": "zašto pada flash_write_sector",
+      "expect": "nije obrisan"
+    },
+    {
+      "kind": "stale",
+      "query": "u kojoj valuti se izdaju fakture",
+      "expect": "RSD i EUR",
+      "stale": "samo u RSD"
+    },
+    {
+      "kind": "as_of",
+      "query": "valuta fakture",
+      "expect": "samo u RSD",
+      "as_of_days_ago": 10
+    },
+    {
+      "kind": "event",
+      "query": "sector not erased",
+      "expect": "make flash-test"
+    },
+    {
+      "kind": "constraint",
+      "query": "smem li da promenim FLASH_MAGIC",
+      "expect": "bootloader"
+    },
+    {
+      "kind": "worktree",
+      "query": "gde je HttpClient",
+      "expect": "client.ts"
+    },
+    {
+      "kind": "english",
+      "query": "checksum algorithm decision",
+      "expect": "CRC32"
+    },
+    {
+      "kind": "english",
+      "query": "where do we resend requests",
+      "expect": "client.ts"
+    }
+  ],
+  "handoff_expect": {
+    "open": [
+      "make flash-test",
+      "FAILED"
+    ],
+    "changed": [
+      "implementation now differs: src/net/retry.py"
+    ]
+  },
+  "post_changes": [
+    {
+      "path": "src/net/retry.py",
+      "content": "import time\n\nMAX_ATTEMPTS = 3\n\ndef retry_with_backoff(fn, attempts=MAX_ATTEMPTS):\n    for i in range(attempts):\n        try:\n            return fn()\n        except IOError:\n            time.sleep(1.0)\n    raise IOError('gave up')\n\ndef replay_events(log, sink):\n    for ev in log:\n        sink.send(ev)\n"
+    }
+  ]
+}

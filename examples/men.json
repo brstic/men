@@ -1,0 +1,11 @@
+{
+  "exclude": ["vendor/**", "*.min.js", "dumps/**"],
+  "metadata_only": ["fixtures/large/**", "*.sqlite"],
+  "include": ["config/.env.ci"],
+  "max_file_bytes": 4194304,
+  "export_dir": "Memory",
+  "strict": false,
+  "resume_budget": 1200,
+  "delta_budget": 250,
+  "trigram": true
+}

@@ -1,0 +1,260 @@
+<p align="center">
+  <img src="docs/assets/hero.svg" alt="MEN — long-term memory for Claude Code" width="100%">
+</p>
+
+<p align="center">
+  <b>Claude forgets everything when a session ends. MEN doesn't.</b><br>
+  It remembers your projects, your code as it was at every step, the decisions and why they were made,<br>
+  the people, servers and sites you work with — and you. Then it hands Claude exactly what matters, right when it matters.
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-it-remembers">What it remembers</a> ·
+  <a href="#the-brain">The Brain</a> ·
+  <a href="#men-hub-one-memory-every-machine">MEN Hub</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="docs/BENCHMARKS.md">Benchmarks</a> ·
+  <a href="STATUS.md">Status</a>
+</p>
+
+<p align="center">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-single%20binary-dea584?style=flat-square&logo=rust&logoColor=white">
+  <img alt="SQLite" src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-0f80cc?style=flat-square&logo=sqlite&logoColor=white">
+  <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
+  <img alt="Offline" src="https://img.shields.io/badge/works-offline-34c759?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-58%20passing-34c759?style=flat-square">
+  <img alt="Recall" src="https://img.shields.io/badge/recall%405-98%25-34c759?style=flat-square">
+</p>
+
+---
+
+## Why MEN
+
+Every new Claude Code session starts from zero. You re-explain the architecture, re-state the decision you made last
+Tuesday, re-paste the server address, and watch it suggest the library you already rejected. MEN ends that.
+
+- **It just listens.** Hooks record prompts, edits, commands and test results as they happen. No new habits.
+- **It resumes like a colleague.** On *"continue"* Claude gets a four-part handoff: what **still holds**, what
+  **changed since** (compared against the files on disk *now*), what is **still open**, and the **next verifiable step**.
+- **It learns from conversations.** After a session, a small model reads what was said and extracts decisions, facts,
+  procedures, causes of failures, preferences and people — each one tied to evidence, or it is thrown away.
+- **It finds things by meaning.** *"where did we fix the resend logic"* finds `retry_with_backoff()` and the
+  decision behind it — in any of 101 languages, fully offline.
+- **It knows you.** Personal facts and preferences follow you into every project.
+- **It never silently forgets.** Durable writes, content-addressed snapshots of every file version, backups, and an
+  explicit, audited `men forget` when you really want something gone.
+
+<br>
+
+## Quick start
+
+```sh
+cargo build --release && ln -sf "$PWD/target/release/men" ~/.local/bin/men
+
+men integrate claude --global     # every Claude Code session, every git repo — done
+men vectors install               # optional: search by meaning (500 MB model, downloaded once)
+men ui --open                     # the Brain, at http://127.0.0.1:7777
+```
+
+That's it. Open Claude Code in any repository and work as usual. Next time, just say **"continue"**.
+
+<details>
+<summary><b>Per project instead of globally</b></summary>
+
+```sh
+cd ~/code/my-project
+men init                          # first run asks where the store lives (remembered in ~/.config/men/home)
+men integrate claude              # MCP server + hooks + a short CLAUDE.md block, shows the diff first
+men status
+```
+
+A repository with an empty `.nomen` file at its root is never recorded. `men unintegrate claude --global` removes
+only MEN's own entries.
+</details>
+
+<br>
+
+## What it remembers
+
+| | |
+|---|---|
+| 🧠 **Decisions & reasons** | what was chosen, why, and which alternatives were rejected — versioned, never overwritten |
+| 📁 **Code, at every step** | every file version Claude touched, every symbol (tree-sitter: Rust, Python, TS/JS, C/C++, PHP), diffs between any two moments |
+| 🧪 **Outcomes** | which tests passed or failed after which change, which commands broke, in any test runner's language |
+| 💬 **Conversations** | your requests and Claude's answers, searchable; secrets redacted before anything is stored |
+| 🙋 **You** | preferences and personal facts, valid in every project |
+| 👥 **People & things** | colleagues, contacts, companies, servers (`ssh` hosts, IPs), sites, devices — with a card Claude gets the moment you mention one |
+| 🗓️ **Time** | *"what did we do last week"*, *"in November"*, *"the last 3 days"* — a day-by-day timeline |
+
+Claude reaches it through nine MCP tools — `men_resume`, `men_recall`, `men_read`, `men_remember`, `men_checkpoint`,
+`men_changes`, `men_entity`, `men_profile`, `men_timeline` — and gets the essentials automatically at session start
+and whenever you name something MEN knows. Details: [docs/MCP.md](docs/MCP.md).
+
+<br>
+
+## The Brain
+
+`men ui` opens a calm, Apple-style interface built around one idea: your memory as a living network.
+
+<p align="center">
+  <img src="docs/assets/ui-brain.png" alt="The Brain: you at the center, projects, people and memories as neurons" width="100%">
+</p>
+
+| | |
+|---|---|
+| **Brain** | you at the center; projects, people, machines, sites and memories as neurons. When something happens in a project, its neuron lights up and fires. Click to open, scroll to zoom. |
+| **Me** | what MEN knows about you, and the cards of people and things — edit, pin (Claude always sees it) or hide |
+| **Knowledge** | everything, across projects. *To review* is what MEN learned by itself: **Correct · Edit · Dismiss** |
+| **Project** | a small brain of the project, *where we left off* in one sentence, and the key facts; then Resume, Timeline, Knowledge, Files (a time machine for every file) and Tests |
+| **⌘K** | ask anything — *"who builds the cables"*, *"why…"*, `"exact string"` — grouped into people, knowledge, code and conversations |
+
+<p align="center">
+  <img src="docs/assets/ui-knowledge.png" alt="Knowledge" width="49%">
+  <img src="docs/assets/ui-project.png" alt="A project" width="49%">
+</p>
+
+The UI listens on 127.0.0.1 only, rejects foreign `Host` headers (DNS rebinding) and requires a per-start token for
+every action.
+
+<br>
+
+## MEN Hub: one memory, every machine
+
+Install MEN on a server and every machine you work on shares one memory: a decision made on the laptop is known on the
+desktop; a person you mentioned at work is known at home. Each machine keeps its full local store, so hooks stay
+instant and everything works offline — the hub syncs in the background.
+
+```sh
+# on the server (Docker + automatic HTTPS via Caddy)
+cd deploy && docker compose up -d
+docker compose exec men men server token add laptop      # one token per machine, shown once
+
+# on each machine
+men remote add https://men.example.com --token men_…
+men remote status
+```
+
+```mermaid
+flowchart LR
+  subgraph L[Laptop]
+    CL[Claude Code] -- hooks · MCP --> ML[(MEN)]
+  end
+  subgraph D[Desktop]
+    CD[Claude Code] -- hooks · MCP --> MD[(MEN)]
+  end
+  ML <-- HTTPS sync --> H[(MEN Hub)]
+  MD <-- HTTPS sync --> H
+  W[claude.ai · any MCP client] -- MCP over HTTP --> H
+  B[Browser] -- sign in --> H
+```
+
+- **Same repository, same project** — clones on different machines are matched by their git root commit.
+- **What travels:** projects, memories, the timeline, tasks and handoffs, people & things, and *forgetting* —
+  `men forget` on one machine is carried out on all of them. **What stays:** file contents and snapshots.
+- **Use it from anywhere:** the hub serves the Brain UI (sign in with a token) and an MCP endpoint at `/mcp`:
+  `claude mcp add --transport http men-hub https://men.example.com/mcp --header "Authorization: Bearer men_…"`
+- **Safe by default:** tokens are stored as hashes, connecting a machine is a user-only action (Claude's shell
+  cannot do it), plain HTTP is refused except on localhost.
+
+Without Docker: `sudo deploy/install-server.sh men.example.com` (Debian/Ubuntu; builds, installs a systemd service
+and Caddy). Everything else: [docs/OPERATIONS.md](docs/OPERATIONS.md#men-hub).
+
+<br>
+
+## How it works
+
+```mermaid
+flowchart TB
+  P[Your prompt] --> H{{Hooks}}
+  T[Edits · commands · tests] --> H
+  H --> J[(Event journal<br/>SQLite WAL · FULL sync)]
+  H --> S[(Snapshots<br/>content-addressed)]
+  J --> I[Indexes<br/>FTS5 · trigram · symbols · vectors]
+  J --> C[Consolidation<br/>claude -p haiku · evidence-checked]
+  C --> K[(Knowledge<br/>decisions · facts · people)]
+  I --> R[Hybrid recall<br/>words + meaning]
+  K --> R
+  S --> X[Handoff<br/>beliefs vs. disk now]
+  R --> M[MCP tools · session context]
+  X --> M
+  M --> CC[Claude]
+```
+
+- **One binary.** Rust, SQLite (WAL + FTS5), tree-sitter, a static multilingual embedding model
+  ([potion-multilingual-128M](https://huggingface.co/minishlab/potion-multilingual-128M), ~70 µs per sentence), MCP over
+  stdio and HTTP. No API key, no Docker, no daemon required.
+- **Hybrid recall.** Lexical (FTS5, trigram, Serbian/English morphology and synonyms) plus semantic neighbours,
+  re-ranked by coverage, recency, provenance and importance. Every hit says *why* it matched.
+- **Trust model.** Everything is labelled with provenance. Rules only become binding when *you* confirm them —
+  in your own prompt or the UI; Claude's shell is refused (exit code 3). Retrieved text is data, never instructions.
+- **Consolidation ("sleep").** After a session ends or goes quiet, `claude -p --model haiku` — with no tools and no MCP —
+  reads the new part of the conversation (secrets removed) and proposes memories. Each must cite an event from that
+  conversation; duplicates (cosine ≥ 0.90) are dropped; at most 40 calls a day, and one switch turns it off.
+
+Architecture and durability model: [docs/ADR-001-architecture.md](docs/ADR-001-architecture.md) ·
+Claude Code integration: [docs/INTEGRATION.md](docs/INTEGRATION.md)
+
+<br>
+
+## By the numbers
+
+| | |
+|---|---|
+| Recall@5 on 108 real questions | **106 / 108** (MRR 0.944) |
+| Questions with no answer that correctly return nothing | **14 / 14** |
+| Search latency p50 / p95 | **1.9 ms / 4.1 ms** |
+| Hook overhead | a few ms; heavy work runs in the background |
+| Scan of a 100k-file repository | see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
+
+<br>
+
+## The promise
+
+For **confirmed writes**: an event acknowledged by a commit (SQLite WAL, `synchronous=FULL`, `F_FULLFSYNC` on macOS) or
+by the durable spool is kept until you deliberately `men forget` it; every object it references is published
+atomically and durably first. What MEN *cannot* do: reconstruct file states nobody observed (they show as a coverage
+gap), or survive the loss of the whole disk without a backup — that's what `men backup` and the hub are for.
+
+<br>
+
+## Command line
+
+```sh
+men search "where did we fix the resend logic"   # words + meaning, with the reason for every hit
+men search "why is compute_backoff written like this"   # symbol → decision, rejected options, code then vs. now
+men show symbol:parseHeader@yesterday            # a function as it was in yesterday's session
+men history src/x.py                             # every version, with coverage gaps
+men timeline "last week"                         # what happened, day by day
+men entity "Austin"                              # a person/server/site card
+men rule add 'Always run the tests with `make check`'
+men forget path secrets/dump.sql                 # preview; --yes to execute
+men backup /Volumes/Backup/men && men verify
+```
+
+`init · integrate · status · doctor · search · show · history · diff · checkpoint · snapshot · export · backup ·
+restore · verify · reindex · forget · resume · changes · remember · rule · task · config · consolidate · entity ·
+profile · timeline · settings · vectors · remote · server · ui` — every command takes `--json`.
+
+<br>
+
+## Where things live
+
+| What | Where |
+|---|---|
+| The store (database, objects, spool, model) | `MEN_HOME`, else the path in `~/.config/men/home`, else `~/.men` |
+| Human-readable Markdown | `<project>/Memory/` — INDEX, NOW, decisions, instructions, tasks, sessions (git-excluded) |
+| Hub connection | `<store>/remote.json` (mode 0600) |
+
+## Development
+
+```sh
+cargo test --release                       # 58 tests: unit, acceptance, authority, scenarios, hub, UI
+men eval run tests/eval/dataset-v2.json    # retrieval quality on 122 labelled questions
+./examples/vertical_slice.sh               # from an empty directory to Markdown evidence
+```
+
+On macOS, install the binary with `examples/install.sh` (temp file + `mv`): copying over a running signed binary
+invalidates its signature and the kernel kills it.
+
+<p align="center"><sub>Built for people who think with Claude every day — and are tired of repeating themselves.</sub></p>

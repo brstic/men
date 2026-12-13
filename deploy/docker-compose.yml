@@ -1,0 +1,20 @@
+# MEN Hub behind Caddy with automatic HTTPS.
+#   1. point a DNS name at this server and put it in Caddyfile (men.example.com)
+#   2. docker compose up -d
+#   3. docker compose exec men men server token add laptop     → a token for each machine
+#   4. (optional) docker compose exec men men vectors install   → search by meaning, not only by words
+services:
+  men:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    restart: unless-stopped
+    volumes: [ "men-data:/data" ]
+    expose: [ "7777" ]
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: [ "80:80", "443:443" ]
+    volumes: [ "./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data" ]
+    depends_on: [ men ]
+volumes:
+  men-data: {}
+  caddy-data: {}

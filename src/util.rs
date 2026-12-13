@@ -1,0 +1,278 @@
+//! Shared helpers: time, ids, hashing, token budgets, crash points.
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn unix_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// Test hook: MEN_FAKE_NOW_MS overrides the clock (used by acceptance tests to simulate weeks).
+pub fn now_ms() -> i64 {
+    if let Ok(v) = std::env::var("MEN_FAKE_NOW_MS") {
+        if let Ok(n) = v.parse::<i64>() {
+            return n;
+        }
+    }
+    unix_ms()
+}
+
+fn days_to_civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn civil_to_days(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+pub fn iso(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (y, m, d) = days_to_civil(days);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+        ms.rem_euclid(1000)
+    )
+}
+
+/// Local wall-clock "YYYY-MM-DD HH:MM" for human CLI output (storage stays UTC).
+pub fn local_minute(ms: i64) -> String {
+    let t: libc::time_t = (ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
+/// Local UTC offset in ms (for grouping events by the user's calendar day).
+pub fn local_offset_ms(ms: i64) -> i64 {
+    let t: libc::time_t = (ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    tm.tm_gmtoff as i64 * 1000
+}
+
+pub fn now_iso() -> String {
+    iso(now_ms())
+}
+
+pub fn date_of(ms: i64) -> String {
+    iso(ms)[..10].to_string()
+}
+
+/// weekday 0=Monday
+pub fn weekday(ms: i64) -> i64 {
+    let days = ms.div_euclid(86_400_000);
+    (days + 3).rem_euclid(7)
+}
+
+/// Parse ISO timestamp (YYYY-MM-DD[THH:MM[:SS[.mmm]]][Z]) to ms.
+pub fn parse_iso(s: &str) -> Option<i64> {
+    let s = s.trim().trim_end_matches('Z');
+    let (date, time) = match s.split_once(['T', ' ']) {
+        Some((a, b)) => (a, Some(b)),
+        None => (s, None),
+    };
+    let mut it = date.split('-');
+    let y: i64 = it.next()?.parse().ok()?;
+    let m: u32 = it.next()?.parse().ok()?;
+    let d: u32 = it.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let mut ms = civil_to_days(y, m, d) * 86_400_000;
+    if let Some(t) = time {
+        let mut parts = t.split(':');
+        let h: i64 = parts.next()?.parse().ok()?;
+        let mi: i64 = parts.next().unwrap_or("0").parse().ok()?;
+        let sec: f64 = parts.next().unwrap_or("0").parse().ok()?;
+        ms += h * 3_600_000 + mi * 60_000 + (sec * 1000.0) as i64;
+    }
+    Some(ms)
+}
+
+/// Human time expressions used by `as_of`: ISO, "now", "yesterday"/"juče", "3d", "2w", "12h",
+/// "last tuesday"/"prošli utorak". Returns END of the referenced day for day-granular expressions.
+pub fn parse_when(s: &str) -> Option<i64> {
+    let now = now_ms();
+    let l = s.trim().to_lowercase();
+    let end_of_day = |ms: i64| ms.div_euclid(86_400_000) * 86_400_000 + 86_399_999;
+    if l == "now" || l == "sada" {
+        return Some(now);
+    }
+    if l == "yesterday" || l == "juče" || l == "juce" {
+        return Some(end_of_day(now - 86_400_000));
+    }
+    if l == "today" || l == "danas" {
+        return Some(end_of_day(now));
+    }
+    if let Some(n) = l.strip_suffix('d').and_then(|x| x.parse::<i64>().ok()) {
+        return Some(now - n * 86_400_000);
+    }
+    if let Some(n) = l.strip_suffix('w').and_then(|x| x.parse::<i64>().ok()) {
+        return Some(now - n * 7 * 86_400_000);
+    }
+    if let Some(n) = l.strip_suffix('h').and_then(|x| x.parse::<i64>().ok()) {
+        return Some(now - n * 3_600_000);
+    }
+    let days = [
+        ("monday", "ponedeljak"),
+        ("tuesday", "utorak"),
+        ("wednesday", "sreda"),
+        ("thursday", "četvrtak"),
+        ("friday", "petak"),
+        ("saturday", "subota"),
+        ("sunday", "nedelja"),
+    ];
+    for (i, (en, sr)) in days.iter().enumerate() {
+        if l.contains(en) || l.contains(sr) || l.contains(&sr.replace('č', "c")) {
+            let today = weekday(now);
+            let mut back = (today - i as i64).rem_euclid(7);
+            if back == 0 {
+                back = 7; // "last tuesday" said on tuesday means a week ago
+            }
+            return Some(end_of_day(now - back * 86_400_000));
+        }
+    }
+    if l.len() == 10 {
+        return parse_iso(&l).map(end_of_day);
+    }
+    parse_iso(&l)
+}
+
+const B32: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+pub fn rand_u64() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("getrandom");
+    u64::from_le_bytes(b)
+}
+
+/// Sortable id: PREFIX-<10 chars time><6 chars random>
+pub fn new_id(prefix: &str) -> String {
+    let t = unix_ms() as u64;
+    let r = rand_u64();
+    let mut s = String::with_capacity(prefix.len() + 17);
+    s.push_str(prefix);
+    s.push('-');
+    for i in (0..10).rev() {
+        s.push(B32[((t >> (i * 5)) & 31) as usize] as char);
+    }
+    for i in 0..6 {
+        s.push(B32[((r >> (i * 5)) & 31) as usize] as char);
+    }
+    s
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+/// Conservative token estimate for mixed code / Serbian / English text.
+/// Real tokenizers average ~3.5–4 bytes/token for English and less for code with symbols
+/// or for UTF-8 diacritics; we use 3.0 bytes/token so we overestimate (safe side).
+pub const TOKEN_ESTIMATE_ERROR: &str = "estimate: 1 token ≈ 3 bytes (conservative, typical error −10…−35%)";
+pub fn est_tokens(s: &str) -> usize {
+    s.len().div_ceil(3)
+}
+
+/// Truncate to at most `max` bytes at a char boundary.
+pub fn trunc(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+pub fn one_line(s: &str, max: usize) -> String {
+    let joined: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    trunc(&joined, max)
+}
+
+/// Named crash points for fault-injection tests: MEN_CRASH_AT=<name> aborts the process there.
+pub fn crash_point(name: &str) {
+    if let Ok(v) = std::env::var("MEN_CRASH_AT") {
+        if v == name {
+            eprintln!("men: injected crash at {name}");
+            std::process::abort();
+        }
+    }
+}
+
+/// Most informative line of a failure output (assertion / error line), for short summaries.
+pub fn salient_error(e: &str) -> String {
+    let lines: Vec<&str> = e.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.chars().all(|c| c == '-' || c == '=')).collect();
+    let find = |keys: &[&str]| lines.iter().rev().find(|l| {
+        let x = l.to_lowercase();
+        keys.iter().any(|k| x.contains(k)) && !x.starts_with("ran ")
+    });
+    let pick = find(&["error:", "assertionerror", "assert", "panicked", "exception", "expected"])
+        .or_else(|| find(&["error", "fail", "not found", "denied"]))
+        .or(lines.last())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    one_line(&pick, 160)
+}
+
+/// Text that arrives in the user role but was not typed by the user (compaction summaries,
+/// harness notifications, slash-command wrappers). Never a "user request".
+pub fn is_synthetic_prompt(t: &str) -> bool {
+    let t = t.trim_start();
+    t.starts_with("This session is being continued from a previous conversation")
+        || t.starts_with('<')
+        || t.starts_with("[Request interrupted")
+        || t.starts_with("Caveat: The messages below")
+        || t.starts_with("[SYSTEM NOTIFICATION")
+        || t.starts_with("Another Claude session sent a message")
+        || t.starts_with("A session-scoped Stop hook is now active")
+        || t.starts_with("[Image:")
+        || t.contains("<cross-session-message")
+}
+
+pub fn json_str(v: &serde_json::Value, k: &str) -> Option<String> {
+    v.get(k).and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn iso_roundtrip() {
+        let ms = 1_764_400_000_123;
+        assert_eq!(parse_iso(&iso(ms)), Some(ms));
+        assert_eq!(&iso(0)[..10], "1970-01-01");
+    }
+    #[test]
+    fn ids_sort() {
+        let a = new_id("E");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = new_id("E");
+        assert!(a < b);
+    }
+}

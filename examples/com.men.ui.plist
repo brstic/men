@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.men.ui</string>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>cd /Volumes/WORK/MEN &amp;&amp; exec /Volumes/WORK/MEN/bin/men ui --port 7777 2&gt;&gt;/Volumes/WORK/MEN/ui.log</string></array>
+<key>EnvironmentVariables</key><dict><key>MEN_HOME</key><string>/Volumes/WORK/MEN/data</string></dict>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>
+</dict></plist>

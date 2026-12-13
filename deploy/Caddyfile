@@ -1,0 +1,8 @@
+# Replace with your domain. Caddy gets and renews the certificate by itself.
+men.example.com {
+	encode zstd gzip
+	reverse_proxy men:7777 {
+		# server-sent events for the live UI
+		flush_interval -1
+	}
+}

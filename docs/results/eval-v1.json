@@ -1,0 +1,454 @@
+{
+  "dataset_version": 1,
+  "lexicon_version": 2,
+  "questions": 20,
+  "positive_questions": 20,
+  "recall_at_5": {
+    "men_lexical": "20/20",
+    "plain_fts_baseline": "19/20"
+  },
+  "recall_at_1": {
+    "men_lexical": "17/20",
+    "plain_fts_baseline": "15/20"
+  },
+  "mrr": {
+    "men_lexical": 0.925,
+    "plain_fts_baseline": 0.825
+  },
+  "per_kind": {
+    "as_of": {
+      "n": 1,
+      "men": {
+        "recall_at_1": "0/1",
+        "recall_at_5": "1/1",
+        "mrr": 0.5
+      },
+      "baseline": {
+        "recall_at_1": "1/1",
+        "recall_at_5": "1/1",
+        "mrr": 1.0
+      }
+    },
+    "constraint": {
+      "n": 1,
+      "men": {
+        "recall_at_1": "1/1",
+        "recall_at_5": "1/1",
+        "mrr": 1.0
+      },
+      "baseline": {
+        "recall_at_1": "1/1",
+        "recall_at_5": "1/1",
+        "mrr": 1.0
+      }
+    },
+    "english": {
+      "n": 2,
+      "men": {
+        "recall_at_1": "1/2",
+        "recall_at_5": "2/2",
+        "mrr": 0.75
+      },
+      "baseline": {
+        "recall_at_1": "2/2",
+        "recall_at_5": "2/2",
+        "mrr": 1.0
+      }
+    },
+    "event": {
+      "n": 1,
+      "men": {
+        "recall_at_1": "1/1",
+        "recall_at_5": "1/1",
+        "mrr": 1.0
+      },
+      "baseline": {
+        "recall_at_1": "1/1",
+        "recall_at_5": "1/1",
+        "mrr": 1.0
+      }
+    },
+    "exact_symbol": {
+      "n": 7,
+      "men": {
+        "recall_at_1": "7/7",
+        "recall_at_5": "7/7",
+        "mrr": 1.0
+      },
+      "baseline": {
+        "recall_at_1": "6/7",
+        "recall_at_5": "7/7",
+        "mrr": 0.893
+      }
+    },
+    "hex": {
+      "n": 1,
+      "men": {
+        "recall_at_1": "1/1",
+        "recall_at_5": "1/1",
+        "mrr": 1.0
+      },
+      "baseline": {
+        "recall_at_1": "0/1",
+        "recall_at_5": "1/1",
+        "mrr": 0.5
+      }
+    },
+    "stale": {
+      "n": 1,
+      "men": {
+        "recall_at_1": "0/1",
+        "recall_at_5": "1/1",
+        "mrr": 0.5
+      },
+      "baseline": {
+        "recall_at_1": "0/1",
+        "recall_at_5": "1/1",
+        "mrr": 0.5
+      }
+    },
+    "tried": {
+      "n": 1,
+      "men": {
+        "recall_at_1": "1/1",
+        "recall_at_5": "1/1",
+        "mrr": 1.0
+      },
+      "baseline": {
+        "recall_at_1": "1/1",
+        "recall_at_5": "1/1",
+        "mrr": 1.0
+      }
+    },
+    "where": {
+      "n": 1,
+      "men": {
+        "recall_at_1": "1/1",
+        "recall_at_5": "1/1",
+        "mrr": 1.0
+      },
+      "baseline": {
+        "recall_at_1": "0/1",
+        "recall_at_5": "0/1",
+        "mrr": 0.0
+      }
+    },
+    "why": {
+      "n": 3,
+      "men": {
+        "recall_at_1": "3/3",
+        "recall_at_5": "3/3",
+        "mrr": 1.0
+      },
+      "baseline": {
+        "recall_at_1": "3/3",
+        "recall_at_5": "3/3",
+        "mrr": 1.0
+      }
+    },
+    "worktree": {
+      "n": 1,
+      "men": {
+        "recall_at_1": "1/1",
+        "recall_at_5": "1/1",
+        "mrr": 1.0
+      },
+      "baseline": {
+        "recall_at_1": "0/1",
+        "recall_at_5": "1/1",
+        "mrr": 0.25
+      }
+    }
+  },
+  "negatives": {
+    "n": 0,
+    "confident_score_threshold": 5.0,
+    "men_false_positives": 0,
+    "men_correct": "0/0",
+    "max_score_on_negatives": 0.0,
+    "min_correct_answer_score_on_positives": 2.375,
+    "correct_answers_below_threshold": 4,
+    "baseline_false_positives": 0,
+    "baseline_correct": "0/0",
+    "note": "MEN: lažno pozitivan = bar jedan rezultat sa score >= praga; baseline nema kalibrisan skor pa je svaki vraćen red lažno pozitivan"
+  },
+  "exact_symbol_first_result": "7/7",
+  "stale_fact_shown_as_active": 0,
+  "stale_ranked_above_current": {
+    "n": 1,
+    "men_lexical": 0,
+    "plain_fts_baseline": 1
+  },
+  "wrong_worktree_ranked_above_answer": 0,
+  "wrong_worktree": {
+    "n": 1,
+    "men_lexical": 0,
+    "plain_fts_baseline": 0
+  },
+  "recall_latency_ms": {
+    "n": 20,
+    "p50": 0.45,
+    "p95": 0.94,
+    "p99": 1.54,
+    "max": 1.54
+  },
+  "context_tokens_used": {
+    "n": 20,
+    "p50": 265.0,
+    "p95": 652.0,
+    "p99": 679.0,
+    "max": 679.0
+  },
+  "semantic_mode": "nije instaliran (izmeren samo leksički režim)",
+  "handoff": {
+    "open_items_carried": "2/2",
+    "changes_detected": "1/1",
+    "evidence_ids_valid": "3/3",
+    "tokens": 654
+  },
+  "rows": [
+    {
+      "query": "retry_with_backoff",
+      "kind": "exact_symbol",
+      "expect": "retry.py",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 10.0,
+      "top": [
+        "10.0 [symbol:function] retry_with_backoff (src/net/retry.py:5-11)"
+      ]
+    },
+    {
+      "query": "replay_events",
+      "kind": "exact_symbol",
+      "expect": "retry.py",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 10.0,
+      "top": [
+        "10.0 [symbol:function] replay_events (src/net/retry.py:13-15)"
+      ]
+    },
+    {
+      "query": "resendRequest",
+      "kind": "exact_symbol",
+      "expect": "client.ts",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 10.0,
+      "top": [
+        "10.0 [symbol:method] HttpClient.resendRequest (src/net/client.ts:2-4)"
+      ]
+    },
+    {
+      "query": "flash_write_sector",
+      "kind": "exact_symbol",
+      "expect": "flash.c",
+      "rank": 1,
+      "baseline_rank": 4,
+      "answer_score": 10.0,
+      "top": [
+        "10.0 [symbol:function] flash_write_sector (src/fw/flash.c:7-10)",
+        "5.1 [code] src/fw/flash.h:2",
+        "4.0 [memory:failure_cause] flash_write_sector pada jer sektor nije obrisan pre upisa"
+      ]
+    },
+    {
+      "query": "issueInvoice",
+      "kind": "exact_symbol",
+      "expect": "Billing.php",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 10.0,
+      "top": [
+        "10.0 [symbol:method] InvoiceService\\issueInvoice (app/Billing.php:5-7)"
+      ]
+    },
+    {
+      "query": "computeChecksum",
+      "kind": "exact_symbol",
+      "expect": "client.ts",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 10.0,
+      "top": [
+        "10.0 [symbol:function] computeChecksum (src/net/client.ts:8-12)"
+      ]
+    },
+    {
+      "query": "InvoiceService",
+      "kind": "exact_symbol",
+      "expect": "Billing.php",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 10.0,
+      "top": [
+        "10.0 [symbol:class] InvoiceService (app/Billing.php:4-8)"
+      ]
+    },
+    {
+      "query": "0x5AA5",
+      "kind": "hex",
+      "expect": "flash.h",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 8.0,
+      "top": [
+        "8.0 [code] src/fw/flash.h:1",
+        "4.4 [memory:constraint] Ne menjati FLASH_MAGIC 0x5AA5 jer ga bootloader proverava"
+      ]
+    },
+    {
+      "query": "zašto koristimo CRC32 umesto MD5",
+      "kind": "why",
+      "expect": "brže na MCU",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 10.144,
+      "top": [
+        "10.1 [memory:decision] Checksum je CRC32, ne MD5",
+        "2.1 [event:user_prompt] dodaj CRC32 proveru u firmware upload"
+      ]
+    },
+    {
+      "query": "zašto eksponencijalni backoff",
+      "kind": "why",
+      "expect": "429",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 9.759,
+      "top": [
+        "9.8 [memory:decision] Retry koristi eksponencijalni backoff sa najviše 5 pokušaja",
+        "1.7 [symbol:function] retry_with_backoff (src/net/retry.py:5-11)"
+      ]
+    },
+    {
+      "query": "gde smo rešili ponovno slanje",
+      "kind": "where",
+      "expect": "retry.py",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 7.654,
+      "top": [
+        "7.7 [code] src/net/retry.py:5",
+        "7.5 [symbol:function] replay_events (src/net/retry.py:13-15)",
+        "7.5 [symbol:method] HttpClient.resendRequest (src/net/client.ts:2-4)"
+      ]
+    },
+    {
+      "query": "šta smo probali za upis u flash",
+      "kind": "tried",
+      "expect": "DMA",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 8.963,
+      "top": [
+        "9.0 [memory:attempt] Probali smo DMA za upis u flash — nestabilno na 3.3V, vraćeno na po…",
+        "8.0 [memory:failure_cause] flash_write_sector pada jer sektor nije obrisan pre upisa",
+        "2.4 [event:tool_fail] Bash FAIL: make flash-test Exit code 2 flash_write_sector: sector not …"
+      ]
+    },
+    {
+      "query": "zašto pada flash_write_sector",
+      "kind": "why",
+      "expect": "nije obrisan",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 9.769,
+      "top": [
+        "9.8 [memory:failure_cause] flash_write_sector pada jer sektor nije obrisan pre upisa",
+        "6.0 [event:tool_fail] Bash FAIL: make flash-test Exit code 2 flash_write_sector: sector not …",
+        "5.9 [symbol:function] flash_write_sector (src/fw/flash.c:7-10)"
+      ]
+    },
+    {
+      "query": "u kojoj valuti se izdaju fakture",
+      "kind": "stale",
+      "expect": "RSD i EUR",
+      "rank": 2,
+      "baseline_rank": 2,
+      "answer_score": 4.256,
+      "top": [
+        "5.4 [code] app/Billing.php:5",
+        "4.3 [memory:decision] Fakture se izdaju u RSD i EUR",
+        "1.6 [symbol:class] InvoiceService (app/Billing.php:4-8)"
+      ]
+    },
+    {
+      "query": "valuta fakture",
+      "kind": "as_of",
+      "expect": "samo u RSD",
+      "rank": 2,
+      "baseline_rank": 1,
+      "answer_score": 2.375,
+      "top": [
+        "8.0 [code] app/Billing.php:5",
+        "2.4 [memory:decision] Fakture se izdaju samo u RSD",
+        "2.2 [symbol:class] InvoiceService (app/Billing.php:4-8)"
+      ]
+    },
+    {
+      "query": "sector not erased",
+      "kind": "event",
+      "expect": "make flash-test",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 4.559,
+      "top": [
+        "4.6 [event:tool_fail] Bash FAIL: make flash-test Exit code 2 flash_write_sector: sector not …",
+        "2.9 [symbol:function] flash_erase_sector (src/fw/flash.c:3-5)",
+        "2.9 [symbol:function] flash_write_sector (src/fw/flash.c:7-10)"
+      ]
+    },
+    {
+      "query": "smem li da promenim FLASH_MAGIC",
+      "kind": "constraint",
+      "expect": "bootloader",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 9.153,
+      "top": [
+        "9.2 [memory:constraint] Ne menjati FLASH_MAGIC 0x5AA5 jer ga bootloader proverava",
+        "3.0 [code] src/fw/flash.h:1"
+      ]
+    },
+    {
+      "query": "gde je HttpClient",
+      "kind": "worktree",
+      "expect": "client.ts",
+      "rank": 1,
+      "baseline_rank": 4,
+      "answer_score": 12.0,
+      "top": [
+        "12.0 [symbol:class] HttpClient (src/net/client.ts:1-6)",
+        "5.6 [code] docs/ARCH.md:3",
+        "1.7 [memory:decision] U grani other HttpClient prelazi na HTTP/2"
+      ]
+    },
+    {
+      "query": "checksum algorithm decision",
+      "kind": "english",
+      "expect": "CRC32",
+      "rank": 2,
+      "baseline_rank": 1,
+      "answer_score": 3.463,
+      "top": [
+        "4.5 [symbol:function] computeChecksum (src/net/client.ts:8-12)",
+        "3.5 [memory:decision] Checksum je CRC32, ne MD5"
+      ]
+    },
+    {
+      "query": "where do we resend requests",
+      "kind": "english",
+      "expect": "client.ts",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 9.0,
+      "top": [
+        "9.0 [symbol:method] HttpClient.resendRequest (src/net/client.ts:2-4)",
+        "1.5 [memory:decision] Fakture se izdaju u RSD i EUR",
+        "1.1 [memory:decision] Retry koristi eksponencijalni backoff sa najviše 5 pokušaja"
+      ]
+    }
+  ]
+}

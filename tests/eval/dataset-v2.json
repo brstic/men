@@ -1,0 +1,1615 @@
+{
+ "version": 2,
+ "files": [
+  {
+   "path": "fw/boot/bootloader.h",
+   "content": "#ifndef BOOTLOADER_H\n#define BOOTLOADER_H\n#include <stdint.h>\n#define BOOT_MAGIC 0xB007C0DE\n#define BOOT_WAIT_MS 500\nint boot_verify_image(const uint8_t *img, uint32_t len);\nvoid boot_jump_to_app(uint32_t addr);\n#endif\n"
+  },
+  {
+   "path": "fw/boot/bootloader.c",
+   "content": "#include \"bootloader.h\"\n#include \"../util/crc32.h\"\n\n/* Image header starts with BOOT_MAGIC, followed by length and crc. */\nint boot_verify_image(const uint8_t *img, uint32_t len) {\n    const uint32_t *hdr = (const uint32_t *)img;\n    if (hdr[0] != BOOT_MAGIC) return -1;\n    if (hdr[1] != len) return -2;\n    return crc32_update(0, img + 12, len - 12) == hdr[2] ? 0 : -3;\n}\n\nvoid boot_jump_to_app(uint32_t addr) {\n    void (*entry)(void) = (void (*)(void))addr;\n    entry();\n}\n"
+  },
+  {
+   "path": "fw/flash/flash_drv.h",
+   "content": "#ifndef FLASH_DRV_H\n#define FLASH_DRV_H\n#include <stdint.h>\n#define FLASH_PAGE_SIZE 256\nint flash_erase_sector(int sector);\nint flash_write_page(uint32_t addr, const uint8_t *data, int len);\nint flash_read_page(uint32_t addr, uint8_t *out, int len);\n#endif\n"
+  },
+  {
+   "path": "fw/flash/flash_drv.c",
+   "content": "#include \"flash_drv.h\"\n#include \"../power/watchdog.h\"\n\n#define FLASH_KEY1 0x45670123\n#define FLASH_KEY2 0xCDEF89AB\n\nstatic void flash_unlock(void) {\n    FLASH->KEYR = FLASH_KEY1;\n    FLASH->KEYR = FLASH_KEY2;\n}\n\n/* Erasing a 128 KB sector takes up to 2 s; kick the watchdog while we wait. */\nint flash_erase_sector(int sector) {\n    flash_unlock();\n    FLASH->CR = (sector << 3) | 2;\n    while (FLASH->SR & 1) {\n        watchdog_kick();\n    }\n    return 0;\n}\n\nint flash_write_page(uint32_t addr, const uint8_t *data, int len) {\n    if (addr % FLASH_PAGE_SIZE) return -1; /* page not aligned */\n    for (int i = 0; i < len; i++) *(volatile uint8_t *)(addr + i) = data[i];\n    return len;\n}\n\nint flash_read_page(uint32_t addr, uint8_t *out, int len) {\n    for (int i = 0; i < len; i++) out[i] = *(const uint8_t *)(addr + i);\n    return len;\n}\n"
+  },
+  {
+   "path": "fw/tests/mocks/flash_mock.c",
+   "content": "#include \"../../flash/flash_drv.h\"\n#include <string.h>\n\n/* Host-side mock of the flash driver used by unit tests. */\nstatic uint8_t fake_flash[1 << 20];\n\nint flash_erase_sector(int sector) {\n    memset(fake_flash + sector * 4096, 0xFF, 4096);\n    return 0;\n}\n\nint flash_write_page(uint32_t addr, const uint8_t *data, int len) {\n    memcpy(fake_flash + addr, data, len);\n    return len;\n}\n"
+  },
+  {
+   "path": "fw/tests/test_flash_drv.c",
+   "content": "#include \"../flash/flash_drv.h\"\n#include \"unity.h\"\n\nvoid test_flash_erase_sector_returns_zero(void) {\n    TEST_ASSERT_EQUAL(0, flash_erase_sector(3));\n}\n\nvoid test_flash_write_page_rejects_unaligned(void) {\n    uint8_t buf[16] = {0};\n    TEST_ASSERT_EQUAL(-1, flash_write_page(0x1001, buf, 16));\n}\n"
+  },
+  {
+   "path": "fw/can/can_tp.c",
+   "content": "#include \"can_tp.h\"\n\n#define CAN_TP_FLOW_CTRL 0x30\n#define N_BS_TIMEOUT_MS 1000\n\n/* ISO-TP: single frames up to 7 bytes, otherwise first frame + consecutive frames. */\nint can_tp_send_frame(uint32_t id, const uint8_t *data, int len) {\n    if (len <= 7) return can_send_single(id, data, len);\n    return can_send_multi(id, data, len, N_BS_TIMEOUT_MS);\n}\n\nint can_tp_recv_frame(uint32_t id, uint8_t *out, int max) {\n    int n = can_wait(id, out, max, N_BS_TIMEOUT_MS);\n    if (n > 7) can_send_raw(id, (uint8_t[]){CAN_TP_FLOW_CTRL, 0, 0}, 3);\n    return n;\n}\n"
+  },
+  {
+   "path": "fw/can/can_filter.c",
+   "content": "#include \"can_filter.h\"\n\n#define CAN_ID_TESTER 0x7E0\n#define CAN_ID_ECU 0x7E8\n\n/* Accept only diagnostic responses from the engine ECU. */\nint can_filter_accept(uint32_t id) {\n    return id == CAN_ID_ECU || id == CAN_ID_TESTER;\n}\n\nvoid can_filter_set_bitrate(int kbit) {\n    CAN->BTR = bitrate_to_btr(kbit);\n}\n"
+  },
+  {
+   "path": "fw/uds/uds_session.c",
+   "content": "#include \"uds.h\"\n\n/* DiagnosticSessionControl 0x10, programmingSession 0x02 */\nint uds_enter_programming_session(void) {\n    uint8_t req[] = {0x10, 0x02};\n    return uds_request(req, 2);\n}\n\nstatic uint32_t seed_to_key(uint32_t seed) {\n    return ((seed << 5) | (seed >> 27)) ^ 0x5A3C9E71;\n}\n\nint uds_security_unlock(void) {\n    uint32_t seed = uds_request_seed();\n    return uds_send_key(seed_to_key(seed));\n}\n"
+  },
+  {
+   "path": "fw/uds/uds_transfer.c",
+   "content": "#include \"uds.h\"\n\nint uds_request_download(uint32_t addr, uint32_t size) {\n    uint8_t req[11] = {0x34, 0x00, 0x44};\n    put_be32(req + 3, addr);\n    put_be32(req + 7, size);\n    return uds_request(req, 11);\n}\n\nint uds_transfer_data(uint8_t seq, const uint8_t *block, int len) {\n    int rc = uds_request_block(0x36, seq, block, len);\n    if (rc == 0x78) {\n        log_info(\"NRC 0x78 response pending\");\n        rc = uds_wait_final();\n    }\n    return rc;\n}\n\nint uds_retry_transfer(uint8_t seq, const uint8_t *block, int len, int attempts) {\n    while (attempts-- > 0) {\n        if (uds_transfer_data(seq, block, len) == 0) return 0;\n    }\n    return -1;\n}\n\nint uds_transfer_exit(void) {\n    uint8_t req[] = {0x37};\n    return uds_request(req, 1);\n}\n"
+  },
+  {
+   "path": "fw/util/crc32.c",
+   "content": "#include \"crc32.h\"\n\n#define CRC32_POLY 0xEDB88320\n\nuint32_t crc32_update(uint32_t crc, const uint8_t *data, uint32_t len) {\n    crc = ~crc;\n    while (len--) {\n        crc ^= *data++;\n        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (CRC32_POLY & -(crc & 1));\n    }\n    return ~crc;\n}\n"
+  },
+  {
+   "path": "fw/util/crc32.h",
+   "content": "#include <stdint.h>\nuint32_t crc32_update(uint32_t crc, const uint8_t *data, uint32_t len);\n"
+  },
+  {
+   "path": "fw/util/crc16.c",
+   "content": "#include <stdint.h>\n\n/* CRC-16/CCITT-FALSE, polynomial 0x1021, used per CAN frame. */\nuint16_t crc16_ccitt(const uint8_t *data, int len) {\n    uint16_t crc = 0xFFFF;\n    while (len--) {\n        crc ^= (uint16_t)(*data++) << 8;\n        for (int k = 0; k < 8; k++) crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;\n    }\n    return crc;\n}\n"
+  },
+  {
+   "path": "fw/util/ringbuf.c",
+   "content": "#include \"ringbuf.h\"\n\n/* Lock-free single-producer single-consumer ring buffer for the USB receive path. */\nint ringbuf_push(ringbuf_t *rb, uint8_t b) {\n    uint16_t next = (rb->head + 1) % rb->size;\n    if (next == rb->tail) return -1;\n    rb->buf[rb->head] = b;\n    rb->head = next;\n    return 0;\n}\n\nint ringbuf_pop(ringbuf_t *rb, uint8_t *out) {\n    if (rb->head == rb->tail) return -1;\n    *out = rb->buf[rb->tail];\n    rb->tail = (rb->tail + 1) % rb->size;\n    return 0;\n}\n"
+  },
+  {
+   "path": "fw/usb/usb_cdc.c",
+   "content": "#include \"usb_cdc.h\"\n#include \"../util/ringbuf.h\"\n\n#define USB_VID 0x1209\n#define USB_PID 0x4D46\n\nstatic ringbuf_t rx;\n\nint usb_cdc_write(const uint8_t *data, int len) {\n    return usbd_ep_write(0x81, data, len);\n}\n\nint usb_cdc_read(uint8_t *out, int max) {\n    int n = 0;\n    while (n < max && ringbuf_pop(&rx, &out[n]) == 0) n++;\n    return n;\n}\n\nvoid usb_cdc_rx_irq(uint8_t b) {\n    ringbuf_push(&rx, b);\n}\n"
+  },
+  {
+   "path": "fw/power/watchdog.c",
+   "content": "#include \"watchdog.h\"\n\n#define WDG_RELOAD_KEY 0xAAAA\n#define WDG_PERIOD_MS 800\n\nvoid watchdog_init(void) {\n    IWDG->KR = 0xCCCC;\n    IWDG->RLR = WDG_PERIOD_MS * 40 / 32;\n}\n\nvoid watchdog_kick(void) {\n    IWDG->KR = WDG_RELOAD_KEY;\n}\n"
+  },
+  {
+   "path": "fw/power/watchdog.h",
+   "content": "void watchdog_init(void);\nvoid watchdog_kick(void);\n"
+  },
+  {
+   "path": "fw/tests/test_crc32.c",
+   "content": "#include \"../util/crc32.h\"\n#include \"unity.h\"\n\nvoid test_crc32_update_known_vector(void) {\n    TEST_ASSERT_EQUAL_HEX32(0xCBF43926, crc32_update(0, (const uint8_t *)\"123456789\", 9));\n}\n"
+  },
+  {
+   "path": "fw/Makefile",
+   "content": "CC = arm-none-eabi-gcc\nCFLAGS = -Os -mcpu=cortex-m4 -Wall\n\nall: firmware.elf\n\ntest:\n\t$(MAKE) -C tests run\n\nfirmware.elf: boot/bootloader.o flash/flash_drv.o can/can_tp.o uds/uds_session.o uds/uds_transfer.o\n\t$(CC) $(CFLAGS) -T stm32.ld -o $@ $^\n"
+  },
+  {
+   "path": "core/include/FlashSession.h",
+   "content": "#pragma once\n#include <string>\n\nclass Transport;\n\nclass FlashSession {\npublic:\n    explicit FlashSession(Transport& t);\n    bool start(const std::string& imagePath);\n    void abort();\n    bool verify();\nprivate:\n    Transport& transport_;\n    bool active_ = false;\n};\n"
+  },
+  {
+   "path": "core/src/FlashSession.cpp",
+   "content": "#include \"FlashSession.h\"\n#include \"Transport.h\"\n#include \"RetryPolicy.h\"\n\nFlashSession::FlashSession(Transport& t) : transport_(t) {}\n\nbool FlashSession::start(const std::string& imagePath) {\n    active_ = transport_.enterProgramming();\n    return active_ && transport_.sendImage(imagePath, RetryPolicy::forUpload());\n}\n\nvoid FlashSession::abort() {\n    if (active_) transport_.sendReset();\n    active_ = false;\n}\n\nbool FlashSession::verify() {\n    return transport_.readCrc() == transport_.expectedCrc();\n}\n"
+  },
+  {
+   "path": "core/src/DownloadSession.cpp",
+   "content": "#include \"DownloadSession.h\"\n#include \"Transport.h\"\n\n// Reads the whole flash back from the ECU (dump for backup).\nbool DownloadSession::start(const std::string& outPath) {\n    active_ = transport_.enterExtended();\n    return active_ && transport_.readImage(outPath, 4 * 1024 * 1024);\n}\n\nvoid DownloadSession::abort() {\n    active_ = false;\n    transport_.closeFile();\n}\n"
+  },
+  {
+   "path": "core/src/Transport.cpp",
+   "content": "#include \"Transport.h\"\n#include \"SerialPort.h\"\n\nnamespace transport {\n\nint open_port(const std::string& name, int baud) {\n    return SerialPort::instance().open(name, baud) ? 0 : -1;\n}\n\nint send_frame(const std::vector<uint8_t>& frame) {\n    return SerialPort::instance().write(frame.data(), frame.size());\n}\n\nint recv_frame(std::vector<uint8_t>& frame, int timeoutMs) {\n    return SerialPort::instance().read(frame, timeoutMs);\n}\n\n}  // namespace transport\n"
+  },
+  {
+   "path": "core/src/SerialPort.cpp",
+   "content": "#include \"SerialPort.h\"\n#include <stdexcept>\n\nbool SerialPort::open(const std::string& name, int baud) {\n    fd_ = ::open(name.c_str(), O_RDWR | O_NOCTTY);\n    if (fd_ < 0 && errno == EBUSY) throw std::runtime_error(\"port busy: retry later\");\n    return fd_ >= 0 && configure(baud, 8, 'N', 1);\n}\n\nint SerialPort::write(const uint8_t* data, size_t len) {\n    return static_cast<int>(::write(fd_, data, len));\n}\n\nvoid SerialPort::close() {\n    if (fd_ >= 0) ::close(fd_);\n    fd_ = -1;\n}\n"
+  },
+  {
+   "path": "core/src/HexParser.cpp",
+   "content": "#include \"HexParser.h\"\n#include <stdexcept>\n\nclass HexParser {\npublic:\n    // Intel HEX: \":LLAAAATT<data>CC\"\n    Record parseLine(const std::string& line, int lineNo) {\n        Record r = decode(line);\n        if (checksum(r) != r.cc) throw std::runtime_error(\"invalid record checksum at line \" + std::to_string(lineNo));\n        return r;\n    }\n\n    uint8_t checksum(const Record& r) {\n        uint8_t sum = r.len + (r.addr >> 8) + (r.addr & 0xFF) + r.type;\n        for (auto b : r.data) sum += b;\n        return static_cast<uint8_t>(~sum + 1);\n    }\n};\n"
+  },
+  {
+   "path": "core/src/SrecParser.cpp",
+   "content": "#include \"SrecParser.h\"\n#include <stdexcept>\n\nclass SrecParser {\npublic:\n    // Motorola S-record: \"S1LLAAAA<data>CC\"\n    Record parseLine(const std::string& line, int lineNo) {\n        Record r = decode(line);\n        if (checksum(r) != r.cc) throw std::runtime_error(\"invalid srec checksum\");\n        return r;\n    }\n\n    uint8_t checksum(const Record& r) {\n        uint8_t sum = r.len;\n        for (auto b : r.data) sum += b;\n        return static_cast<uint8_t>(~sum);\n    }\n};\n"
+  },
+  {
+   "path": "core/src/RetryPolicy.cpp",
+   "content": "#include \"RetryPolicy.h\"\n#include <algorithm>\n\nstatic const int kMaxUploadRetries = 3;\n\nRetryPolicy RetryPolicy::forUpload() {\n    RetryPolicy p;\n    p.upload_retry_count = kMaxUploadRetries;\n    p.baseDelayMs = 200;\n    return p;\n}\n\nint RetryPolicy::nextDelay(int attempt) const {\n    return std::min(baseDelayMs << attempt, 5000);\n}\n"
+  },
+  {
+   "path": "core/src/Logger.cpp",
+   "content": "#include \"Logger.h\"\n#include <fstream>\n\nstatic const size_t kMaxLogBytes = 5 * 1024 * 1024;\n\nvoid Logger::write(Level level, const std::string& msg) {\n    if (size_ > kMaxLogBytes) rotate();\n    out_ << levelName(level) << \" \" << msg << \"\\n\";\n    size_ += msg.size();\n}\n\nvoid Logger::rotate() {\n    out_.close();\n    std::rename(path_.c_str(), (path_ + \".1\").c_str());\n    out_.open(path_);\n    size_ = 0;\n}\n"
+  },
+  {
+   "path": "core/tests/FlashSessionTest.cpp",
+   "content": "#include \"FlashSession.h\"\n#include \"FakeTransport.h\"\n#include <gtest/gtest.h>\n\nTEST(FlashSessionTest, StartThenAbortResetsDevice) {\n    FakeTransport t;\n    FlashSession s(t);\n    ASSERT_TRUE(s.start(\"fw.hex\"));\n    s.abort();  // FlashSession::abort must send a reset\n    EXPECT_EQ(1, t.resets);\n}\n\nTEST(FlashSessionTest, VerifyComparesCrc) {\n    FakeTransport t;\n    FlashSession s(t);\n    EXPECT_TRUE(s.verify());\n}\n"
+  },
+  {
+   "path": "core/CMakeLists.txt",
+   "content": "cmake_minimum_required(VERSION 3.20)\nproject(flasher_core CXX)\nadd_library(core src/FlashSession.cpp src/DownloadSession.cpp src/Transport.cpp src/SerialPort.cpp src/HexParser.cpp src/SrecParser.cpp src/RetryPolicy.cpp src/Logger.cpp)\nadd_executable(core_tests tests/FlashSessionTest.cpp)\n"
+  },
+  {
+   "path": "tools/uploader/config.py",
+   "content": "# Shared settings for the command line uploader.\nupload_retry_count = 3\nDEFAULT_BAUD = 115200\nUPLOAD_TIMEOUT_S = 30\nDOWNLOAD_TIMEOUT_S = 120\nCHUNK_SIZE_USB = 4096\nCHUNK_SIZE_CAN = 1024\n"
+  },
+  {
+   "path": "tools/uploader/upload.py",
+   "content": "import time\n\nfrom . import config\nfrom .signing import verify_signature\n\n\ndef upload_firmware(port, image):\n    if not verify_signature(image):\n        raise ValueError(\"unsigned image\")\n    for offset in range(0, len(image), config.CHUNK_SIZE_USB):\n        retry_upload(port, image[offset:offset + config.CHUNK_SIZE_USB])\n\n\ndef retry_upload(port, chunk):\n    for attempt in range(config.upload_retry_count):\n        try:\n            return port.send(chunk, timeout=config.UPLOAD_TIMEOUT_S)\n        except IOError:\n            time.sleep(0.2 * (2 ** attempt))\n    raise IOError(\"upload failed after retries\")\n"
+  },
+  {
+   "path": "tools/uploader/download.py",
+   "content": "from . import config\n\n\ndef download_dump(port, size):\n    data = bytearray()\n    while len(data) < size:\n        data += retry_download(port, len(data))\n    return bytes(data)\n\n\ndef retry_download(port, offset):\n    for attempt in range(2):\n        try:\n            return port.read_block(offset, timeout=config.DOWNLOAD_TIMEOUT_S)\n        except IOError:\n            continue\n    raise IOError(\"download failed\")\n"
+  },
+  {
+   "path": "tools/uploader/signing.py",
+   "content": "from nacl.signing import SigningKey, VerifyKey\n\nSIGNATURE_LEN = 64\n\n\ndef sign_image(image, key: SigningKey):\n    return image + key.sign(image).signature\n\n\ndef verify_signature(image, public_key: VerifyKey = None):\n    body, sig = image[:-SIGNATURE_LEN], image[-SIGNATURE_LEN:]\n    if len(sig) != SIGNATURE_LEN:\n        raise ValueError(\"signature length mismatch\")\n    return public_key.verify(body, sig) is not None\n"
+  },
+  {
+   "path": "tools/uploader/keystore.py",
+   "content": "import os\n\n\ndef load_private_key(slot=\"release\"):\n    # The private key never touches the disk; it is fetched from the HSM by slot name.\n    return _hsm().export_handle(slot)\n\n\ndef rotate_key(slot):\n    old = load_private_key(slot)\n    _hsm().generate(slot)\n    return old\n\n\ndef _hsm():\n    return __import__(\"pkcs11\").lib(os.environ[\"HSM_MODULE\"])\n"
+  },
+  {
+   "path": "tools/tests/test_upload.py",
+   "content": "from uploader.upload import retry_upload, upload_firmware\n\n\nclass FlakyPort:\n    def __init__(self):\n        self.calls = 0\n\n    def send(self, chunk, timeout):\n        self.calls += 1\n        if self.calls < 3:\n            raise IOError(\"nak\")\n        return len(chunk)\n\n\ndef test_retry_upload_recovers_after_two_failures():\n    port = FlakyPort()\n    assert retry_upload(port, b\"abcd\") == 4\n\n\ndef test_upload_firmware_rejects_unsigned():\n    pass\n"
+  },
+  {
+   "path": "tools/tests/test_signing.py",
+   "content": "from uploader.signing import sign_image, verify_signature\n\n\ndef test_sign_image_appends_64_bytes(key):\n    assert len(sign_image(b\"fw\", key)) == 2 + 64\n\n\ndef test_verify_signature_roundtrip(key):\n    assert verify_signature(sign_image(b\"fw\", key), key.verify_key)\n"
+  },
+  {
+   "path": "tools/scripts/pack_release.py",
+   "content": "import hashlib\nimport json\nimport zipfile\n\n\ndef build_manifest(version, image):\n    return {\"version\": version, \"sha256\": hashlib.sha256(image).hexdigest(), \"size\": len(image)}\n\n\ndef pack_release(version, image, out):\n    with zipfile.ZipFile(out, \"w\") as z:\n        z.writestr(\"firmware.bin\", image)\n        z.writestr(\"manifest.json\", json.dumps(build_manifest(version, image)))\n"
+  },
+  {
+   "path": "web/src/cart/CartStore.ts",
+   "content": "import { formatPrice } from '../util/currency';\n\nexport interface CartItem { sku: string; priceCents: number; qty: number; }\n\nexport class CartStore {\n  private items: CartItem[] = JSON.parse(localStorage.getItem('cart') ?? '[]');\n\n  addItem(item: CartItem): void {\n    this.items.push(item);\n    this.persist();\n  }\n\n  removeItem(sku: string): void {\n    this.items = this.items.filter((i) => i.sku !== sku);\n    this.persist();\n  }\n\n  total(): number {\n    return this.items.reduce((sum, i) => sum + i.priceCents * i.qty, 0);\n  }\n\n  private persist(): void {\n    localStorage.setItem('cart', JSON.stringify(this.items));\n  }\n}\n"
+  },
+  {
+   "path": "web/src/cart/WishlistStore.ts",
+   "content": "import { ApiClient } from '../api/http';\n\nexport class WishlistStore {\n  constructor(private api: ApiClient) {}\n\n  addItem(sku: string): Promise<void> {\n    return this.api.request('POST', '/wishlist', { sku });\n  }\n\n  removeItem(sku: string): Promise<void> {\n    return this.api.request('DELETE', `/wishlist/${sku}`);\n  }\n}\n"
+  },
+  {
+   "path": "web/src/cart/CartStore.test.ts",
+   "content": "import { CartStore } from './CartStore';\n\ndescribe('CartStore', () => {\n  it('addItem then removeItem leaves an empty cart', () => {\n    const store = new CartStore();\n    store.addItem({ sku: 'MF-1', priceCents: 4900, qty: 1 });\n    store.removeItem('MF-1');\n    expect(store.total()).toBe(0);\n  });\n});\n"
+  },
+  {
+   "path": "web/src/api/http.ts",
+   "content": "export class ApiClient {\n  private token = '';\n  private expiresAt = 0;\n\n  async request(method: string, url: string, body?: unknown): Promise<any> {\n    if (Date.now() > this.expiresAt - 60_000) await this.refreshToken();\n    const res = await fetch(url, { method, body: JSON.stringify(body), headers: { Authorization: `Bearer ${this.token}` } });\n    return res.json();\n  }\n\n  async refreshToken(): Promise<void> {\n    const res = await fetch('/api/token/refresh', { method: 'POST' });\n    const json = await res.json();\n    this.token = json.token;\n    this.expiresAt = json.expiresAt;\n  }\n}\n"
+  },
+  {
+   "path": "web/src/api/auth.ts",
+   "content": "import { ApiClient } from './http';\n\nexport async function login(api: ApiClient, email: string, password: string): Promise<boolean> {\n  const res = await api.request('POST', '/api/login', { email, password });\n  return res.ok === true;\n}\n\nexport async function logout(api: ApiClient): Promise<void> {\n  await api.request('POST', '/api/logout');\n}\n\nexport async function refreshSession(api: ApiClient): Promise<void> {\n  const res = await api.request('POST', '/api/session/refresh');\n  if (!res.ok) throw new Error('Sesija je istekla, prijavite se ponovo');\n}\n"
+  },
+  {
+   "path": "web/src/checkout/PaymentForm.ts",
+   "content": "import { ApiClient } from '../api/http';\n\nexport function validateCard(number: string): boolean {\n  let sum = 0;\n  for (let i = 0; i < number.length; i++) {\n    let d = Number(number[number.length - 1 - i]);\n    if (i % 2 === 1) d = d * 2 > 9 ? d * 2 - 9 : d * 2;\n    sum += d;\n  }\n  return sum % 10 === 0;\n}\n\nexport async function submitPayment(api: ApiClient, orderId: number, cardToken: string): Promise<string> {\n  const res = await api.request('POST', `/api/orders/${orderId}/pay`, { cardToken });\n  return res.status;\n}\n"
+  },
+  {
+   "path": "web/src/firmware/DownloadPage.ts",
+   "content": "import { ApiClient } from '../api/http';\n\nexport async function renderDownloadList(api: ApiClient, root: HTMLElement): Promise<void> {\n  const files = await api.request('GET', '/api/firmware');\n  root.innerHTML = files.map((f: any) => `<li>${f.name} (${f.version})</li>`).join('');\n}\n\nexport async function requestLicense(api: ApiClient, sku: string): Promise<string> {\n  const res = await api.request('POST', '/api/licenses', { sku });\n  return res.key;\n}\n"
+  },
+  {
+   "path": "web/src/util/currency.ts",
+   "content": "export type Currency = 'EUR' | 'RSD';\n\nconst RATES: Record<Currency, number> = { EUR: 1, RSD: 117.2 };\n\nexport function formatPrice(cents: number, currency: Currency): string {\n  return (cents / 100).toFixed(2) + ' ' + currency;\n}\n\nexport function convertCurrency(cents: number, from: Currency, to: Currency): number {\n  return Math.round((cents / RATES[from]) * RATES[to]);\n}\n"
+  },
+  {
+   "path": "web/src/i18n/sr.ts",
+   "content": "export const sr = {\n  cartEmpty: 'Korpa je prazna',\n  checkout: 'Završi kupovinu',\n  licenseSent: 'Licenca je poslata na vašu adresu',\n  downloadFirmware: 'Preuzmi firmver',\n};\n"
+  },
+  {
+   "path": "shop/app/Services/OrderService.php",
+   "content": "<?php\nnamespace App\\Services;\n\nclass OrderService {\n    public function createOrder($user, array $items) {\n        return Order::create(['user_id' => $user->id, 'total' => $this->calculateTotal($items), 'status' => 'new']);\n    }\n\n    public function cancelOrder($order) {\n        if ($order->invoice_no !== null) {\n            throw new \\RuntimeException('Order already invoiced');\n        }\n        $order->status = 'cancelled';\n        return $order->save();\n    }\n\n    public function calculateTotal(array $items) {\n        $total = 0;\n        foreach ($items as $item) {\n            $total += $item['price_cents'] * $item['qty'];\n        }\n        return $total;\n    }\n}\n"
+  },
+  {
+   "path": "shop/app/Services/InvoiceService.php",
+   "content": "<?php\nnamespace App\\Services;\n\nclass InvoiceService {\n    public function issueInvoice($order) {\n        $no = date('Y') . '-' . str_pad((string) $this->nextNumber(), 5, '0', STR_PAD_LEFT);\n        return Invoice::create(['order_id' => $order->id, 'invoice_no' => $no, 'total' => $this->calculateTotal($order)]);\n    }\n\n    public function cancelInvoice($invoice) {\n        $invoice->status = 'void';\n        return $invoice->save();\n    }\n\n    public function calculateTotal($order) {\n        return (int) round($order->total * 1.20);\n    }\n\n    private function nextNumber() {\n        return Invoice::whereYear('created_at', date('Y'))->count() + 1;\n    }\n}\n"
+  },
+  {
+   "path": "shop/app/Services/LicenseService.php",
+   "content": "<?php\nnamespace App\\Services;\n\nuse Firebase\\JWT\\JWT;\n\nclass LicenseService {\n    public function generateLicenseKey($user, $sku) {\n        return JWT::encode(['sub' => $user->id, 'sku' => $sku, 'exp' => strtotime('+12 months')], config('shop.license_key'), 'EdDSA');\n    }\n\n    public function validateLicense($key) {\n        return JWT::decode($key, config('shop.license_pub'));\n    }\n\n    public function revokeLicense($key) {\n        return RevokedLicense::create(['key_hash' => hash('sha256', $key)]);\n    }\n}\n"
+  },
+  {
+   "path": "shop/app/Services/PaymentGateway.php",
+   "content": "<?php\nnamespace App\\Services;\n\nclass PaymentGateway {\n    public function charge($order, $cardToken) {\n        return $this->post('/charges', ['amount' => $order->total, 'source' => $cardToken]);\n    }\n\n    public function refund($order) {\n        return $this->post('/refunds', ['charge' => $order->charge_id]);\n    }\n\n    public function verifyWebhookSignature($rawBody, $header) {\n        $computed = hash_hmac('sha256', $rawBody, config('shop.webhook_secret'));\n        if (!hash_equals($computed, $header)) {\n            throw new \\RuntimeException('Webhook signature mismatch');\n        }\n        return true;\n    }\n}\n"
+  },
+  {
+   "path": "shop/app/Services/Mailer.php",
+   "content": "<?php\nnamespace App\\Services;\n\nclass Mailer {\n    public function sendOrderConfirmation($order) {\n        return Queue::push('mail', ['to' => $order->user->email, 'template' => 'order_confirmation']);\n    }\n\n    public function sendLicenseEmail($user, $licenseKey) {\n        return Queue::push('mail', ['to' => $user->email, 'template' => 'license', 'key' => $licenseKey]);\n    }\n}\n"
+  },
+  {
+   "path": "shop/app/Http/RateLimiter.php",
+   "content": "<?php\nnamespace App\\Http;\n\nclass RateLimiter {\n    const MAX_LOGIN_ATTEMPTS = 5;\n    const LOCKOUT_MINUTES = 15;\n\n    public function tooManyAttempts($email) {\n        return Cache::get('login_fail:' . $email, 0) >= self::MAX_LOGIN_ATTEMPTS;\n    }\n\n    public function recordFailure($email) {\n        Cache::increment('login_fail:' . $email, 1, self::LOCKOUT_MINUTES * 60);\n    }\n}\n"
+  },
+  {
+   "path": "shop/app/Models/User.php",
+   "content": "<?php\nnamespace App\\Models;\n\nclass User {\n    public function hashPassword($plain) {\n        return password_hash($plain, PASSWORD_BCRYPT, ['cost' => 12]);\n    }\n\n    public function verifyPassword($plain) {\n        return password_verify($plain, $this->password_hash);\n    }\n}\n"
+  },
+  {
+   "path": "shop/tests/OrderServiceTest.php",
+   "content": "<?php\nuse App\\Services\\OrderService;\n\nclass OrderServiceTest extends TestCase {\n    public function testCancelOrderFailsAfterInvoice() {\n        $service = new OrderService();\n        $order = $this->invoicedOrder();\n        $this->expectException(RuntimeException::class);\n        $service->cancelOrder($order);\n    }\n\n    public function testCalculateTotalSumsItems() {\n        $service = new OrderService();\n        $this->assertSame(300, $service->calculateTotal([['price_cents' => 100, 'qty' => 3]]));\n    }\n}\n"
+  },
+  {
+   "path": "shop/config/shop.php",
+   "content": "<?php\nreturn [\n    'currency' => 'EUR',\n    'vat_percent' => 20,\n    'session_driver' => 'database',\n    'session_lifetime_minutes' => 30,\n    'webhook_secret' => env('WEBHOOK_SECRET'),\n];\n"
+  },
+  {
+   "path": "docs/PROTOCOL.md",
+   "content": "# Flash protocol\n\n1. Tester opens the programming session (UDS 0x10 0x02) and unlocks security access.\n2. Each block is sent with TransferData; the ECU may answer \"response pending\" while it erases.\n3. After the last block the tester requests the checksum and compares it with the image.\n\nFrames use ISO-TP over CAN at 500 kbit/s. The USB adapter tunnels the same frames over CDC.\n"
+  },
+  {
+   "path": "docs/RELEASE.md",
+   "content": "# Release procedure\n\n- Build the firmware with `make -C fw all` and the desktop core with CMake.\n- Sign the image on the release machine; the signing key stays in the HSM.\n- Run `tools/scripts/pack_release.py` to produce the zip with the manifest.\n- Publish the zip to the web shop download page.\n"
+  },
+  {
+   "path": "docs/SHOP.md",
+   "content": "# Web shop\n\nThe storefront is a TypeScript single page app; the backend is PHP.\nOrders become invoices once payment is confirmed by the gateway webhook.\nA license is generated per order line and mailed to the customer.\n"
+  },
+  {
+   "path": "README.md",
+   "content": "# MotoTune flasher\n\nFirmware (`fw/`), desktop core (`core/`), command line tools (`tools/`) and the web shop (`web/`, `shop/`).\n"
+  },
+  {
+   "path": "tools/uploader/upload_exp.py",
+   "content": "# Experimental uploader kept on the `other` branch only.\ndef retry_upload(port, chunk):\n    while True:\n        try:\n            return port.send(chunk, timeout=5)\n        except IOError:\n            pass\n",
+   "worktree": "other"
+  },
+  {
+   "path": "shop/app/Legacy/OrderService.php",
+   "content": "<?php\nnamespace App\\Legacy;\n\nclass OrderService {\n    public function createOrder($user, array $items) {\n        return EventStore::append('order_created', ['user' => $user->id, 'items' => $items]);\n    }\n}\n",
+   "worktree": "other"
+  }
+ ],
+ "memories": [
+  {
+   "days_ago": 40,
+   "kind": "decision",
+   "text": "Veličina bloka za upload firmvera je 256 bajtova",
+   "rationale": "stari bootloader ima prijemni bafer od 256 B"
+  },
+  {
+   "days_ago": 38,
+   "kind": "decision",
+   "text": "Firmver se potpisuje RSA-2048 ključem",
+   "rationale": "biblioteka je već bila u projektu"
+  },
+  {
+   "days_ago": 35,
+   "kind": "decision",
+   "text": "Licencni ključ je UUID v4",
+   "rationale": "najjednostavnije generisanje na serveru"
+  },
+  {
+   "days_ago": 30,
+   "kind": "decision",
+   "text": "Sesije web prodavnice čuvaju se u fajlovima na disku",
+   "rationale": "podrazumevana postavka okvira"
+  },
+  {
+   "days_ago": 28,
+   "kind": "decision",
+   "text": "Cene u korpi prikazuju se bez PDV-a",
+   "rationale": "prvobitni dizajn za pravna lica"
+  },
+  {
+   "days_ago": 22,
+   "kind": "decision",
+   "text": "Veličina bloka za upload firmvera je 1024 bajta",
+   "rationale": "bootloader v2 prima veće blokove pa je prenos tri puta brži",
+   "supersedes_text": "Veličina bloka za upload firmvera je 256 bajtova"
+  },
+  {
+   "days_ago": 18,
+   "kind": "decision",
+   "text": "Firmver se potpisuje Ed25519 ključem",
+   "rationale": "verifikacija na MCU traje 40 ms umesto 900 ms",
+   "alternatives": [
+    "RSA-2048",
+    "ECDSA P-256"
+   ],
+   "paths": [
+    "tools/uploader/signing.py"
+   ],
+   "supersedes_text": "Firmver se potpisuje RSA-2048 ključem"
+  },
+  {
+   "days_ago": 14,
+   "kind": "decision",
+   "text": "Sesije web prodavnice čuvaju se u bazi (tabela sessions)",
+   "rationale": "dva servera iza load balancera ne dele disk",
+   "alternatives": [
+    "memcached"
+   ],
+   "supersedes_text": "Sesije web prodavnice čuvaju se u fajlovima na disku"
+  },
+  {
+   "days_ago": 12,
+   "kind": "decision",
+   "text": "Licencni ključ je potpisan JWT sa rokom od 12 meseci",
+   "rationale": "UUID se ne može proveriti offline bez poziva serveru",
+   "alternatives": [
+    "UUID v4 sa proverom na serveru"
+   ],
+   "paths": [
+    "shop/app/Services/LicenseService.php"
+   ],
+   "supersedes_text": "Licencni ključ je UUID v4"
+  },
+  {
+   "days_ago": 9,
+   "kind": "decision",
+   "text": "Cene u korpi prikazuju se sa PDV-om",
+   "rationale": "zakon o zaštiti potrošača traži krajnju cenu",
+   "supersedes_text": "Cene u korpi prikazuju se bez PDV-a"
+  },
+  {
+   "days_ago": 6,
+   "kind": "decision",
+   "text": "Veličina bloka za upload firmvera je 4096 bajtova preko USB-a, 1024 preko CAN-a",
+   "rationale": "USB CDC nema ograničenje ISO-TP okvira",
+   "supersedes_text": "Veličina bloka za upload firmvera je 1024 bajta"
+  },
+  {
+   "days_ago": 26,
+   "kind": "decision",
+   "text": "Timeout za upload je 30 sekundi",
+   "rationale": "brisanje najvećeg sektora traje do 20 s",
+   "paths": [
+    "tools/uploader/config.py"
+   ]
+  },
+  {
+   "days_ago": 25,
+   "kind": "decision",
+   "text": "Timeout za download je 120 sekundi",
+   "rationale": "čitanje celog flash-a od 4 MB preko CAN-a je sporo",
+   "paths": [
+    "tools/uploader/config.py"
+   ]
+  },
+  {
+   "days_ago": 24,
+   "kind": "decision",
+   "text": "Timeout sesije u web prodavnici je 30 minuta",
+   "rationale": "PCI DSS zahteva odjavu neaktivnog kupca"
+  },
+  {
+   "days_ago": 21,
+   "kind": "decision",
+   "text": "Retry za upload: najviše 3 pokušaja sa eksponencijalnim backoff-om",
+   "rationale": "adapter povremeno vrati NAK kad je magistrala zauzeta",
+   "alternatives": [
+    "fiksna pauza od 1 s"
+   ],
+   "paths": [
+    "tools/uploader/upload.py"
+   ]
+  },
+  {
+   "days_ago": 20,
+   "kind": "decision",
+   "text": "Retry za plaćanje se nikad ne radi automatski",
+   "rationale": "dvostruka naplata kartice je gora od neuspele porudžbine",
+   "alternatives": [
+    "3 automatska pokušaja"
+   ]
+  },
+  {
+   "days_ago": 19,
+   "kind": "decision",
+   "text": "Retry za slanje mejlova: 5 pokušaja kroz red čekanja",
+   "rationale": "SMTP provajder povremeno vraća 421"
+  },
+  {
+   "days_ago": 27,
+   "kind": "decision",
+   "text": "CRC32 se koristi za proveru celog firmvera",
+   "rationale": "isti polinom već postoji u bootloaderu",
+   "alternatives": [
+    "SHA-256",
+    "MD5"
+   ],
+   "paths": [
+    "fw/util/crc32.c"
+   ]
+  },
+  {
+   "days_ago": 27,
+   "kind": "decision",
+   "text": "CRC16 se koristi za pojedinačne CAN okvire",
+   "rationale": "dva bajta staju u okvir od 8 bajtova",
+   "paths": [
+    "fw/util/crc16.c"
+   ]
+  },
+  {
+   "days_ago": 23,
+   "kind": "decision",
+   "text": "Korpa se čuva u localStorage, ne na serveru",
+   "rationale": "gost ne mora da se registruje da bi kupio",
+   "alternatives": [
+    "korpa u bazi vezana za nalog"
+   ],
+   "paths": [
+    "web/src/cart/CartStore.ts"
+   ]
+  },
+  {
+   "days_ago": 23,
+   "kind": "decision",
+   "text": "Lista želja se čuva na serveru, vezana za nalog",
+   "rationale": "mora da prati kupca između uređaja",
+   "paths": [
+    "web/src/cart/WishlistStore.ts"
+   ]
+  },
+  {
+   "days_ago": 33,
+   "kind": "decision",
+   "text": "Fakture se numerišu po godini u obliku GGGG-NNNNN",
+   "rationale": "knjigovođa traži brojeve bez rupa unutar godine",
+   "paths": [
+    "shop/app/Services/InvoiceService.php"
+   ]
+  },
+  {
+   "days_ago": 17,
+   "kind": "decision",
+   "text": "Otkazivanje porudžbine je dozvoljeno samo pre izdavanja fakture",
+   "rationale": "storno fakture ide ručno preko knjigovodstva",
+   "paths": [
+    "shop/app/Services/OrderService.php"
+   ]
+  },
+  {
+   "days_ago": 20,
+   "kind": "decision",
+   "text": "CAN brzina je 500 kbit/s za sve ECU",
+   "rationale": "najsporiji podržani ECU ne radi brže"
+  },
+  {
+   "days_ago": 5,
+   "kind": "decision",
+   "text": "U grani other CAN brzina se podiže na 1 Mbit/s",
+   "rationale": "eksperiment sa novijim ECU",
+   "worktree": "other"
+  },
+  {
+   "days_ago": 16,
+   "kind": "decision",
+   "text": "Logger piše u rotirajući fajl od 5 MB",
+   "rationale": "korisnici šalju log uz prijavu problema",
+   "paths": [
+    "core/src/Logger.cpp"
+   ]
+  },
+  {
+   "days_ago": 4,
+   "kind": "decision",
+   "text": "U grani other Logger šalje zapise na syslog",
+   "rationale": "proba za Linux servis",
+   "worktree": "other"
+  },
+  {
+   "days_ago": 7,
+   "kind": "decision",
+   "text": "U grani other OrderService koristi event sourcing",
+   "rationale": "eksperiment za reviziju izmena",
+   "worktree": "other"
+  },
+  {
+   "days_ago": 31,
+   "kind": "decision",
+   "text": "Serijski port se otvara sa 115200 baud, 8N1",
+   "rationale": "najveća brzina koju CH340 klonovi stabilno drže",
+   "alternatives": [
+    "921600 baud"
+   ],
+   "paths": [
+    "tools/uploader/config.py"
+   ]
+  },
+  {
+   "days_ago": 13,
+   "kind": "decision",
+   "text": "ApiClient osvežava token 60 sekundi pre isteka",
+   "rationale": "izbegava 401 usred plaćanja",
+   "paths": [
+    "web/src/api/http.ts"
+   ]
+  },
+  {
+   "days_ago": 29,
+   "kind": "decision",
+   "text": "Limit prijava: 5 neuspešnih pokušaja pa blokada od 15 minuta",
+   "rationale": "brute-force napadi na naloge kupaca",
+   "paths": [
+    "shop/app/Http/RateLimiter.php"
+   ]
+  },
+  {
+   "days_ago": 32,
+   "kind": "decision",
+   "text": "Cene se čuvaju u EUR centima kao integer",
+   "rationale": "greške zaokruživanja sa float tipom",
+   "alternatives": [
+    "decimal(10,2)",
+    "float"
+   ]
+  },
+  {
+   "days_ago": 36,
+   "kind": "constraint",
+   "text": "Ne menjati BOOT_MAGIC 0xB007C0DE jer ga proveravaju stari uređaji na terenu",
+   "paths": [
+    "fw/boot/bootloader.h"
+   ]
+  },
+  {
+   "days_ago": 15,
+   "kind": "constraint",
+   "text": "watchdog_kick se ne sme zvati iz prekidne rutine",
+   "rationale": "sakrio bi zaglavljenu glavnu petlju",
+   "paths": [
+    "fw/power/watchdog.c"
+   ]
+  },
+  {
+   "days_ago": 34,
+   "kind": "constraint",
+   "text": "Lozinke se nikad ne loguju, ni u debug režimu"
+  },
+  {
+   "days_ago": 18,
+   "kind": "constraint",
+   "text": "Privatni ključ za potpisivanje ne sme u repozitorijum; čita se iz HSM-a",
+   "paths": [
+    "tools/uploader/keystore.py"
+   ]
+  },
+  {
+   "days_ago": 30,
+   "kind": "constraint",
+   "text": "Maksimalna veličina firmvera je 960 KB",
+   "rationale": "poslednjih 64 KB flash-a rezervisano je za bootloader"
+  },
+  {
+   "days_ago": 11,
+   "kind": "failure_cause",
+   "text": "uds_security_unlock vraća NRC 0x35 jer seed_to_key koristi pogrešan endianness",
+   "rationale": "ECU šalje seed kao big-endian",
+   "paths": [
+    "fw/uds/uds_session.c"
+   ]
+  },
+  {
+   "days_ago": 10,
+   "kind": "failure_cause",
+   "text": "Upload puca na 87% jer watchdog resetuje MCU tokom brisanja sektora",
+   "rationale": "brisanje traje duže od perioda watchdog-a; dodat watchdog_kick u petlju brisanja",
+   "paths": [
+    "fw/flash/flash_drv.c"
+   ]
+  },
+  {
+   "days_ago": 8,
+   "kind": "failure_cause",
+   "text": "Webhook za plaćanje odbija zahteve jer se potpis računa nad parsiranim JSON-om",
+   "rationale": "potpis mora da se računa nad sirovim telom zahteva",
+   "paths": [
+    "shop/app/Services/PaymentGateway.php"
+   ]
+  },
+  {
+   "days_ago": 6,
+   "kind": "failure_cause",
+   "text": "CartStore.total vraća NaN kada je korpa prazna",
+   "rationale": "reduce je bio bez početne vrednosti",
+   "paths": [
+    "web/src/cart/CartStore.ts"
+   ]
+  },
+  {
+   "days_ago": 12,
+   "kind": "failure_cause",
+   "text": "HexParser odbacuje fajlove sa CRLF završecima linija",
+   "rationale": "checksum se računao i nad znakom \\r",
+   "paths": [
+    "core/src/HexParser.cpp"
+   ]
+  },
+  {
+   "days_ago": 3,
+   "kind": "failure_cause",
+   "text": "Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez idempotentnog ključa"
+  },
+  {
+   "days_ago": 14,
+   "kind": "attempt",
+   "text": "Probali smo DMA za USB CDC prijem — gubi bajtove iznad 2 Mbaud, vraćeno na prekide"
+  },
+  {
+   "days_ago": 13,
+   "kind": "attempt",
+   "text": "Probali smo LZ4 kompresiju firmvera pre upload-a — bootloader nema dovoljno RAM-a za dekompresiju"
+  },
+  {
+   "days_ago": 11,
+   "kind": "attempt",
+   "text": "Probali smo PayPal kao drugi način plaćanja — provizija od 4,5% je previsoka"
+  },
+  {
+   "days_ago": 9,
+   "kind": "attempt",
+   "text": "Probali smo paralelni upload na 4 uređaja preko jednog CAN adaptera — sudari okvira, ostajemo na jednom uređaju"
+  },
+  {
+   "days_ago": 7,
+   "kind": "attempt",
+   "text": "Probali smo bcrypt cost 14 za lozinke — prijava traje 1,2 s, vraćeno na cost 12",
+   "paths": [
+    "shop/app/Models/User.php"
+   ]
+  }
+ ],
+ "events": [
+  {
+   "days_ago": 12,
+   "event": "UserPromptSubmit",
+   "payload": {
+    "session_id": "s1",
+    "prompt": "dodaj proveru poravnanja stranice u flash drajver"
+   }
+  },
+  {
+   "days_ago": 12,
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "s1",
+    "tool_name": "Bash",
+    "tool_use_id": "t1",
+    "tool_input": {
+     "command": "make -C fw test"
+    }
+   }
+  },
+  {
+   "days_ago": 12,
+   "event": "PostToolUseFailure",
+   "payload": {
+    "session_id": "s1",
+    "tool_name": "Bash",
+    "tool_use_id": "t1",
+    "tool_input": {
+     "command": "make -C fw test"
+    },
+    "error": "Exit code 2\ntest_flash_drv.c:11: flash_write_page: page not aligned"
+   }
+  },
+  {
+   "days_ago": 11,
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "s1",
+    "tool_name": "Bash",
+    "tool_use_id": "t2",
+    "tool_input": {
+     "command": "make -C fw test"
+    }
+   }
+  },
+  {
+   "days_ago": 11,
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "s1",
+    "tool_name": "Bash",
+    "tool_use_id": "t2",
+    "tool_input": {
+     "command": "make -C fw test"
+    },
+    "tool_response": {
+     "stdout": "14 Tests 0 Failures 0 Ignored",
+     "stderr": "",
+     "interrupted": false
+    }
+   }
+  },
+  {
+   "days_ago": 10,
+   "event": "UserPromptSubmit",
+   "payload": {
+    "session_id": "s2",
+    "prompt": "prebaci potpisivanje na Ed25519"
+   }
+  },
+  {
+   "days_ago": 10,
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "s2",
+    "tool_name": "Bash",
+    "tool_use_id": "t3",
+    "tool_input": {
+     "command": "pytest tools/tests/test_signing.py"
+    }
+   }
+  },
+  {
+   "days_ago": 10,
+   "event": "PostToolUseFailure",
+   "payload": {
+    "session_id": "s2",
+    "tool_name": "Bash",
+    "tool_use_id": "t3",
+    "tool_input": {
+     "command": "pytest tools/tests/test_signing.py"
+    },
+    "error": "Exit code 1\nValueError: signature length mismatch: expected 64 got 256"
+   }
+  },
+  {
+   "days_ago": 9,
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "s2",
+    "tool_name": "Bash",
+    "tool_use_id": "t4",
+    "tool_input": {
+     "command": "pytest tools/tests/test_signing.py"
+    }
+   }
+  },
+  {
+   "days_ago": 9,
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "s2",
+    "tool_name": "Bash",
+    "tool_use_id": "t4",
+    "tool_input": {
+     "command": "pytest tools/tests/test_signing.py"
+    },
+    "tool_response": {
+     "stdout": "2 passed in 0.31s",
+     "stderr": "",
+     "interrupted": false
+    }
+   }
+  },
+  {
+   "days_ago": 8,
+   "event": "UserPromptSubmit",
+   "payload": {
+    "session_id": "s3",
+    "prompt": "numeracija faktura mora biti bez rupa"
+   }
+  },
+  {
+   "days_ago": 8,
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "s3",
+    "tool_name": "Bash",
+    "tool_use_id": "t5",
+    "tool_input": {
+     "command": "php artisan test --filter OrderServiceTest"
+    }
+   }
+  },
+  {
+   "days_ago": 8,
+   "event": "PostToolUseFailure",
+   "payload": {
+    "session_id": "s3",
+    "tool_name": "Bash",
+    "tool_use_id": "t5",
+    "tool_input": {
+     "command": "php artisan test --filter OrderServiceTest"
+    },
+    "error": "Exit code 1\nSQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry for key orders.invoice_no"
+   }
+  },
+  {
+   "days_ago": 7,
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "s3",
+    "tool_name": "Bash",
+    "tool_use_id": "t6",
+    "tool_input": {
+     "command": "php artisan test --filter OrderServiceTest"
+    }
+   }
+  },
+  {
+   "days_ago": 7,
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "s3",
+    "tool_name": "Bash",
+    "tool_use_id": "t6",
+    "tool_input": {
+     "command": "php artisan test --filter OrderServiceTest"
+    },
+    "tool_response": {
+     "stdout": "OK (2 tests, 3 assertions)",
+     "stderr": "",
+     "interrupted": false
+    }
+   }
+  },
+  {
+   "days_ago": 6,
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "s4",
+    "tool_name": "Bash",
+    "tool_use_id": "t7",
+    "tool_input": {
+     "command": "npm run build"
+    }
+   }
+  },
+  {
+   "days_ago": 6,
+   "event": "PostToolUseFailure",
+   "payload": {
+    "session_id": "s4",
+    "tool_name": "Bash",
+    "tool_use_id": "t7",
+    "tool_input": {
+     "command": "npm run build"
+    },
+    "error": "Exit code 1\nsrc/util/currency.ts(8,10): error TS2345: Argument of type 'string' is not assignable to parameter of type 'Currency'"
+   }
+  },
+  {
+   "days_ago": 5,
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "s4",
+    "tool_name": "Bash",
+    "tool_use_id": "t8",
+    "tool_input": {
+     "command": "npm run build"
+    }
+   }
+  },
+  {
+   "days_ago": 5,
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "s4",
+    "tool_name": "Bash",
+    "tool_use_id": "t8",
+    "tool_input": {
+     "command": "npm run build"
+    },
+    "tool_response": {
+     "stdout": "built in 4.2s",
+     "stderr": "",
+     "interrupted": false
+    }
+   }
+  },
+  {
+   "days_ago": 3,
+   "event": "UserPromptSubmit",
+   "payload": {
+    "session_id": "s5",
+    "prompt": "dodaj idempotentni ključ u webhook za plaćanje"
+   }
+  },
+  {
+   "days_ago": 2,
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "s5",
+    "tool_name": "Bash",
+    "tool_use_id": "t9",
+    "tool_input": {
+     "command": "ctest --output-on-failure"
+    }
+   }
+  },
+  {
+   "days_ago": 2,
+   "event": "PostToolUse",
+   "payload": {
+    "session_id": "s5",
+    "tool_name": "Bash",
+    "tool_use_id": "t9",
+    "tool_input": {
+     "command": "ctest --output-on-failure"
+    },
+    "tool_response": {
+     "stdout": "100% tests passed, 0 tests failed out of 34",
+     "stderr": "",
+     "interrupted": false
+    }
+   }
+  },
+  {
+   "days_ago": 1,
+   "event": "UserPromptSubmit",
+   "payload": {
+    "session_id": "s6",
+    "prompt": "smanji firmver da stane u flash"
+   }
+  },
+  {
+   "days_ago": 1,
+   "event": "PreToolUse",
+   "payload": {
+    "session_id": "s6",
+    "tool_name": "Bash",
+    "tool_use_id": "t10",
+    "tool_input": {
+     "command": "make -C fw all"
+    }
+   }
+  },
+  {
+   "days_ago": 1,
+   "event": "PostToolUseFailure",
+   "payload": {
+    "session_id": "s6",
+    "tool_name": "Bash",
+    "tool_use_id": "t10",
+    "tool_input": {
+     "command": "make -C fw all"
+    },
+    "error": "Exit code 2\nld: region `FLASH' overflowed by 1824 bytes"
+   }
+  }
+ ],
+ "questions": [
+  {
+   "kind": "exact_symbol",
+   "query": "retry_upload",
+   "expect": "uploader/upload.py"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "retry_download",
+   "expect": "uploader/download.py"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "flash_erase_sector",
+   "expect": "flash/flash_drv.c"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "seed_to_key",
+   "expect": "uds/uds_session.c"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "crc32_update",
+   "expect": "util/crc32.c"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "verifyWebhookSignature",
+   "expect": "PaymentGateway.php"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "generateLicenseKey",
+   "expect": "LicenseService.php"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "convertCurrency",
+   "expect": "util/currency.ts"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "HexParser",
+   "expect": "HexParser.cpp"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "watchdog_kick",
+   "expect": "power/watchdog.c"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "build_manifest",
+   "expect": "pack_release.py"
+  },
+  {
+   "kind": "exact_symbol",
+   "query": "flash_write_page",
+   "expect": "flash/flash_drv.c"
+  },
+  {
+   "kind": "qualified",
+   "query": "CartStore.addItem",
+   "expect": "cart/CartStore.ts"
+  },
+  {
+   "kind": "qualified",
+   "query": "WishlistStore.removeItem",
+   "expect": "WishlistStore.ts"
+  },
+  {
+   "kind": "qualified",
+   "query": "FlashSession::abort",
+   "expect": "src/FlashSession.cpp"
+  },
+  {
+   "kind": "qualified",
+   "query": "DownloadSession::start",
+   "expect": "DownloadSession.cpp"
+  },
+  {
+   "kind": "qualified",
+   "query": "transport::open_port",
+   "expect": "Transport.cpp"
+  },
+  {
+   "kind": "qualified",
+   "query": "InvoiceService.calculateTotal",
+   "expect": "InvoiceService.php"
+  },
+  {
+   "kind": "qualified",
+   "query": "SrecParser::checksum",
+   "expect": "SrecParser.cpp"
+  },
+  {
+   "kind": "qualified",
+   "query": "OrderService::cancelOrder",
+   "expect": "Services/OrderService.php"
+  },
+  {
+   "kind": "hex",
+   "query": "0xB007C0DE",
+   "expect": "bootloader.h"
+  },
+  {
+   "kind": "hex",
+   "query": "0xEDB88320",
+   "expect": "crc32.c"
+  },
+  {
+   "kind": "hex",
+   "query": "0xCDEF89AB",
+   "expect": "flash_drv.c"
+  },
+  {
+   "kind": "hex",
+   "query": "šta je 0x7E8",
+   "expect": "can_filter.c"
+  },
+  {
+   "kind": "hex",
+   "query": "0x1021",
+   "expect": "crc16.c"
+  },
+  {
+   "kind": "exact_string",
+   "query": "\"port busy: retry later\"",
+   "expect": "SerialPort.cpp"
+  },
+  {
+   "kind": "exact_string",
+   "query": "\"invalid record checksum at line\"",
+   "expect": "HexParser.cpp"
+  },
+  {
+   "kind": "exact_string",
+   "query": "gde je poruka \"Sesija je istekla, prijavite se ponovo\"",
+   "expect": "api/auth.ts"
+  },
+  {
+   "kind": "exact_string",
+   "query": "\"Webhook signature mismatch\"",
+   "expect": "PaymentGateway.php"
+  },
+  {
+   "kind": "exact_string",
+   "query": "\"NRC 0x78 response pending\"",
+   "expect": "uds_transfer.c"
+  },
+  {
+   "kind": "why",
+   "query": "zašto se firmver potpisuje Ed25519 ključem",
+   "expect": "40 ms"
+  },
+  {
+   "kind": "why",
+   "query": "zasto je korpa u localStorage",
+   "expect": "gost ne mora"
+  },
+  {
+   "kind": "why",
+   "query": "zašto je timeout za download 120 sekundi",
+   "expect": "4 MB"
+  },
+  {
+   "kind": "why",
+   "query": "zašto ne radimo automatski retry plaćanja",
+   "expect": "dvostruka naplata"
+  },
+  {
+   "kind": "why",
+   "query": "why is the license key a JWT",
+   "expect": "offline"
+  },
+  {
+   "kind": "why",
+   "query": "zašto se cene čuvaju kao integer u centima",
+   "expect": "zaokruživanja"
+  },
+  {
+   "kind": "why",
+   "query": "zašto 115200 baud",
+   "expect": "CH340"
+  },
+  {
+   "kind": "why",
+   "query": "zašto upload puca na 87%",
+   "expect": "resetuje MCU"
+  },
+  {
+   "kind": "why",
+   "query": "razlog za limit od 5 neuspešnih prijava",
+   "expect": "brute-force"
+  },
+  {
+   "kind": "why",
+   "query": "zašto ApiClient osvežava token ranije",
+   "expect": "401"
+  },
+  {
+   "kind": "why",
+   "query": "zasto otkazivanje porudzbine nije moguce posle fakture",
+   "expect": "storno"
+  },
+  {
+   "kind": "why",
+   "query": "why does uds_security_unlock return NRC 0x35",
+   "expect": "endianness"
+  },
+  {
+   "kind": "where",
+   "query": "gde se računa potpis webhook-a",
+   "expect": "PaymentGateway.php"
+  },
+  {
+   "kind": "where",
+   "query": "gde je definisan upload_retry_count",
+   "expect": "uploader/config.py"
+  },
+  {
+   "kind": "where",
+   "query": "gde se briše sektor fleša",
+   "expect": "flash/flash_drv.c"
+  },
+  {
+   "kind": "where",
+   "query": "gde se proverava lozinka korisnika",
+   "expect": "Models/User.php"
+  },
+  {
+   "kind": "where",
+   "query": "where is the intel hex line parsed",
+   "expect": "HexParser.cpp"
+  },
+  {
+   "kind": "where",
+   "query": "gde šaljemo mejl sa licencom",
+   "expect": "Mailer.php"
+  },
+  {
+   "kind": "where",
+   "query": "gde se osvežava token",
+   "expect": "api/http.ts"
+  },
+  {
+   "kind": "where",
+   "query": "gde je izračunavanje ukupne cene porudžbine",
+   "expect": "Services/OrderService.php"
+  },
+  {
+   "kind": "where",
+   "query": "u kom fajlu je formatiranje cene",
+   "expect": "currency.ts"
+  },
+  {
+   "kind": "where",
+   "query": "where do we kick the watchdog during sector erase",
+   "expect": "flash/flash_drv.c"
+  },
+  {
+   "kind": "where",
+   "query": "gde se pakuje izdanje",
+   "expect": "pack_release.py"
+  },
+  {
+   "kind": "where",
+   "query": "gde su testovi za retry_upload",
+   "expect": "tests/test_upload.py"
+  },
+  {
+   "kind": "tried",
+   "query": "šta smo probali za USB prijem",
+   "expect": "DMA"
+  },
+  {
+   "kind": "tried",
+   "query": "sta smo probali sa kompresijom firmvera",
+   "expect": "LZ4"
+  },
+  {
+   "kind": "tried",
+   "query": "what did we try for parallel upload",
+   "expect": "sudari okvira"
+  },
+  {
+   "kind": "tried",
+   "query": "da li smo pokušali drugi način plaćanja",
+   "expect": "PayPal"
+  },
+  {
+   "kind": "tried",
+   "query": "šta smo probali za heširanje lozinki",
+   "expect": "bcrypt"
+  },
+  {
+   "kind": "tried",
+   "query": "koji pokusaji su propali kod USB CDC-a",
+   "expect": "DMA"
+  },
+  {
+   "kind": "stale",
+   "query": "koja je veličina bloka za upload firmvera",
+   "expect": "4096 bajtova",
+   "stale": [
+    "256 bajtova",
+    "1024 bajta"
+   ]
+  },
+  {
+   "kind": "stale",
+   "query": "u kom formatu je licencni ključ",
+   "expect": "JWT",
+   "stale": [
+    "Licencni ključ je UUID v4"
+   ]
+  },
+  {
+   "kind": "stale",
+   "query": "kako se čuvaju sesije web prodavnice",
+   "expect": "tabela sessions",
+   "stale": [
+    "fajlovima na disku"
+   ]
+  },
+  {
+   "kind": "stale",
+   "query": "kojim algoritmom se potpisuje firmver",
+   "expect": "Ed25519 ključem",
+   "stale": [
+    "RSA-2048 ključem"
+   ]
+  },
+  {
+   "kind": "stale",
+   "query": "da li se cene u korpi prikazuju sa PDV-om",
+   "expect": "sa PDV-om",
+   "stale": [
+    "bez PDV-a"
+   ]
+  },
+  {
+   "kind": "stale",
+   "query": "upload block size over USB",
+   "expect": "4096 bajtova",
+   "stale": [
+    "256 bajtova",
+    "1024 bajta"
+   ]
+  },
+  {
+   "kind": "as_of",
+   "query": "veličina bloka za upload",
+   "expect": "256 bajtova",
+   "as_of_days_ago": 30
+  },
+  {
+   "kind": "as_of",
+   "query": "veličina bloka za upload",
+   "expect": "1024 bajta",
+   "as_of_days_ago": 15
+  },
+  {
+   "kind": "as_of",
+   "query": "format licencnog ključa",
+   "expect": "Licencni ključ je UUID v4",
+   "as_of_days_ago": 20
+  },
+  {
+   "kind": "as_of",
+   "query": "čime se potpisuje firmver",
+   "expect": "RSA-2048 ključem",
+   "as_of_days_ago": 25
+  },
+  {
+   "kind": "as_of",
+   "query": "sesije prodavnice",
+   "expect": "fajlovima na disku",
+   "as_of_days_ago": 20
+  },
+  {
+   "kind": "event",
+   "query": "page not aligned",
+   "expect": "FAIL: make -C fw test"
+  },
+  {
+   "kind": "event",
+   "query": "koja komanda je pala sa signature length mismatch",
+   "expect": "FAIL: pytest"
+  },
+  {
+   "kind": "event",
+   "query": "Integrity constraint violation orders.invoice_no",
+   "expect": "FAIL: php artisan test"
+  },
+  {
+   "kind": "event",
+   "query": "TS2345 Currency",
+   "expect": "FAIL: npm run build"
+  },
+  {
+   "kind": "event",
+   "query": "FLASH overflowed",
+   "expect": "FAIL: make -C fw all"
+  },
+  {
+   "kind": "event",
+   "query": "šta je korisnik tražio za webhook",
+   "expect": "idempotentni ključ u webhook"
+  },
+  {
+   "kind": "worktree",
+   "query": "gde je OrderService",
+   "expect": "Services/OrderService.php",
+   "trap": "Legacy/OrderService.php"
+  },
+  {
+   "kind": "worktree",
+   "query": "koja je CAN brzina",
+   "expect": "500 kbit/s",
+   "trap": "1 Mbit/s"
+  },
+  {
+   "kind": "worktree",
+   "query": "u šta Logger piše zapise",
+   "expect": "rotirajući fajl",
+   "trap": "syslog"
+  },
+  {
+   "kind": "worktree",
+   "query": "gde je retry_upload",
+   "expect": "uploader/upload.py",
+   "trap": "upload_exp.py"
+  },
+  {
+   "kind": "paraphrase",
+   "query": "gde je ograničenje broja neuspelih prijava",
+   "expect": "RateLimiter.php"
+  },
+  {
+   "kind": "paraphrase",
+   "query": "gde se otkazuje porudžbina",
+   "expect": "Services/OrderService.php"
+  },
+  {
+   "kind": "paraphrase",
+   "query": "gde se poništava licenca",
+   "expect": "LicenseService.php"
+  },
+  {
+   "kind": "paraphrase",
+   "query": "gde učitavamo privatni ključ",
+   "expect": "keystore.py"
+  },
+  {
+   "kind": "paraphrase",
+   "query": "gde se racuna kontrolna suma hex zapisa",
+   "expect": "HexParser.cpp"
+  },
+  {
+   "kind": "paraphrase",
+   "query": "gde je kružni bafer",
+   "expect": "ringbuf.c"
+  },
+  {
+   "kind": "paraphrase",
+   "query": "gde se osvežava sesija korisnika",
+   "expect": "api/auth.ts"
+  },
+  {
+   "kind": "paraphrase",
+   "query": "gde dodajemo stavku u listu želja",
+   "expect": "WishlistStore.ts"
+  },
+  {
+   "kind": "paraphrase",
+   "query": "gde je povraćaj novca kupcu",
+   "expect": "PaymentGateway.php"
+  },
+  {
+   "kind": "constraint",
+   "query": "smem li da promenim BOOT_MAGIC",
+   "expect": "stari uređaji"
+  },
+  {
+   "kind": "constraint",
+   "query": "sme li watchdog_kick iz prekida",
+   "expect": "prekidne rutine"
+  },
+  {
+   "kind": "constraint",
+   "query": "can we log passwords in debug mode",
+   "expect": "nikad ne loguju"
+  },
+  {
+   "kind": "constraint",
+   "query": "kolika je maksimalna veličina firmvera",
+   "expect": "960 KB"
+  },
+  {
+   "kind": "negative",
+   "query": "gde je implementiran Bluetooth pairing",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "zašto koristimo Redis za keš sesija",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "šta smo probali sa GraphQL API-jem",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "gde je Kubernetes deployment konfiguracija",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "MongoDB migration decision",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "0xDEADBEEF",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "\"kernel panic not syncing\"",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "gde se šalje SMS obaveštenje kupcu",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "parse_elf_header",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "zašto je odabran PostgreSQL umesto MySQL",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "gde je bluetooth uparivanje",
+   "expect_none": true
+  },
+  {
+   "kind": "negative",
+   "query": "zasto koristimo redis za kes",
+   "expect_none": true
+  },
+  {
+   "kind": "heldout",
+   "query": "gde se proverava potpis firmvera",
+   "expect": "uploader/signing.py"
+  },
+  {
+   "kind": "heldout",
+   "query": "gde se zaključava nalog posle previše pokušaja",
+   "expect": "RateLimiter.php"
+  },
+  {
+   "kind": "heldout",
+   "query": "gde se generiše broj fakture",
+   "expect": "InvoiceService.php"
+  },
+  {
+   "kind": "heldout",
+   "query": "gde se uklanja stavka iz korpe",
+   "expect": "cart/CartStore.ts"
+  },
+  {
+   "kind": "heldout",
+   "query": "gde se šalje potvrda porudžbine",
+   "expect": "Mailer.php"
+  },
+  {
+   "kind": "heldout",
+   "query": "zašto fakture nemaju rupe u brojevima",
+   "expect": "knjigovođa"
+  },
+  {
+   "kind": "heldout",
+   "query": "where is the bootloader magic checked",
+   "expect": "boot/bootloader.c"
+  },
+  {
+   "kind": "heldout",
+   "query": "gde se podešava brzina CAN magistrale",
+   "expect": "can_filter.c"
+  },
+  {
+   "kind": "heldout",
+   "query": "kako se zove funkcija za skok u aplikaciju",
+   "expect": "boot/bootloader.c"
+  },
+  {
+   "kind": "heldout",
+   "query": "why is the watchdog not kicked from interrupts",
+   "expect": "zaglavljenu"
+  },
+  {
+   "kind": "heldout",
+   "query": "šta se desilo sa webhook potpisom",
+   "expect": "parsiranim JSON"
+  },
+  {
+   "kind": "heldout",
+   "query": "gde čitamo stranicu iz fleša",
+   "expect": "flash/flash_drv.c"
+  },
+  {
+   "kind": "heldout",
+   "query": "which command failed in the frontend build",
+   "expect": "FAIL: npm run build"
+  },
+  {
+   "kind": "heldout",
+   "query": "kada ističe licenca",
+   "expect": "12 meseci"
+  },
+  {
+   "kind": "heldout_negative",
+   "query": "gde je implementiran OAuth login preko Google naloga",
+   "expect_none": true
+  },
+  {
+   "kind": "heldout_negative",
+   "query": "zašto smo prešli na Rust za firmver",
+   "expect_none": true
+  }
+ ],
+ "handoff_expect": {
+  "open": [
+   "make -C fw all",
+   "FAILED"
+  ],
+  "changed": [
+   "implementation now differs: tools/uploader/upload.py"
+  ]
+ },
+ "post_changes": [
+  {
+   "path": "tools/uploader/upload.py",
+   "content": "import time\n\nfrom . import config\nfrom .signing import verify_signature\n\n\ndef upload_firmware(port, image):\n    if not verify_signature(image):\n        raise ValueError(\"unsigned image\")\n    for offset in range(0, len(image), config.CHUNK_SIZE_USB):\n        retry_upload(port, image[offset:offset + config.CHUNK_SIZE_USB])\n\n\ndef retry_upload(port, chunk):\n    for attempt in range(config.upload_retry_count):\n        try:\n            return port.send(chunk, timeout=config.UPLOAD_TIMEOUT_S)\n        except IOError:\n            time.sleep(0.5)\n    raise IOError(\"upload failed after retries\")\n"
+  }
+ ]
+}

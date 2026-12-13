@@ -1,0 +1,173 @@
+# Operations guide
+
+## Installation / uninstallation
+
+```sh
+cargo build --release
+men init --home /Volumes/WORK/MEN/data   # store; --name <name>; --no-scan to defer the initial scan
+men integrate claude [--dry-run] [--shared]
+men doctor                               # checks: database, WAL, FTS5, hooks, MCP, CLAUDE.md, spool, git, claude
+men unintegrate claude                   # removes only MEN entries
+```
+
+A clone of the same repo is a **new checkout** (with its own identity). If `men init` notices the same root commit, it suggests
+`men init --link <project>`. Sharing between projects is opt-in and mutual: `men config set share_with '["P-…"]'`
+in both projects, then `men search … --scope shared`.
+
+## Project configuration
+
+Stored in the database (`men config get|set`) and can be overridden by a `<root>/.men.json` file (example: [examples/men.json](../examples/men.json)):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `exclude` | `[]` | glob patterns that are not stored, not even as metadata |
+| `metadata_only` | `[]` | path/size/time only, no content (already by default: `.env*`, keys, credentials) |
+| `include` | `[]` | exception to the default sensitive patterns |
+| `max_file_bytes` | 8 MiB | larger files → `metadata_only(too_large)` |
+| `export_dir` | `Memory` | Markdown export (excluded from scanning) |
+| `strict` | `false` | strict mode (one-time preflight before a mutation) |
+| `resume_budget` / `delta_budget` | 1200 / 250 tokens | context budgets (estimate 1 token ≈ 3 bytes; hard byte limit = 4×budget) |
+| `trigram` | `true` | trigram index for exact strings/hex (the largest part of the disk usage; turn off for large repos) |
+| `share_with` | `[]` | mutual sharing with other projects |
+
+## Background work
+
+Everything works without a daemon: hooks write directly, and a bounded background `men drain` (spool replay, reconcile scan,
+indexing, export) is started by the hooks themselves (a separate process, no waiting). `men worker` (optional, one per
+store) watches files via FSEvents/inotify; a watcher overflow or error triggers a reconciliation scan.
+
+## Backup and restore
+
+```sh
+men backup /Volumes/BACKUP/men            # consistent database snapshot (SQLite online backup) + incremental objects (hash check)
+men status                                # "last backup … events_not_covered" = events after the backup
+men restore /Volumes/BACKUP/men --into /Volumes/WORK/MEN/data-new --tombstones /Volumes/WORK/MEN/data/tombstones-ledger.json
+MEN_HOME=/Volumes/WORK/MEN/data-new men verify
+```
+
+Automatic backup (opt-in): in the web interface **System → Backup → Enable** (or `sqlite3 $MEN_HOME/men.db "INSERT OR REPLACE INTO meta VALUES('auto_backup_dest','/path')"`).
+The background `men drain` (which the hooks start themselves) makes an incremental backup to the same destination when the last one is older than 24 h and there are
+new events; if the destination is unavailable (e.g. the disk is not attached), it tries again next time and shows this in the interface.
+
+Restore works only into an **empty** installation and verifies the hash of every object. A damaged object in the source is not copied (it is reported).
+
+## Deletion (`men forget`)
+
+```sh
+men forget memory D-…        # preview of the consequences
+men forget path secrets.txt --yes --exclude
+men forget text "password123" --yes
+men forget event E-… --yes
+```
+
+Covers: the primary record (the event/memory content is deleted, the row stays as a tombstone to preserve ordering),
+derived indexes (FTS code/trigram/symbols/memory), objects nobody references any more, lines in the spool,
+Markdown export pages (regenerated). The tombstone (`tombstones` table + `tombstones-ledger.json`) prevents
+resurrection on spool replay, transcript import or restore.
+
+**Existing offline backups** still contain the deleted data — MEN does not modify them (they may be on a disk that is not
+attached). On `men restore`, MEN re-applies all deletions from the backup's ledger and from the ledger you pass
+with `--tombstones` (take it from the live installation), so deleted data does not come back even from an older backup.
+To remove it permanently from backups too: make a new backup after the deletion and delete the old `db/*.db` copies.
+
+### Checking for secrets stored under older rules
+
+```sh
+men audit          # this project; --all for all of them. Read-only: paths, rule kinds and counts — never values.
+```
+
+The secret rules apply to new writes. `men audit` shows what was stored earlier that today's rules would redact (some of the
+hits are ordinary assignments in code, e.g. `secret_key = get_option(…)`). Removal: `men forget path <path> --yes`, then
+`men snapshot` (also deletes the version history of that file), or `men forget text "<secret>" --yes`.
+
+## Indexes
+
+`men reindex` drops and rebuilds FTS/symbols from the stored objects and the journal (IDs stay the same).
+`men reindex --path src/net` works partially. `men gc` deletes unreferenced objects older than 24 h
+(writers hold a shared lock, GC an exclusive one — active writes are protected).
+
+## Who may do what (authority boundary)
+
+| Action | User (own terminal / web UI) | Model (MCP or `men` from Claude's Bash) |
+|---|---|---|
+| `remember` decision/cause/attempt | written as `user_claim` | written as `model_inference` (or `tool_observation` with evidence) |
+| rule (`instruction`) | active immediately | only a **proposal** |
+| `rule confirm` / `retract`, `forget --yes`, `config set strict`, `unintegrate` | allowed | refused (CLI exit 3 + `PreToolUse` deny) |
+
+`men` recognizes the agent's shell by `CLAUDECODE=1`. The message "men potvrdi R-…" is not executed if it arrives while a Bash
+command is running in the project (that is how a prompt forged by the agent itself arrives) — repeat it after the tool finishes, or confirm in the web interface. Only the user can set
+`scope=global` for knowledge. This protects against accidental or injected self-confirmation; a process left in the background, or a process that
+modifies the SQLite file directly, cannot be prevented from within MEN itself.
+
+## States and diagnostics
+
+| Symptom | What it means | What to do |
+|---|---|---|
+| `spool_backlog_files > 0` | the database was locked/unavailable; the events are durable in the spool | `men drain` (or the next hook) |
+| `DEGRADED` in status | neither the database nor the spool accepted the event (e.g. disk full) | free up space; the event was lost and this was reported |
+| `lag_events > 0` | received but not yet searchable | `men drain` |
+| scan `running` | the initial scan was interrupted | the next `men snapshot` continues the same snapshot |
+
+## MEN Hub
+
+A hub is an ordinary MEN store served by `men server`. Machines keep their own full store and sync with it.
+
+### Server
+
+| Way | Command |
+|---|---|
+| Docker + Caddy (automatic HTTPS) | edit `deploy/Caddyfile` (your domain), then `cd deploy && docker compose up -d` |
+| Plain Docker | `docker build -f deploy/Dockerfile -t men-hub . && docker run -d -p 7777:7777 -v men-data:/data men-hub` |
+| systemd (Debian/Ubuntu) | `sudo deploy/install-server.sh men.example.com` — builds from source, installs `men-hub.service` and Caddy |
+| By hand | `MEN_HOME=/srv/men men server --bind 127.0.0.1:7777` behind any TLS reverse proxy (SSE needs `flush_interval -1` or equivalent) |
+
+On first start without tokens the server creates an `admin` token and prints it once. Tokens:
+
+```sh
+men server token add laptop      # one per machine or person; shown once, stored as a SHA-256 hash
+men server token list
+men server token revoke laptop   # that machine can no longer sync or sign in
+```
+
+Optional, search by meaning on the hub: `men vectors install` (then restart the server; it indexes in the background).
+The hub does not run LLM consolidation itself — that happens on the machine where the conversation took place.
+
+### Machines
+
+```sh
+men remote add https://men.example.com --token men_…   # user only (Claude's shell gets exit 3)
+men remote sync                                       # now; otherwise automatically about once a minute
+men remote status                                     # hub, last sync, changes waiting to upload
+men remote remove                                     # disconnect; nothing is deleted anywhere
+```
+
+Plain `http://` is accepted only for localhost (or with `MEN_ALLOW_HTTP=1` on a network you trust, e.g. Tailscale).
+The token is kept in `<store>/remote.json` with mode 0600.
+
+### What is synced
+
+| Synced | Stays on the machine |
+|---|---|
+| projects (clones matched by git root commit), memories with all versions, events (the timeline), tasks, checkpoints, links, people & things with mentions, tombstones | file contents, snapshots, file history, symbols, vectors (rebuilt locally), sessions, settings |
+
+Changes are captured by SQLite triggers (only while a hub is configured), uploaded as whole rows and applied
+idempotently by stable id; the same entity met on two machines is merged by type and normalized name. A
+`men forget` (text or path) arriving from another machine is carried out locally as well, so forgetting is global.
+
+### Using the hub directly
+
+- **Web UI:** open the hub's address and sign in with a token (HttpOnly, SameSite=Strict cookie; `Secure` behind HTTPS).
+- **MCP over HTTP** at `/mcp` (Streamable HTTP, JSON responses), Bearer token. Tools: `men_projects`, `men_recall`
+  (all projects, or one), `men_entity`, `men_profile`, `men_timeline`, `men_remember` (stored as the model's claim,
+  origin `hub:<token name>`).
+
+  ```sh
+  claude mcp add --transport http men-hub https://men.example.com/mcp --header "Authorization: Bearer men_…"
+  ```
+- **API:** `GET /v1/hello`, `POST /v1/sync/push`, `GET /v1/sync/pull?inst=…&since=…`, `GET /v1/peers` (Bearer).
+
+## Durability — the cost
+
+macOS: `MEN_DURABILITY=full` (default) uses `F_FULLFSYNC` for commits and objects. `MEN_DURABILITY=fast`
+keeps `synchronous=FULL` (fsync), but without flushing the disk cache — faster, at the risk of losing the most recent writes on
+power loss. Measured in [BENCHMARKS.md](BENCHMARKS.md).

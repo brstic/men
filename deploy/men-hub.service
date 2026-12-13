@@ -1,0 +1,24 @@
+# systemd unit for a MEN Hub without Docker.
+#   sudo useradd --system --home /var/lib/men --create-home men
+#   sudo install -m 0755 target/release/men /usr/local/bin/men
+#   sudo cp deploy/men-hub.service /etc/systemd/system/ && sudo systemctl enable --now men-hub
+#   sudo -u men MEN_HOME=/var/lib/men men server token add laptop
+[Unit]
+Description=MEN Hub (shared memory for Claude Code)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=men
+Environment=MEN_HOME=/var/lib/men
+ExecStart=/usr/local/bin/men server --bind 127.0.0.1:7777
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/men
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,176 @@
+{
+  "environment": {
+    "hardware": "Apple M5",
+    "cores": "10",
+    "memory_bytes": "17179869184",
+    "os": "27.2.1",
+    "filesystem": "File System Personality: APFS; Protocol: USB; Solid State: Info not available;",
+    "durability": "SQLite WAL synchronous=FULL, fullfsync=true ; objekti: fsync(F_FULLFSYNC na macOS) + rename + fsync dir",
+    "men_version": "0.1.0"
+  },
+  "corpus": {
+    "path": "/Volumes/WORK/MEN/bench/corpus-100k",
+    "files_walked": 100002,
+    "bytes": 575022188
+  },
+  "repetitions": 200,
+  "commands": "men bench gen /Volumes/WORK/MEN/bench/corpus-100k N SEED && men bench run /Volumes/WORK/MEN/bench/corpus-100k /Volumes/WORK/MEN/bench/home-100k-final2 200",
+  "cold_start_ms": 3.69,
+  "warm_start_status_ms": {
+    "n": 20,
+    "p50": 3.37,
+    "p95": 3.83,
+    "p99": 3.92,
+    "max": 3.92
+  },
+  "initial_scan": {
+    "wall_ms": 58910.0,
+    "result": {
+      "walked": 100002,
+      "changed": 100002,
+      "by_status": {
+        "captured": 100002
+      }
+    },
+    "files_per_s": 1698.0,
+    "mb_per_s": 9.8
+  },
+  "concurrent_4_sessions_during_initial_scan": [
+    {
+      "session": 0,
+      "hook_ms": {
+        "n": 25,
+        "p50": 14.37,
+        "p95": 26.48,
+        "p99": 101.13,
+        "max": 101.13
+      },
+      "parallel_scan_skipped_locked": true
+    },
+    {
+      "session": 1,
+      "hook_ms": {
+        "n": 25,
+        "p50": 11.76,
+        "p95": 45.11,
+        "p99": 85.61,
+        "max": 85.61
+      },
+      "parallel_scan_skipped_locked": null
+    },
+    {
+      "session": 2,
+      "hook_ms": {
+        "n": 25,
+        "p50": 10.19,
+        "p95": 33.56,
+        "p99": 103.87,
+        "max": 103.87
+      },
+      "parallel_scan_skipped_locked": null
+    },
+    {
+      "session": 3,
+      "hook_ms": {
+        "n": 25,
+        "p50": 11.8,
+        "p95": 25.05,
+        "p99": 91.0,
+        "max": 91.0
+      },
+      "parallel_scan_skipped_locked": null
+    }
+  ],
+  "initial_index": {
+    "wall_ms": 275866.0,
+    "objects": 94928,
+    "symbols": 3128420,
+    "objects_per_s": 344.0
+  },
+  "hook_process_ms": {
+    "post_tool_use_write_capture": {
+      "n": 200,
+      "p50": 15.87,
+      "p95": 19.02,
+      "p99": 23.95,
+      "max": 34.64
+    },
+    "user_prompt_submit": {
+      "n": 50,
+      "p50": 16.2,
+      "p95": 17.83,
+      "p99": 20.41,
+      "max": 20.41
+    },
+    "uninitialized_dir_noop": {
+      "n": 30,
+      "p50": 3.17,
+      "p95": 3.37,
+      "p99": 3.37,
+      "max": 3.37
+    }
+  },
+  "durable_ack_in_process": {
+    "n": 200,
+    "p50": 0.7,
+    "p95": 1.93,
+    "p99": 3.1,
+    "max": 6.75
+  },
+  "exact_symbol_lookup_ms": {
+    "in_process": {
+      "n": 60,
+      "p50": 2.13,
+      "p95": 2.43,
+      "p99": 4.6,
+      "max": 6.33
+    },
+    "cli_process": {
+      "n": 15,
+      "p50": 8.53,
+      "p95": 9.52,
+      "p99": 11.85,
+      "max": 11.85
+    },
+    "first_result_accuracy": "60/60"
+  },
+  "lexical_recall_ms": {
+    "full_top10_in_process": {
+      "n": 40,
+      "p50": 51.17,
+      "p95": 57.96,
+      "p99": 71.5,
+      "max": 71.5
+    },
+    "first_result_in_process": {
+      "n": 40,
+      "p50": 49.99,
+      "p95": 52.12,
+      "p99": 52.16,
+      "max": 52.16
+    }
+  },
+  "time_to_searchable_after_edit_ms": {
+    "n": 10,
+    "p50": 64.84,
+    "p95": 143.13,
+    "p99": 143.13,
+    "max": 143.13
+  },
+  "worker_idle_cpu_percent": 0.1,
+  "peak_rss_kb": {
+    "scan": 67408,
+    "index_and_after": 424992,
+    "note": "RUSAGE_CHILDREN max — najveći pojedinačni proces"
+  },
+  "dedup": {
+    "current_files_with_content": 100002,
+    "distinct_objects": 94928
+  },
+  "disk": {
+    "men_home_bytes": 2428940152,
+    "db_bytes": 1883037696,
+    "objects_bytes": 545869688,
+    "amplification_vs_corpus": 4.22
+  }
+}

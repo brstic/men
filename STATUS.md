@@ -1,0 +1,256 @@
+# MEN — status and delivery criteria
+
+This file is the durable list of what is done and what is open, so the next Claude session can pick up immediately.
+Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
+Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
+
+## Changes 2026-12-14: English everywhere, MEN Hub (remote), new README
+
+- **English.** UI, CLI, hook context, handoffs, MCP descriptions, consolidation prompt (the model writes memories in
+  the conversation's language), docs. Serbian input keeps working: "nastavi", `men potvrdi`, Serbian time phrases
+  (`range_of` also parses English: "last week", "Dec 10", "in November", "last 3 days"), the Serbian search lexicon,
+  Serbian test-runner output. Old stored Serbian data (checkpoint summaries, the legacy CLAUDE.md marker, the
+  "(model, nepotvrđeno)" prefix) is still recognized.
+- **MEN Hub** (`src/remote.rs`, schema v8): `men server` runs a store as a hub (sync API, MCP over HTTP at `/mcp`,
+  the web UI behind a token login); `men remote add|sync|status|remove` connects a machine; `men server token add|list|revoke`.
+  Change capture by SQLite triggers into `sync_log` (only while a hub/remote is configured), row upserts by stable id,
+  projects matched across machines by git root commit, entities merged by (type, norm), forgetting (text/path)
+  propagated and executed on every machine, memories indexed on arrival. Checkouts/worktrees go to the hub but are not
+  pulled to other machines. Auto-sync from `drain` and the maintenance tick, at most once a minute.
+  User-only: `remote add/remove`, token add/revoke (exit 3 from an agent shell). Test: `tests/remote.rs`
+  (two machines + hub, MCP, login, revoke). Verified live: Linux Docker image (`deploy/Dockerfile`, 303 MB) running the
+  hub, a local store connected and synced 188 records, `/mcp` answered recall.
+- **Deploy kit:** `deploy/` — Dockerfile, docker-compose with Caddy (automatic HTTPS), systemd unit, `install-server.sh`.
+- **`men vectors install`** downloads the pinned embedding model (for new machines and servers).
+- **Fixes:** `consolidate::today()` uses the local date (the daily-limit test failed between local midnight and UTC
+  midnight); doctor counts the CLAUDE.md block under the legacy marker too; "site is x.dev"-style mentions are sites.
+- Tests: 58 (unit 17, acceptance 10, authority 7, global 1, memory 2, realworld 9, remote 1, scenarios 8, ui 3).
+
+## Changes 2026-12-13: MEN v2 — meaning, memory from conversations, people and things, "Brain" UI
+
+Plan and diagnosis: `docs/PLAN-2026-12.md`. Schema v7 (`vectors`, `entities`, `entity_mentions`, `consolidation`, `llm_usage`;
+memories: `origin`, `reviewed`, `importance`, `access_count`, `last_access_ms`, `valid_from_ms`).
+
+- **Search by meaning** (`src/embed.rs`): Model2Vec `potion-multilingual-128M` (rev 73908c3, dim 256, int8 vectors) in
+  `data/models/`. `men ui` holds the model and serves `locks/embed.sock` (hook: 150 ms deadline, otherwise words only); indexing runs
+  in the background of the UI server (87,400 vectors in 22 s on your store). Recall: semantic candidates + `cov = max(lexical, 0.85·cos)`;
+  symbols by meaning only for cos ≥ 0.40. Eval v2: R@1 98/108, **R@5 106/108** (words only: 105), MRR **0.944** (0.938), negatives 14/14,
+  **held-out 12/14** (11/14), p95 4.1 ms (`docs/results/eval-v2.json`, `eval-v2-lexical.json`).
+- **Memory from conversations** (`src/consolidate.rs`): Stop/PreCompact/SessionEnd → `men consolidate --session` in the background;
+  `maintain` catches sessions that went quiet without a hook. `claude -p --model haiku --tools "" --strict-mcp-config …` with a JSON schema;
+  secrets are redacted before sending; every record must cite an event ID from that batch; dedup by meaning (cos ≥ 0.90); changes become
+  new versions (CAS). Limit 40/day (`llm_usage`), switch `men settings set llm_consolidation off` (the model cannot change it).
+  The provenance of an automatic record is always `model_inference` + `origin=auto:llm`, `reviewed=0` → UI "To review".
+  Live check on a copy of your store: the a hardware firmware project session → 9 records (8 new, 1 new version) + 4 entities, 52 s, 1 call.
+- **People and things** (`src/entities.rs`): deterministic (e-mail, "Name (mail)", `ssh alias`, `alias (user@ip)`, IP, domains only
+  as a URL for .rs/.app/.io…) + from consolidation (people, companies, devices with a description). Duplicates merged auto↔llm. The card
+  is injected into the context when the name is mentioned in a prompt. MCP `men_entity`.
+- **Personal and context** (`src/context.rs`): `scope: personal`; SessionStart gets the profile + the most important project facts + the
+  project's people; `men_profile`, `men_timeline` ("last week", "10 Dec", "prošle nedelje", "poslednja 3 dana").
+- **Importance** (`src/maintain.rs`): kind + provenance + ln(1+uses) + 45-day forgetting; delivered memories count `access_count`.
+- **Fixes**: heredoc with a non-ASCII body (byte/char index → false test `python3 - --test`), `sed -i`/`cat`/`perl` are not tests
+  (CMDCLASS_VERSION 6 → reclassification); SQLite without `ln/exp` (importance computed in Rust).
+- **UI** (request: "like a brain, simple, not overwhelming"): the home page is the **Brain** — an interactive neuron network (canvas,
+  forces, zoom, click opens a card, signals when something happens), activity and knowledge charts; attention is a single button; new
+  pages **Me** and **Knowledge** (Correct/Fix/Discard); a project has an "Overview" (small brain + where we left off + what matters most);
+  System: Memory with a switch, technical details collapsed. ⌘K is grouped and finds people by question.
+- **Backup**: automatic every 24 h to `/Volumes/WORK/MEN/backups/men-auto` (first on 2026-12-13, up to event #36121).
+- Tests: `tests/memory.rs` (consolidation with a fake `claude`: evidence, personal, no secrets, limit/switch, profile at startup,
+  person card in a prompt, search), unit `entities`; 55 tests pass in total.
+
+## Changes 2026-12-11: MEN in every Claude session
+
+- `men integrate claude --global` / `men unintegrate claude --global`: hooks with `--global` in `~/.claude/settings.json`,
+  user-level MCP server `men` (via `claude mcp add -s user`), MEN block in `~/.claude/CLAUDE.md`. Enabled on this machine.
+- SessionStart in an uninitialized git repo initializes it (`auto_init` in `meta`: `git`/`off`); exceptions: no Git,
+  `$HOME`, tmp, MEN_HOME, `.nomen`.
+- The global hook steps aside where a project has its own MEN hooks (no duplicate events). `men status`, `men doctor` and the web UI
+  show the global integration.
+- Test `tests/global.rs`; live check: `claude -p` in a new repo `bench/global-live` → repo initialized, file and request recorded.
+
+## Changes 2026-11-30 (from real use on a hardware firmware project)
+
+- **Command classification** (`src/cmdclass.rs`): exploratory (grep/ls/find… — their exit 1 is not a problem), test, build/run.
+  Tests also include `./build.sh test`, `python3 tests/x.py`, `make flash-test`… In real data: 0 → 11 recognized tests.
+- **An exit code through a pipe is not trusted**: `./build.sh test | tail` exits with 0 even when tests fail. The outcome is read from
+  the output (English and Serbian formats: "29 od 29 testova prošlo", "83 provera, 0 ne prolazi", "NIJE PROŠLA"); if the output is
+  unclear → `unverified`, never a silent pass. In real data this uncovered 5 failures the pipe had hidden.
+- **Noise-free handoff**: a failed grep is not "open"; a failed build command counts only at the end of the work and only if the same
+  command did not succeed later; living documents (STATUS.md) are not "implementation"; old decisions are not repeated (only from the
+  current thread + a counter); last 3 requests; "The model stated at the end (a claim, not evidence)"; tests by signature
+  (`build.sh test`), not by the whole chain.
+- **Thread titles**: a trivial first prompt ("does it work?") is not a title; `men_checkpoint(title=…)`; `/clear` starts a new thread;
+  synthetic prompts (compaction summary, notifications) are a system event, not a user request.
+- **Authority boundary**: `men` run from the agent's shell (`CLAUDECODE=1`) is the model — `remember`/`rule add` only propose;
+  `rule confirm|retract`, `forget --yes`, `config set strict`, `unintegrate` are refused (exit 3); the `PreToolUse` hook refuses the same
+  actions (and workarounds) in every mode. Verified live (`examples/live_claude.sh`, session 3).
+- **Storage**: position-less trigram index (schema v6) — your store 126 → 53 MB, test corpus −36% disk; no empty snapshots
+  (1261 deleted); an identical re-capture does not create a new file version.
+- **Web interface** (`men ui`, http://men.localhost): Today / Project (Resume, Timeline, Knowledge, Files time machine,
+  Tests) / System / ⌘K; actions protected by a token; automatic backup (opt-in).
+- Tests: `tests/realworld.rs` (9), `tests/authority.rs` (7), `tests/ui.rs` (3), unit `cmdclass` (6) + `hooks` (2).
+- **Ranking v2 + evaluation v2** (`tests/eval/dataset-v2.json`: 62 files, 48 memories, 122 questions, of which 14 negative and 14
+  held-out): Recall@1 98/108 (plain FTS 50/108), Recall@5 105/108 (80/108), MRR 0.938 (0.576), negatives 14/14 (3/14),
+  held-out Recall@5 11/14 (3/14). Concept coverage, Serbian morphology, lexicon v2, qualified names, a penalty for test
+  files on "where" questions, supersede chains. `why_block` on 100k files: 7–25 s → 30–60 ms.
+- **Indexer**: cached SQL statements, `synchronous=NORMAL` + less frequent checkpoints + a larger cache for derived indexes only; hooks do
+  not pay for the WAL checkpoint (the background drain does it).
+- **UI security**: untrusted strings (file paths, IDs from the URL) never enter inline handlers (test in `tests/ui.rs`).
+- **Late changes (01:00–01:40)**: a hook starts a background `drain` when `men.db-wal` exceeds 16 MB (checkpoint; at most once every 30 s,
+  and `journal_size_limit` = 8 MB truncates the WAL after a checkpoint — measured 17.8 → 8.4 MB while another connection keeps the store
+  open); narrow UI window: the sidebar becomes a compact top bar; **fixed a race in the event index**: `drain_events` read the cursor
+  outside the transaction, so parallel searches wrote the same event into `fts_mem` several times (old version: 1050 rows for 150 events
+  with 8 parallel searches; test `parallel_event_indexing_does_not_duplicate`); existing duplicates are removed once in `drain`; `men ui --autostart on`
+  (the SessionStart hook brings the interface up if it is not running; test `ui_autostart_from_session_start_hook`); UI "Last 7 days" and "How it works";
+  ⌘K from the home page searches all projects (results merged by score, labeled by project); recall searches memories and events
+  separately (the journal does not push memories out of the top N; eval v1/v2 unchanged); `men status` is readable (local time, backup coverage);
+  **independent code reviews (3 agents, read-only) → fixed**: a late scan observation no longer stays under a newer tool
+  snapshot as a false "latest" version (it gets a new snapshot, and anything older than what is recorded is skipped); content forgotten
+  during a scan does not come back; `reclassify` reads `tool_calls` in a transaction (previously it put 32/300 finished calls back to
+  `running`); a parallel `drain` does not crash on a spool file that was already processed; memory CAS does not take a `conflict` row as the
+  current version; a second compaction of the same session is a new `session_start` (the context epoch grows); an attribution event does
+  not clear the stat cache; UI server: at most 200 connections, headers ≤ 64 KB, 15 s deadline (previously it fell over at ~4100
+  connections and 400 MB RSS on a header without a newline); the same knowledge/rule/file/version counts on the home page, project and
+  cards; the token renews itself after a server restart.
+  **Authority (4th review)**: the model could "confirm" a rule by calling `men hook UserPromptSubmit` itself through a heredoc.
+  Now: `PreToolUse` refuses that form anywhere in the command text (except plain reading), and a "men potvrdi/men pravilo" that arrives while
+  a Bash call is in progress in the project (last 10 min) is not executed — a forged prompt always arrives during its own Bash call.
+  Limit: a process the model leaves in the background to send a prompt after the command ends, or a direct write into SQLite, cannot be
+  prevented from inside MEN (the hook and Bash share the same environment; verified: only `CLAUDE_PROJECT_DIR` tells them apart). The model
+  can no longer write `scope=global` for decisions/facts/constraints (they are written for the project). Classification: `cargo test || true`
+  reads the outcome from the output; "fail 2", "Nije prošao", "nisu prošla" = failure; `(2/3)` is a progress counter; `git commit -m "…cargo test…"`,
+  `ruff check`, `cargo test --no-run` are not tests. The CONFLICT line shows the active version, not the newer proposal.
+  **Safety of the user's files and deletions (5th review)**: `integrate` no longer treats an unreadable/non-UTF-8 file as empty
+  (previously a `CLAUDE.md` in Windows-1250 was reduced to the MEN block), does not crash on or overwrite settings of an unexpected shape,
+  writes through a symlink, does not delete the user's empty hook groups; the MEN block in `CLAUDE.md` is recognized as a BEGIN…END pair (an
+  orphan BEGIN no longer swallows the user's text, no block duplication); `men backup` refuses a destination inside the store and removes
+  forgotten objects from the incremental backup; `forget text` matches literally (no `%`/`_` wildcards, at least 3 characters) and cleans task
+  titles; export cannot write outside `Memory/` (session ID from hook input). Test `integrate_backup_export_do_not_damage_user_data`.
+  **Reading (6th review)**: `men search --as-of T` no longer returns symbols or paths from versions that did not exist at time T;
+  `men snapshot --restore` and `file:…@S…` refuse a snapshot of another worktree/project (`SCOPE_VIOLATION`) and a nonexistent `S#n`.
+  By design: a memory with `scope=worktree` is visible in the default search from another worktree of the same project, with the
+  label "recorded in another worktree" and a lower rank (`--scope worktree` excludes it).
+  **Secrets (7th review)**: the path policy is case-insensitive (`.ENV`, `ID_RSA`, `Secrets.YAML`) and covers
+  `.npmrc`, `*.env`, `.envrc`, `.kube/`, `kubeconfig`, `.git-credentials`, `.docker/config.json`, `.pgpass`, `.htpasswd`,
+  `*.tfstate`, `service-account*.json`, `secret(s).{yml,yaml,json,toml,ini,env}`; redaction also catches `DB_PASSWORD=…`,
+  `AWS_SECRET_ACCESS_KEY`, `*_TOKEN=…`, `Authorization: Bearer/Basic …`, quoted values with spaces, `curl -u`,
+  `mysql -p…`, `--password`, passwords with `@` in a URL, PGP blocks, npm tokens. Test `secrets_do_not_reach_the_store_in_clear_text`
+  (19 made-up secrets through every channel → 0 in the store and export; the old version left them in). The new rules apply to new
+  writes: what an older version already wrote is not redacted after the fact (`men forget text "<secret>" --yes`).
+  `forget` now deletes with `secure_delete` and truncates the WAL (measured: after `forget text` only tombstone records remain in `men.db`);
+  `unintegrate` also removes `/Memory/` from `.git/info/exclude`; two simultaneous deliveries of the same prompt no longer create two tasks.
+  **Knowledge scope**: when many `global` records originated in a single project, the home page shows this under "Needs your attention"
+  and offers "Move back to the originating project" (`POST /api/memory/scope_origin`, only with the page token; rules are not touched).
+  `men audit [--all]` (read-only) lists which stored files/events/memories contain text that today's rules would redact.
+  **Known, not fixed (deletion)**: `forget text` keeps the requested text in clear text in the `tombstones` table and
+  `tombstones-ledger.json` — it is needed to re-apply the deletion to older backups on restore.
+  **Known, not fixed**: `tombstones-ledger.json` and spool cleanup during `forget` have no locking (narrow window, not reproduced); the indexer may
+  write an FTS row for an object forgotten while a batch was being prepared; `UserPromptSubmit` without `prompt_id` dedups by the input hash.
+  CLAUDE.md block: checkpoint `title`, tests without `| tail`, a ban on self-confirming rules from Bash; more synthetic prompts filtered
+  (Stop-hook notice, `[Image: …]`). False-refusal check: 1281 real Bash commands from the journal → 0 refused by `PreToolUse`.
+
+### Known issue (2026-11-30 ~01:00): UI under launchd
+`com.men.ui` (launchd) stopped working overnight: every `men` process launchd starts **hangs in `open()`** as soon as it touches
+`/Volumes/WORK` (both the old binary and a copy on the internal disk, as soon as it opens the store), while the same binary works from a terminal.
+Confirmed in the system log (`/usr/bin/log stream`, not zsh's built-in `log`): `sandboxd: request approval` →
+`tccd AUTHREQ … binary_path=/Volumes/WORK/MEN/bin/men, service=kTCCServiceSystemPolicyAllFiles … authValue=0` → the approval request
+never gets an answer. So macOS (TCC) is waiting for the user to approve `men`'s access to the external disk; the dialog was not on a
+visible screen (probably another Space). TCC tracks `men` by path + signature; the binary is ad-hoc signed, so every new version
+may ask for approval again. Workaround for now: the agent is disabled
+(`launchctl bootout gui/$(id -u)/com.men.ui`), and the server was started from a Claude session (`nohup bin/men ui --port 7777`).
+The workaround that is enabled: `men ui --autostart on` — the `SessionStart` hook brings the interface up on port 7777 if it is not
+running (it inherits disk access from Claude Code). Permanent fix for launchd: the user needs to grant access (System Settings → Privacy & Security → Files and Folders / Full Disk Access for
+`/Volumes/WORK/MEN/bin/men`), then `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.men.ui.plist`.
+Hooks and MCP are not affected (Claude Code starts them, and it has access).
+
+### Remaining search misses (eval v2, honestly)
+- held-out: "kada ističe licenca" (the answer says "rok od 12 meseci"), "gde se zaključava nalog posle previše pokušaja"
+  (`tooManyAttempts`/`LOCKOUT`), "kako se zove funkcija za skok u aplikaciju" ("skok" → `jump` is not in the lexicon) — without the
+  semantic (embeddings) mode, paraphrases like these stay weak.
+- Rank 2 instead of 1 when code contains the same words as the requested decision/failure (e.g. "koja je CAN brzina").
+- The "confident" score threshold (5.0) for negative questions is not a clean boundary (3 correct answers below the threshold); only 14 negatives.
+
+## How to check everything at once
+
+```sh
+cd /Volumes/WORK/MEN/engine
+cargo test --release                                   # 13 unit + 10 acceptance/MCP + 8 scenarios + 9 realworld + 7 authority + 3 ui (50 tests)
+./examples/vertical_slice.sh                           # phase 1 (protocol-faithful hook payloads)
+./target/release/men eval run tests/eval/dataset-v2.json   # and dataset-v1.json
+./examples/live_claude.sh                              # live check with `claude -p` (spends tokens)
+```
+
+## Phases
+
+| Phase | Status | Command | Result |
+|---|---|---|---|
+| 1. Vertical slice | ✅ | `examples/vertical_slice.sh` | init → integrate → prompt → Edit of an uncommitted file → real failing test (exit 1) → rationale via MCP → kill -9 mid-write → new session 21 days later → handoff with the cause and the next command → Markdown evidence (`rg` works without MEN) |
+| 2. Reliable history | ✅ | `cargo test --test acceptance` | spool/replay, dedup, incremental snapshots, concurrent sessions, as-of, backup/restore, crash at 7 write branches |
+| 3. Search and knowledge | ✅ (lexical) | `cargo test --test scenarios`, `men eval run …` | FTS + trigram + tree-sitter symbols (C/C++/PHP/JS/TS/TSX/Python), decisions, rules (proposal → user confirmation), staleness, as-of, Serbian–English lexicon, intent ranking |
+| 4. Product | ✅ | `docs/*`, `men doctor`, `men bench …` | Markdown export, partial reindex, doctor, migrations (v1–v4), (un)installation, sample configuration, benchmark, operations guide |
+
+## Required acceptance tests (tests/acceptance.rs)
+
+| # | Test | Status |
+|---|---|---|
+| 1 | the model never calls the memory tool → a new session finds the change, the command outcome, the open task; rationale "unknown" | ✅ `a1_no_memory_tool_calls_still_handoff` |
+| 2 | decision 3 weeks ago in worktree A, different implementation in B → difference shown, old test ≠ today's success | ✅ `a2_two_worktrees_decision_diff_and_no_stale_success` |
+| 3 | two sessions on the same task at the same time → nothing lost, no misattribution | ✅ `a3_concurrent_sessions_same_task` |
+| 4 | kill at every write branch → acknowledged events exactly once, objects readable, safe retry | ✅ `a4_crash_at_every_write_branch` (7 points) |
+| 5 | deleted uncommitted file → exact bytes; lost watcher event → scan; intermediate state = gap | ✅ `a5_deleted_uncommitted_file_and_coverage_gap` |
+| 6 | compaction, resume, daemon crash, full disk, unavailable MCP, partial transcript, double delivery → no loop | ✅ `a6_robustness_no_infinite_loops` |
+| 7 | backup → restore onto an empty disk → same historical query; reindex → same IDs | ✅ `a7_backup_restore_and_reindex_stable_ids` |
+| 8 | fake instruction + secret marker through a file/tool output/message → authority, isolation, marker nowhere | ✅ `a8_injection_authority_isolation_and_secret_absence` |
+| 9 | integrate twice, then remove → the user's hooks and rules untouched | ✅ `a9_integrate_twice_then_remove_preserves_user_config` |
+| + | MCP contract (handshake, pagination, validation, error codes) | ✅ `mcp_protocol_contract` |
+
+## Scenarios from §1 (tests/scenarios.rs)
+
+- ✅ "continue where we left off" → handoff; two equally likely threads → options (`ambiguous_threads_return_options`)
+- ✅ "why did we write it like this?" → symbol, code then, decision, rejected alternative, test, diff (`s2_…`)
+- ✅ the version of a function from yesterday's session before a refactor, never committed; rename → candidate (`s3_…`)
+- ✅ "remember … we always run tests with this command", then "change that rule" (`s4_…`)
+- ✅ Serbian query over English code (`serbian_query_over_english_code`), strict mode, delta dedup
+
+## Implemented / measured / unverified
+
+**Implemented:** a single `men` binary (CLI + hooks + MCP stdio + worker); SQLite WAL journal with idempotency,
+durable spool and replay, CAS objects with a durability barrier, incremental snapshots with a coverage manifest and restore into a
+new directory; identities for installation/project/checkout/worktree/session/task (UUID in the git dir, copy ≠ move, linking
+clones); knowledge with provenance (user_claim/tool_observation/model_inference), links supersedes/contradicts/derived_from/
+affects_symbol/verified_by, expiry, revalidation by path; rules only through the user flow; handoff "believed vs.
+disk now"; recall (path, symbol, string, hex, FTS, intent, as-of, Serbian–English lexicon v1, budget, cursor); 6 MCP tools
+with JSON Schema and error codes; integration/undo; Markdown export with conflicts and note import; backup/restore/verify/
+forget with a tombstone ledger; strict mode; transcript import (adapter v1); benchmark and evaluation.
+
+**Measured** (docs/BENCHMARKS.md, docs/results/, 2026-11-30 02:37, final version): 100k files — hook p95 19.8 ms,
+UserPromptSubmit p95 18.8 ms, exact lookup p95 2.6 ms, lexical p95 58 ms, durable ACK p95 1.6 ms, scan 1,763 files/s, index
+395 obj/s, disk 4.2×; hook during the initial scan (4 sessions) p95 18–20 ms. 10k: hook p95 16 ms, lexical p95 24 ms. Eval v2 —
+Recall@1 98/108 (FTS 50/108), Recall@5 105/108 (80/108), MRR 0.938 (0.576), negatives 14/14 (3/14), held-out Recall@5 11/14
+(3/14), exact symbol 60/60 at 10k (the earlier 59/60 was a sampling error in the measurement: a symbol from an old version of a file), 0 stale
+shown as active; eval v1 20/20.
+
+**Verified live** (`examples/live_claude.sh`, Claude Code 2.1.332, haiku; repeated 2026-11-30 with the final version, including the refused self-confirmation of a rule): hooks SessionStart/UserPromptSubmit/Pre/PostToolUse/
+PostToolUseFailure/Stop/SessionEnd with real fields; a new session given "continue where we left off" named the exact open item and the
+evidence ID without a single memory-tool call in the first session. Schema migration v3→v5 verified on an existing store.
+
+**Unverified:** interactive MCP approval, live compaction (fixture only), live `PermissionDenied`, Linux,
+MCP 2026-07-28 `server/discover` against a live client, semantic mode (does not exist).
+
+## Limitations (honestly)
+
+- **Semantic (embeddings) mode is not implemented.** Only the lexical mode exists; recall has been measured only for it.
+- Symbol references are **syntactic** (tree-sitter identifiers); there is no confirmed semantic link (no LSP).
+- Attribution of changes made from Bash/an editor is **probabilistic** (tool window + mtime); on overlap → `uncertain`.
+- Deduplication of UserPromptSubmit without `prompt_id` is approximate (hash of the raw stdin).
+- The MCP server does not receive `session_id`; it infers it only when it is unique.
+- `server/discover` (MCP 2026-07-28) has not been verified against a live client.
+- Linux: the code is portable (flock, inotify via `notify`, no F_FULLFSYNC), but **it has not been tested on Linux**.
+- Disk: the trigram index is the largest part of the store (see BENCHMARKS); it can be turned off (`trigram: false`).
+- The transcript adapter targets an undocumented format; it reports "unsupported" instead of guessing.
+
+## Next steps (proposal)
+
+1. Optional local embeddings backend (batch, versioned model), measured against lexical.
+2. LSP-based confirmation of semantic references.
+3. CI on Linux.

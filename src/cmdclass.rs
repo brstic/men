@@ -1,0 +1,590 @@
+//! Shell command classification: exploratory (read-only) vs test vs build/run, pipeline
+//! exit-code reliability, and pass/fail verdicts read from test output.
+//! Used to keep handoffs honest: a failed `grep` is not an open problem, and
+//! `./build.sh test | tail` exiting 0 does not prove the tests passed.
+use regex::Regex;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Class {
+    Exploratory,
+    Test,
+    Work, // build / run / mutate
+}
+
+/// Split into `&&`/`||`/`;`/newline segments, each a list of `|` pipeline stages (quote-aware).
+pub fn segments(cmd: &str) -> Vec<Vec<String>> {
+    let mut segs: Vec<Vec<String>> = vec![];
+    let mut stages: Vec<String> = vec![];
+    let mut cur = String::new();
+    let b: Vec<char> = cmd.chars().collect();
+    let (mut i, mut sq, mut dq, mut heredoc_end): (usize, bool, bool, Option<String>) = (0, false, false, None);
+    let mut depth = 0i32; // $( ... ) / ( ... )
+    while i < b.len() {
+        let c = b[i];
+        if let Some(tag) = &heredoc_end {
+            // swallow heredoc body until the terminator line
+            // search in chars, not bytes: a body with non-ASCII text („…”, —, č) must not shift the cursor
+            // into the next command (a byte offset used as a char index once turned `python3 - <<EOF … EOF;
+            // node --test x` into the signature `python3 - --test`)
+            let needle: Vec<char> = std::iter::once('\n').chain(tag.chars()).collect();
+            let found = (i..b.len().saturating_sub(needle.len() - 1)).find(|&k| {
+                b[k..k + needle.len()] == needle[..] && (k + needle.len() == b.len() || b[k + needle.len()] == '\n' || b[k + needle.len()] == ' ' || b[k + needle.len()] == ';')
+            });
+            match found {
+                Some(k) => i = k + needle.len(),
+                None => i = b.len(),
+            }
+            heredoc_end = None;
+            continue;
+        }
+        if sq {
+            if c == '\'' {
+                sq = false;
+            }
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if dq {
+            if c == '\\' && i + 1 < b.len() {
+                cur.push(c);
+                cur.push(b[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                dq = false;
+            }
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' => {
+                sq = true;
+                cur.push(c);
+            }
+            '"' => {
+                dq = true;
+                cur.push(c);
+            }
+            '\\' if i + 1 < b.len() => {
+                if b[i + 1] == '\n' {
+                    cur.push(' '); // line continuation
+                } else {
+                    cur.push(c);
+                    cur.push(b[i + 1]);
+                }
+                i += 1;
+            }
+            // only $( … ) is opaque; a plain subshell "( a; b )" is split like top-level commands
+            '(' if i > 0 && b[i - 1] == '$' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                cur.push(c);
+            }
+            '(' | ')' | '{' | '}' if cur.trim().is_empty() || c == ')' || c == '}' => {
+                cur.push(' ');
+            }
+            '<' if i + 1 < b.len() && b[i + 1] == '<' && depth <= 0 => {
+                // heredoc: <<EOF, <<'EOF', <<-EOF
+                let mut j = i + 2;
+                if j < b.len() && b[j] == '-' {
+                    j += 1;
+                }
+                while j < b.len() && b[j] == ' ' {
+                    j += 1;
+                }
+                let mut tag = String::new();
+                while j < b.len() && !b[j].is_whitespace() && !";&|".contains(b[j]) {
+                    if b[j] != '\'' && b[j] != '"' {
+                        tag.push(b[j]);
+                    }
+                    j += 1;
+                }
+                cur.push_str("<<HEREDOC");
+                if !tag.is_empty() {
+                    // rest of this line still belongs to the command; body starts after newline
+                    let mut k = j;
+                    while k < b.len() && b[k] != '\n' {
+                        cur.push(b[k]);
+                        k += 1;
+                    }
+                    i = k;
+                    heredoc_end = Some(tag);
+                    continue;
+                }
+                i = j;
+                continue;
+            }
+            '|' if depth <= 0 => {
+                if i + 1 < b.len() && b[i + 1] == '|' {
+                    stages.push(std::mem::take(&mut cur));
+                    segs.push(std::mem::take(&mut stages));
+                    i += 1;
+                } else {
+                    stages.push(std::mem::take(&mut cur));
+                }
+            }
+            '&' if depth <= 0 && i + 1 < b.len() && b[i + 1] == '&' => {
+                stages.push(std::mem::take(&mut cur));
+                segs.push(std::mem::take(&mut stages));
+                i += 1;
+            }
+            ';' | '\n' if depth <= 0 => {
+                stages.push(std::mem::take(&mut cur));
+                segs.push(std::mem::take(&mut stages));
+            }
+            _ => cur.push(c),
+        }
+        i += 1;
+    }
+    stages.push(cur);
+    segs.push(stages);
+    segs.into_iter()
+        .map(|s| s.into_iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Shell-like word splitting (quotes group, backslash escapes); quotes are removed.
+fn words(stage: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let (mut sq, mut dq, mut any) = (false, false, false);
+    let mut it = stage.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\'' if !dq => {
+                sq = !sq;
+                any = true;
+            }
+            '"' if !sq => {
+                dq = !dq;
+                any = true;
+            }
+            '\\' if !sq => {
+                if let Some(n) = it.next() {
+                    cur.push(n);
+                }
+            }
+            c if c.is_whitespace() && !sq && !dq => {
+                if !cur.is_empty() || any {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() || any {
+        out.push(cur);
+    }
+    out
+}
+
+/// Program name (basename) and remaining args, skipping env assignments and wrappers.
+pub fn program(stage: &str) -> (String, Vec<String>) {
+    // `x=$(cmd …)` runs cmd: classify the inner command
+    let stage_owned;
+    let mut stage = stage.trim();
+    if let Some(pos) = stage.find("=$(") {
+        if stage[..pos].chars().all(|c| c.is_alphanumeric() || c == '_') {
+            stage_owned = stage[pos + 3..].trim_end_matches(')').to_string();
+            stage = &stage_owned;
+        }
+    }
+    let w = words(stage);
+    let mut i = 0;
+    // shell control flow: `for x in …`, `done`, `fi` run nothing themselves; `do cmd`/`then cmd`/`if cmd` run cmd
+    if let Some(first) = w.first() {
+        if matches!(first.as_str(), "for" | "select" | "case" | "done" | "fi" | "esac" | "function") {
+            return (String::new(), vec![]);
+        }
+    }
+    while i < w.len() && matches!(w[i].as_str(), "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!") {
+        i += 1;
+    }
+    while i < w.len() {
+        let t = &w[i];
+        let is_assign = t.contains('=') && !t.starts_with('-') && t.split('=').next().map(|k| !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_')).unwrap_or(false);
+        if is_assign || matches!(t.as_str(), "sudo" | "time" | "env" | "nohup" | "exec" | "command" | "nice" | "caffeinate") {
+            i += 1;
+            continue;
+        }
+        if t == "timeout" || t == "gtimeout" {
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    if i >= w.len() {
+        return (String::new(), vec![]);
+    }
+    let prog = w[i].rsplit('/').next().unwrap_or(&w[i]).to_string();
+    (prog, w[i + 1..].to_vec())
+}
+
+const READONLY: &[&str] = &[
+    "ls", "grep", "rg", "egrep", "fgrep", "find", "fd", "cat", "bat", "head", "tail", "wc", "awk", "echo", "printf", "file", "stat", "du", "df", "which",
+    "type", "test", "[", "[[", "diff", "cmp", "sort", "uniq", "cut", "tr", "xxd", "hexdump", "od", "strings", "nm", "objdump", "readelf", "otool", "size",
+    "jq", "yq", "tree", "pwd", "date", "printenv", "ps", "pgrep", "lsof", "sleep", "true", "false", "basename", "dirname", "realpath", "readlink", "shasum",
+    "md5", "md5sum", "sha256sum", "cd", "export", "set", "unset", "source", ".", "less", "more", "column", "nl", "tac", "rev", "comm", "paste", "expr", "seq",
+    "uname", "hostname", "whoami", "id", "sw_vers", "sysctl", "ioreg", "system_profiler", "lsusb", "ifconfig", "mdfind", "mdls", "plutil", "defaults",
+    "sqlite3", "curl", "wget", "ping", "nc", "open", "xargs", "tee", "touch", "mkdir", "pushd", "popd", "wait", "kill", "pkill", "launchctl", "men",
+];
+const GIT_READONLY: &[&str] = &[
+    "log", "show", "diff", "status", "branch", "rev-parse", "rev-list", "ls-files", "ls-tree", "blame", "describe", "remote", "check-ignore", "grep",
+    "cat-file", "tag", "shortlog", "reflog", "worktree", "config", "stash", "merge-base", "name-rev", "for-each-ref", "count-objects", "fetch",
+];
+
+fn stage_readonly(stage: &str) -> bool {
+    let (p, args) = program(stage);
+    if p.is_empty() {
+        return true;
+    }
+    if p == "git" {
+        let sub = args.iter().find(|a| !a.starts_with('-') && !a.contains('/')).map(|s| s.as_str()).unwrap_or("");
+        // `git -C path sub`
+        let sub = if args.first().map(|a| a == "-C").unwrap_or(false) { args.get(2).map(|s| s.as_str()).unwrap_or("") } else { sub };
+        return GIT_READONLY.contains(&sub);
+    }
+    if p == "sed" {
+        return !args.iter().any(|a| a == "-i" || a.starts_with("-i"));
+    }
+    READONLY.contains(&p.as_str())
+}
+
+const RUNNERS: &[&str] = &[
+    "cargo test", "cargo nextest", "pytest", "-m pytest", "-m unittest", "unittest discover", "npm test", "npm run test", "pnpm test", "yarn test", "jest",
+    "vitest", "go test", "ctest", "phpunit", "mocha", "rspec", "gradle test", "gradlew test", "mvn test", "swift test", "dotnet test", "bun test", "deno test",
+    "tox", "nox", "xcodebuild test",
+];
+
+fn test_word() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    // a path/arg component that is a test word: test, tests, bltest, test_x.py, x_test.go, x.spec.ts, check, selftest
+    R.get_or_init(|| Regex::new(r"(?i)(^|[/_.:\-])(self|unit|bl|smoke|e2e|integration)?(tests?|spec|check)([/_.:\-]|$)|^test").unwrap())
+}
+
+/// Is this pipeline stage a test invocation? (never for read-only programs)
+fn stage_is_test(stage: &str, rules: &[String]) -> bool {
+    if stage_readonly(stage) {
+        return false;
+    }
+    let l = stage.to_lowercase();
+    let (p, args) = program(stage);
+    // a runner name inside another program's arguments (`git commit -m "fix cargo test"`) is not a test run;
+    // linters/formatters with a `check` subcommand are not tests; nor is compiling/listing tests without running
+    // text editors/filters (`sed -i 's/ORCH_TEST_BAD/…/'`, `perl -pi`, `cat > x.test.ts <<EOF`) edit files, they never run tests
+    if matches!(p.as_str(), "sed" | "gsed" | "perl" | "awk" | "gawk" | "cat" | "tee" | "patch" | "ed" | "ex" | "vi" | "vim" | "nano" | "install" | "mkdir" | "touch") {
+        return false;
+    }
+    // an interpreter fed a script on stdin (`python3 - <<EOF`, `node -`) runs that script; its body is not seen here
+    if matches!(p.as_str(), "python" | "python3" | "node" | "ruby" | "bash" | "sh" | "zsh" | "perl" | "php") && args.first().map(|a| a == "-" || a.starts_with("<<")).unwrap_or(false) {
+        return false;
+    }
+    if matches!(p.as_str(), "git" | "rm" | "mv" | "cp" | "ln" | "chmod" | "tar" | "zip" | "unzip" | "rsync" | "brew" | "docker" | "kill" | "echo" | "printf" | "gh"
+        | "ruff" | "eslint" | "mypy" | "flake8" | "black" | "prettier" | "tsc" | "biome" | "pylint" | "clippy-driver")
+    {
+        return false;
+    }
+    if l.contains("--no-run") || l.contains("--collect-only") || l.contains("--list-tests") {
+        return false;
+    }
+    if RUNNERS.iter().any(|r| l.contains(r)) || rules.iter().any(|r| !r.is_empty() && l.contains(&r.to_lowercase())) {
+        return true;
+    }
+    if matches!(p.as_str(), "rm" | "mv" | "cp" | "ln" | "chmod" | "git" | "tar" | "zip" | "unzip" | "rsync" | "brew" | "pip" | "pip3" | "npm" | "cargo" | "docker" | "kill") {
+        // package/build managers: only explicit test subcommands (handled by RUNNERS) or `npm run <x test x>`
+        if matches!(p.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
+            return args.iter().skip(1).take(1).any(|a| test_word().is_match(a));
+        }
+        return false;
+    }
+    if test_word().is_match(&p) {
+        return true;
+    }
+    // interpreter/script/make with a test-looking target or script path
+    args.iter().filter(|a| !a.starts_with('-') && !a.contains('=') && !a.starts_with('>') && !a.starts_with('<')).take(4).any(|a| test_word().is_match(a))
+}
+
+pub fn has_pipefail(cmd: &str) -> bool {
+    cmd.contains("pipefail") || cmd.contains("PIPESTATUS")
+}
+
+#[derive(Debug, Clone)]
+pub struct CmdInfo {
+    pub class: Class,
+    /// test segment is followed by a pipe without pipefail → exit code belongs to the last stage
+    pub piped: bool,
+    /// later segments run regardless (`;`) → overall exit code is not the test's
+    pub signature: String,
+}
+
+pub fn analyze(cmd: &str, rules: &[String]) -> CmdInfo {
+    let segs = segments(cmd);
+    let mut class = Class::Exploratory;
+    let mut piped = false;
+    let mut signature = String::new();
+    let n = segs.len();
+    for (si, stages) in segs.iter().enumerate() {
+        let first = &stages[0];
+        if stage_is_test(first, rules) {
+            class = Class::Test;
+            // unreliable exit: piped into something else, or not the last segment joined by `;`
+            // … or followed by `|| …`, which turns a failing test into exit 0
+            if (stages.len() > 1 && !has_pipefail(cmd)) || (si + 1 < n && (cmd_joined_by_semicolon(cmd) || cmd.contains("||"))) {
+                piped = true;
+            }
+            signature = sig(first);
+            break;
+        }
+        if !stages.iter().all(|s| stage_readonly(s)) && class == Class::Exploratory {
+            class = Class::Work;
+            signature = sig(stages.iter().find(|s| !stage_readonly(s)).unwrap_or(first));
+            if stages.len() > 1 && !has_pipefail(cmd) && !stage_readonly(first) {
+                piped = true;
+            }
+        }
+    }
+    CmdInfo { class, piped, signature }
+}
+
+fn cmd_joined_by_semicolon(cmd: &str) -> bool {
+    // crude: a `;` or newline outside quotes after the test segment makes later commands decide the exit code
+    segments(cmd).len() > 1 && (cmd.contains(';') || cmd.contains('\n')) && !cmd.contains("set -e")
+}
+
+fn sig(stage: &str) -> String {
+    let (p, args) = program(stage);
+    // program + up to 3 leading args (redirections dropped): stable identity of "the same command"
+    let mut a: Vec<String> = vec![];
+    let mut skip = false;
+    for x in &args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if matches!(x.as_str(), ">" | ">>" | "2>" | "2>>" | "<" | "&>" | "1>") {
+            skip = true; // operator + its target
+            continue;
+        }
+        if x.contains('>') || x.contains('<') || x == "&" {
+            continue;
+        }
+        a.push(x.clone());
+        if a.len() >= 3 {
+            break;
+        }
+    }
+    format!("{p} {}", a.join(" ")).trim().to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Fail,
+    Unknown,
+}
+
+/// Read a pass/fail verdict from test output. Failure markers dominate.
+pub fn verdict(output: &str) -> Verdict {
+    static FAIL: OnceLock<Regex> = OnceLock::new();
+    static PASS: OnceLock<Regex> = OnceLock::new();
+    static COUNT_FAIL: OnceLock<Regex> = OnceLock::new();
+    static RATIO: OnceLock<Regex> = OnceLock::new();
+    let fail = FAIL.get_or_init(|| {
+        Regex::new(r"(?m)(\bFAILED\b|\bFAIL[:\]]|^FAIL\b|AssertionError|panicked at|Traceback \(most recent call last\)|error\[E\d+\]|^not ok \d+|Segmentation fault|\bfatal error:|: error:|^error:|\bERROR:)").unwrap()
+    });
+    // "2 failed", and the label-first form of TAP/node reporters: "fail 2", "failures: 3"
+    let count_fail = COUNT_FAIL.get_or_init(|| Regex::new(r"(?i)(\b([1-9]\d*)\s+(failed|failures?|errors?|failing)\b|\b(fail|failed|failures|errors)\b\s*[:=]?\s+[1-9]\d*\b)").unwrap());
+    let pass = PASS.get_or_init(|| {
+        Regex::new(r"(?mi)(^OK\b|\bOK \(|\b\d+ passed\b|\b0 failed\b|test result: ok|\ball \d* ?tests? passed|\bPASS(ED)?\b|\btests? passed\b|✓|\bsuccess(ful(ly)?)?\b)").unwrap()
+    });
+    let ratio = RATIO.get_or_init(|| Regex::new(r"(?i)\b(\d{1,5})\s*(?:/|od|of|out of)\s*(\d{1,5})\b").unwrap());
+    // Serbian test output ("29 od 29 testova prošlo", "83 provera, 0 ne prolazi", "PAO test_x")
+    static SR_COUNT: OnceLock<Regex> = OnceLock::new();
+    static SR_FAIL: OnceLock<Regex> = OnceLock::new();
+    static SR_PASS: OnceLock<Regex> = OnceLock::new();
+    let sr_count = SR_COUNT.get_or_init(|| Regex::new(r"(?i)\b(\d+)\s+(ne prolazi|ne prolaze|palo|pala|pao|neuspe[sš]n\w*|gre[sš]\w+)").unwrap());
+    let sr_fail = SR_FAIL.get_or_init(|| Regex::new(r"(?m)(^PAO\b|^PALO\b|(?i:\bni(je|su) pro[sš]\w+)|^GRE[SŠ]KA\b)").unwrap());
+    let sr_pass = SR_PASS.get_or_init(|| Regex::new(r"(?i)(\bpro[sš]ao\b|\bpro[sš]lo\b|\bpro[sš]la\b|\bsvi testovi prolaze|\buspe[sš]no\b)").unwrap());
+    let mut sr_zero_fail = false;
+    for c in sr_count.captures_iter(output) {
+        if c[1].parse::<u64>().unwrap_or(0) > 0 {
+            return Verdict::Fail;
+        }
+        sr_zero_fail = true;
+    }
+    if fail.is_match(output) || count_fail.is_match(output) || sr_fail.is_match(output) {
+        return Verdict::Fail;
+    }
+    let mut ratio_pass = false;
+    for c in ratio.captures_iter(output) {
+        let (a, b): (u64, u64) = (c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(0));
+        // "(2/3)" / "[2/3]" is a progress counter of a runner (nextest, ninja), not a tally
+        let m = c.get(0).unwrap();
+        if matches!((output[..m.start()].chars().last(), output[m.end()..].chars().next()), (Some('(' | '['), Some(')' | ']'))) {
+            continue;
+        }
+        if b > 0 && a < b && b < 100_000 && looks_like_test_ratio(output, c.get(0).unwrap().start()) {
+            return Verdict::Fail;
+        }
+        if b > 0 && a == b {
+            ratio_pass = true;
+        }
+    }
+    if pass.is_match(output) || ratio_pass || sr_zero_fail || sr_pass.is_match(output) {
+        return Verdict::Pass;
+    }
+    Verdict::Unknown
+}
+
+fn looks_like_test_ratio(out: &str, at: usize) -> bool {
+    // only count "a/b" as a test tally if the same line talks about tests/pass/ok
+    let line_start = out[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = out[at..].find('\n').map(|i| at + i).unwrap_or(out.len());
+    let l = out[line_start..line_end].to_lowercase();
+    ["test", "pass", "ok", "check", "case", "prov", "proš", "pros"].iter().any(|k| l.contains(k))
+}
+
+/// Trivial prompts are poor task titles ("jel radi?", "nastavi", "ok").
+pub fn is_trivial_prompt(p: &str) -> bool {
+    let t = p.trim();
+    let n = t.split_whitespace().count();
+    if n < 4 || t.chars().count() < 18 {
+        return true;
+    }
+    let l = t.to_lowercase();
+    if l.starts_with("men ") || l.contains("povezan na men") || l.starts_with('/') {
+        return true;
+    }
+    n <= 6 && t.ends_with('?')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn a(c: &str) -> CmdInfo {
+        analyze(c, &[])
+    }
+    #[test]
+    fn exploratory() {
+        for c in [
+            "cd ~/x && grep -n 'foo' a.cpp b.h; grep -r bar .",
+            "ls -la src/target && wc -l src/*.c | tail -3",
+            "cd /p && git log --oneline | head -5; git status --short",
+            "sed -n 18,60p tests/test_sim.py | grep -n -E 'mfa_sim|Popen'",
+            "find . -name '*.app' -type d 2>/dev/null | head; ls -d build*",
+            "cat tests/test_x.py",
+        ] {
+            assert_eq!(a(c).class, Class::Exploratory, "{c}");
+        }
+    }
+    #[test]
+    fn tests_detected() {
+        for c in [
+            "cd ~/p/firmware && ./build.sh test 2>&1 | tail -40",
+            "./build.sh bltest",
+            "python3 -m unittest test_uploader",
+            "python3 tests/test_sim.py",
+            "make flash-test",
+            "cargo test --release",
+            "npm run test:unit",
+            "cd fw && sed -n 20,40p build.sh; ./build.sh bltest 2>&1 | tail -15",
+            "./run_tests.sh",
+            "pytest -q",
+        ] {
+            assert_eq!(a(c).class, Class::Test, "{c}");
+        }
+        assert!(a("./build.sh test 2>&1 | tail -40").piped);
+        assert!(!a("./build.sh test").piped);
+        assert!(!a("set -o pipefail; ./build.sh test | tail").piped);
+        assert!(a("python3 t_test.py; echo done").piped);
+        let q = a("FAKE_OUT='PAO  x\n27 od 29 testova' FAKE_RC=1 ./build.sh test 2>&1 | tail -40");
+        assert_eq!((q.class.clone(), q.signature.as_str()), (Class::Test, "build.sh test"));
+    }
+    #[test]
+    fn work_detected() {
+        for c in ["clang -fsanitize=undefined x.c -o x", "python3 - <<'EOF'\nopen('a','w').write('x')\nEOF", "git commit -am x && git push", "./build.sh fw", "rm -rf build"] {
+            assert_eq!(a(c).class, Class::Work, "{c}");
+        }
+        // heredoc body with shell-looking text must not confuse the splitter
+        assert_eq!(a("python3 - <<'EOF'\nimport os; os.system('ls | grep test')\nEOF").class, Class::Work);
+        assert_eq!(a("grep -n \"a && b | test\" file.txt").class, Class::Exploratory);
+        assert_eq!(a("cd x; for d in tests/*/; do echo $d; head -5 $d/run.sh | grep '^#'; done").class, Class::Exploratory);
+        assert_eq!(a("grep -n a b; f=$(grep -rln 'X::y' --include='*.cpp' .); echo $f").class, Class::Exploratory);
+        let t = a("cp a b && (timeout 900 python3 tests/test_sim.py > out.txt 2>&1; echo \"exit $?\" >> out.txt); tail -8 out.txt");
+        assert_eq!(t.class, Class::Test);
+        assert!(t.piped);
+        assert_eq!(t.signature, "python3 tests/test_sim.py");
+        assert_eq!(a("python3 -m unittest test_up 2>&1 | tail").signature, "python3 -m unittest test_up");
+        assert_eq!(a("mkdir -p x && \\\n  ls x").class, Class::Exploratory);
+    }
+    #[test]
+    fn verdicts() {
+        assert_eq!(verdict("Ran 3 tests in 0.1s\n\nOK"), Verdict::Pass);
+        assert_eq!(verdict("Ran 1 test\n\nFAILED (failures=1)"), Verdict::Fail);
+        assert_eq!(verdict("test result: ok. 10 passed; 0 failed"), Verdict::Pass);
+        assert_eq!(verdict("test result: FAILED. 9 passed; 1 failed"), Verdict::Fail);
+        assert_eq!(verdict("sim 29/29, bootloader 83/83 tests ok"), Verdict::Pass);
+        assert_eq!(verdict("tests passed 28/29"), Verdict::Fail);
+        assert_eq!(verdict("x.c:3:1: error: expected ';'"), Verdict::Fail);
+        assert_eq!(verdict("building...\ndone"), Verdict::Unknown);
+        assert_eq!(verdict("12 passed, 2 failed"), Verdict::Fail);
+        assert_eq!(verdict("PROŠAO  auth_expires\n\n29 od 29 testova prošlo"), Verdict::Pass);
+        assert_eq!(verdict("bl_test: 83 provera, 0 ne prolazi\nposle izmene jednog bita: odbijena"), Verdict::Pass);
+        assert_eq!(verdict("27 od 29 testova prošlo"), Verdict::Fail);
+        assert_eq!(verdict("bl_test: 83 provera, 2 ne prolazi"), Verdict::Fail);
+        assert_eq!(verdict("PAO  vpp_short\nPROŠAO x"), Verdict::Fail);
+    }
+    #[test]
+    fn trivial() {
+        assert!(is_trivial_prompt("jel si povezan na men?"));
+        assert!(is_trivial_prompt("nastavi"));
+        assert!(!is_trivial_prompt("napravi mi ikonicu na desktopu za mf3 da mogu uvek da upalim najnoviju verziju"));
+    }
+
+    #[test]
+    fn heredoc_with_non_ascii_body_and_text_editors() {
+        let c = "python3 - <<'EOF'\np='a.ts' # „navodnici” — i č ć\ns=open(p).read().replace('x','y'); open(p,'w').write(s)\nEOF\nset -o pipefail; node --test packages/x/test/mind.test.ts 2>&1 | head";
+        let i = a(c);
+        assert_eq!(i.class, Class::Test);
+        assert_eq!(i.signature, "node --test packages/x/test/mind.test.ts");
+        let s = a("sed -i '' \"s/ORCH_TEST_BAD ? a : b/c/\" packages/orchestration/test/x.test.ts");
+        assert_ne!(s.class, Class::Test);
+        assert_ne!(a("cat > tests/e2e/x.test.ts <<'EOF'\ntest('a')\nEOF").class, Class::Test);
+        assert_ne!(a("python3 - <<'EOF'\nprint('test')\nEOF").class, Class::Test);
+        let m = a("sed -i '' 's/31/61/' packages/orchestration/test/routines-sleep.test.ts; node --test packages/orchestration/test/routines-sleep.test.ts");
+        assert_eq!(m.class, Class::Test);
+        assert_eq!(m.signature, "node --test packages/orchestration/test/routines-sleep.test.ts");
+    }
+
+    #[test]
+    fn review_findings_2026_11_30() {
+        use Verdict::*;
+        // classification
+        assert_ne!(analyze("git commit -m \"fix: make cargo test pass on CI\"", &[]).class, Class::Test);
+        assert_ne!(analyze("ruff check src/", &[]).class, Class::Test);
+        assert_ne!(analyze("cargo test --no-run", &[]).class, Class::Test);
+        assert_eq!(analyze("cargo test", &[]).class, Class::Test);
+        assert_eq!(analyze("./build.sh test", &[]).class, Class::Test);
+        // `|| true` hides the exit code → verdict must come from the output
+        let i = analyze("cargo test || true", &[]);
+        assert!(i.class == Class::Test && i.piped);
+        assert!(!analyze("cargo test", &[]).piped);
+        // verdicts
+        assert_eq!(verdict("ℹ tests 5\nℹ pass 3\nℹ fail 2\n"), Fail);
+        assert_eq!(verdict("ℹ tests 5\nℹ pass 5\nℹ fail 0\n"), Pass);
+        assert_eq!(verdict("Nije prošao test potpisa"), Fail);
+        assert_eq!(verdict("2 testa nisu prošla"), Fail);
+        assert_eq!(verdict("        PASS [   0.012s] (2/3) crate::tests::b\n     Summary [0.03s] 3 tests run: 3 passed, 0 skipped\n"), Pass);
+        assert_eq!(verdict("29 od 29 testova prošlo"), Pass);
+        assert_eq!(verdict("test result: FAILED. 1 passed; 1 failed; 0 ignored"), Fail);
+    }
+}
