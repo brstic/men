@@ -50,8 +50,11 @@ pub enum Cmd {
         link: Option<String>,
         #[arg(long)]
         no_scan: bool,
+        /// Only initialize: do not connect this folder to Claude Code (hooks, MCP, CLAUDE.md block)
+        #[arg(long)]
+        no_integrate: bool,
     },
-    /// Add MCP, hooks and the CLAUDE.md block (shows a diff)
+    /// Add MCP, hooks and the CLAUDE.md block (shows a diff); initializes the folder first if needed
     Integrate {
         #[arg(default_value = "claude")]
         target: String,
@@ -456,7 +459,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             let d = std::env::var("CLAUDE_PROJECT_DIR").map(PathBuf::from).unwrap_or_else(|_| cwd(&cli.cwd));
             mcp::serve(&d)?;
         }
-        Cmd::Init { home, name, link, no_scan } => {
+        Cmd::Init { home, name, link, no_scan, no_integrate } => {
             if let Some(h) = &home {
                 fs::create_dir_all(h)?;
                 let h = fs::canonicalize(h)?;
@@ -473,6 +476,22 @@ pub fn run(cli: Cli) -> Result<i32> {
             ident::refresh_head(&mut id);
             let cfg = snapshot::policy_for(&st, &id)?.1;
             integrate::git_exclude(&id.loc.root, &cfg.export_dir, true)?;
+            // one command per folder: init also connects it to Claude Code (before the scan, so the files it
+            // writes are in the first snapshot), unless the global integration already covers every folder
+            let integ_msg = if no_integrate {
+                None
+            } else if integrate::status(&id.loc.root)["global"] == true {
+                Some("Claude Code: connected (global integration covers every folder).".to_string())
+            } else {
+                let p = integrate::plan(&id.loc.root, &exe(), true, false)?;
+                let bdir = st.home.join("integrations").join(&id.worktree_id).join(now_ms().to_string());
+                let n = p.apply(&bdir)?;
+                Some(if n > 0 {
+                    format!("Claude Code: connected — hooks, MCP and the CLAUDE.md block ({n} file(s); backups: {}).\nOn first start Claude Code asks you to approve the project MCP server 'men'.", bdir.display())
+                } else {
+                    "Claude Code: already connected.".to_string()
+                })
+            };
             let scan = if no_scan { None } else { Some(snapshot::scan(&mut st, &id, "init", None, None)?) };
             let idx = if no_scan { None } else { Some(indexer::drain(&mut st, 120_000)?) };
             let v = json!({"home": st.home, "installation": inst, "project": id.project_id, "checkout": id.checkout_id, "worktree": id.worktree_id,
@@ -497,9 +516,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                 for (p, r) in &out.clone_hint {
                     s.push_str(&format!("note: same root commit as project {p} ({r}); if this is a clone of the same project: men init --link {p} (in the new clone)\n"));
                 }
-                s.push_str("next: men integrate claude\n");
                 s
             });
+            if let Some(m) = integ_msg {
+                if !j {
+                    println!("{m}");
+                }
+            }
         }
         Cmd::Setup { dry_run, no_auto_init, no_vectors, no_ui } => return integrate_global(true, dry_run, no_auto_init, !no_vectors, !no_ui),
         Cmd::Integrate { target, dry_run, shared, global, no_auto_init, no_vectors, no_ui } => {
@@ -509,7 +532,23 @@ pub fn run(cli: Cli) -> Result<i32> {
             if global {
                 return integrate_global(true, dry_run, no_auto_init, !no_vectors, !no_ui);
             }
-            let (st, id) = open_id(&cli.cwd)?;
+            let (st, id) = match open_id(&cli.cwd) {
+                Ok(x) => x,
+                Err(e) if format!("{e}").starts_with("NOT_INITIALIZED") && !dry_run => {
+                    // one command per folder: integrate initializes it first
+                    let mut st = Store::open(5000)?;
+                    let out = ident::init(&st, &cwd(&cli.cwd), None, None)?;
+                    let mut id = out.ident.clone();
+                    ident::refresh_head(&mut id);
+                    let cfg = snapshot::policy_for(&st, &id)?.1;
+                    integrate::git_exclude(&id.loc.root, &cfg.export_dir, true)?;
+                    let sc = snapshot::scan(&mut st, &id, "init", None, None)?;
+                    indexer::drain(&mut st, 120_000)?;
+                    println!("MEN initialized {} ({} files)", id.loc.root.display(), sc.walked);
+                    (st, id)
+                }
+                Err(e) => return Err(e),
+            };
             let p = integrate::plan(&id.loc.root, &exe(), true, shared)?;
             print!("{}", p.diff());
             if !dry_run {

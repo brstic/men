@@ -23,7 +23,7 @@
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-0f80cc?style=flat-square&logo=sqlite&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
   <img alt="Offline" src="https://img.shields.io/badge/works-offline-34c759?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-67%20passing-34c759?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-68%20passing-34c759?style=flat-square">
   <img alt="Recall" src="https://img.shields.io/badge/recall%405-98%25-34c759?style=flat-square">
 </p>
 
@@ -66,9 +66,8 @@ That's it. Open Claude Code in any repository and work as usual. Next time, just
 
 ```sh
 cd ~/code/my-project
-men init                          # first run asks where the store lives (remembered in ~/.config/men/home)
-men integrate claude              # MCP server + hooks + a short CLAUDE.md block, shows the diff first
-men status
+men init                          # one command: initializes the folder and connects it to Claude Code
+                                  # (MCP server + hooks + a short CLAUDE.md block); --no-integrate to skip that
 ```
 
 A repository with an empty `.nomen` file at its root is never recorded. `men unintegrate claude --global` removes
@@ -264,7 +263,7 @@ profile · timeline · settings · vectors · remote · server · ui` — every 
 ## Development
 
 ```sh
-cargo test --release                       # 67 tests: unit, acceptance, authority, scenarios, memory, hub, UI
+cargo test --release                       # 68 tests: unit, acceptance, authority, scenarios, memory, hub, UI
 men eval run tests/eval/dataset-v3.json    # retrieval quality on 193 labelled questions
 men eval capture tests/eval/capture-v1.json --llm   # what MEN keeps from a conversation by itself
 men bench hooks <store> <repo>             # whole-hook latency, with and without search by meaning

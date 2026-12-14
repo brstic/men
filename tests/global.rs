@@ -103,3 +103,42 @@ fn setup_is_one_command_for_hooks_mcp_vectors_and_the_interface() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(!o.stdout.contains("Web interface") && !o.stdout.contains("Search by meaning"), "{}", o.stdout);
 }
+
+#[test]
+fn one_command_per_folder_init_connects_and_integrate_initializes() {
+    let e = Env::new("onecmd");
+    let fake_home = e.base.join("user");
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    let h = fake_home.to_string_lossy().to_string();
+    let env: &[(&str, &str)] = &[("HOME", &h), ("PATH", "/usr/bin:/bin")];
+    // without the global integration: `men init` alone connects the folder to Claude Code
+    let a = e.base.join("a");
+    git_repo(&a, &[("app.py", "x=1\n")]);
+    let o = e.run(&a, &["init"], "", env);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("Claude Code: connected"), "{}", o.stdout);
+    assert!(fs::read_to_string(a.join(".mcp.json")).unwrap().contains("men"));
+    assert!(fs::read_to_string(a.join(".claude/settings.local.json")).unwrap().contains("UserPromptSubmit"));
+    assert!(fs::read_to_string(a.join("CLAUDE.md")).unwrap().contains("MEN"));
+    // `men integrate claude` alone initializes the folder first
+    let b = e.base.join("b");
+    git_repo(&b, &[("main.rs", "fn main(){}\n")]);
+    let o = e.run(&b, &["integrate", "claude"], "", env);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("MEN initialized"), "{}", o.stdout);
+    assert!(e.run(&b, &["status"], "", env).code == 0);
+    assert!(fs::read_to_string(b.join(".mcp.json")).unwrap().contains("men"));
+    // opting out
+    let c = e.base.join("c");
+    git_repo(&c, &[("x.txt", "x\n")]);
+    let o = e.run(&c, &["init", "--no-integrate"], "", env);
+    assert_eq!(o.code, 0);
+    assert!(!c.join(".mcp.json").exists());
+    // with the global integration on, init does not add a project copy of it
+    assert_eq!(e.run(&e.base, &["integrate", "claude", "--global", "--no-ui", "--no-vectors"], "", env).code, 0);
+    let d = e.base.join("d");
+    git_repo(&d, &[("y.txt", "y\n")]);
+    let o = e.run(&d, &["init"], "", env);
+    assert!(o.stdout.contains("global integration covers"), "{}", o.stdout);
+    assert!(!d.join(".mcp.json").exists());
+}

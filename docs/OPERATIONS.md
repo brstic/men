@@ -7,8 +7,9 @@ cargo build --release
 men setup                                # = integrate claude --global + model download + web UI autostart
                                          #   (--no-vectors, --no-ui, --no-auto-init, --dry-run)
 # or, per project / by hand:
-men init --home /Volumes/WORK/MEN/data   # store; --name <name>; --no-scan to defer the initial scan
-men integrate claude [--dry-run] [--shared]
+men init --home /Volumes/WORK/MEN/data   # store; --name <name>; --no-scan; also connects the folder to Claude Code
+                                         # (skipped when the global integration is on; --no-integrate to skip)
+men integrate claude [--dry-run] [--shared]   # the same connection alone (initializes the folder first if needed)
 men doctor                               # checks: database, WAL, FTS5, hooks, MCP, CLAUDE.md, spool, git, claude
 men unintegrate claude                   # removes only MEN entries
 ```

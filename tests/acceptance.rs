@@ -427,7 +427,7 @@ fn a9_integrate_twice_then_remove_preserves_user_config() {
     fs::write(r.join(".mcp.json"), serde_json::to_string_pretty(&user_mcp).unwrap() + "\n").unwrap();
     let user_md = "# Moj projekat\n\nUvek piši testove.\n";
     fs::write(r.join("CLAUDE.md"), user_md).unwrap();
-    e.men(&r, &["init"]);
+    e.men(&r, &["init", "--no-integrate"]);
     let first = e.men(&r, &["integrate", "claude"]);
     assert!(first.contains("+") && first.contains("applied"));
     let second = e.men(&r, &["integrate", "claude"]);
