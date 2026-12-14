@@ -250,5 +250,27 @@ for query, expect in [
 ]:
     q("heldout5", query, expect)
 
+# held-out v6 (written 2026-12-14 to choose between two embedding models; paraphrases that share as few words
+# with the answer as possible; written before the first run of either model, never edited)
+for query, expect in [
+    ("which machine do I code on", "MacBook"),
+    ("where does the bookkeeper's data come from", "Jelena"),
+    ("koji provajder hostuje prodavnicu", "Hetzner"),
+    ("what do customers see when they pay, VAT included or not", "PDV"),
+    ("u kojoj valuti držimo iznose", "EUR"),
+    ("what stops brute force on the login", "blokada"),
+    ("why was the firmware not shrunk before sending", "RAM"),
+    ("kome se obraćam za pcb narudžbine", "sales@pcbfab-demo.com"),
+    ("how do we make sure an old device still boots new firmware", "BOOT_MAGIC"),
+    ("šta je bio problem sa duplim mejlovima", "idempotentnog"),
+    ("which test rig has the CAN adapter", "PCAN-USB"),
+    ("how strong is the password hashing", "cost 12"),
+    ("gde živi stanje korpe između poseta", "localStorage"),
+    ("what is the cadence of the accounting export", "mesečni"),
+    ("koja je veza sa uređajem preko USB-a i zašto ne DMA", "2 Mbaud"),
+    ("in which part of the world is the user", "Europe/Belgrade"),
+]:
+    q("heldout6", query, expect)
+
 json.dump(d, open(os.path.join(here, "dataset-v3.json"), "w"), ensure_ascii=False, indent=1)
 print(len(Q), "questions,", len(M), "memories")

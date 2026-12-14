@@ -2375,6 +2375,86 @@
    "kind": "heldout5",
    "query": "kako se računa CRC za jedan okvir",
    "expect": "CRC16"
+  },
+  {
+   "kind": "heldout6",
+   "query": "which machine do I code on",
+   "expect": "MacBook"
+  },
+  {
+   "kind": "heldout6",
+   "query": "where does the bookkeeper's data come from",
+   "expect": "Jelena"
+  },
+  {
+   "kind": "heldout6",
+   "query": "koji provajder hostuje prodavnicu",
+   "expect": "Hetzner"
+  },
+  {
+   "kind": "heldout6",
+   "query": "what do customers see when they pay, VAT included or not",
+   "expect": "PDV"
+  },
+  {
+   "kind": "heldout6",
+   "query": "u kojoj valuti držimo iznose",
+   "expect": "EUR"
+  },
+  {
+   "kind": "heldout6",
+   "query": "what stops brute force on the login",
+   "expect": "blokada"
+  },
+  {
+   "kind": "heldout6",
+   "query": "why was the firmware not shrunk before sending",
+   "expect": "RAM"
+  },
+  {
+   "kind": "heldout6",
+   "query": "kome se obraćam za pcb narudžbine",
+   "expect": "sales@pcbfab-demo.com"
+  },
+  {
+   "kind": "heldout6",
+   "query": "how do we make sure an old device still boots new firmware",
+   "expect": "BOOT_MAGIC"
+  },
+  {
+   "kind": "heldout6",
+   "query": "šta je bio problem sa duplim mejlovima",
+   "expect": "idempotentnog"
+  },
+  {
+   "kind": "heldout6",
+   "query": "which test rig has the CAN adapter",
+   "expect": "PCAN-USB"
+  },
+  {
+   "kind": "heldout6",
+   "query": "how strong is the password hashing",
+   "expect": "cost 12"
+  },
+  {
+   "kind": "heldout6",
+   "query": "gde živi stanje korpe između poseta",
+   "expect": "localStorage"
+  },
+  {
+   "kind": "heldout6",
+   "query": "what is the cadence of the accounting export",
+   "expect": "mesečni"
+  },
+  {
+   "kind": "heldout6",
+   "query": "koja je veza sa uređajem preko USB-a i zašto ne DMA",
+   "expect": "2 Mbaud"
+  },
+  {
+   "kind": "heldout6",
+   "query": "in which part of the world is the user",
+   "expect": "Europe/Belgrade"
   }
  ],
  "handoff_expect": {

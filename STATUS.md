@@ -265,8 +265,8 @@ importance; 10 MCP tools with JSON Schema and error codes; integration (project 
 backup (automatic, rotated)/restore/verify/forget with a tombstone ledger; MEN Hub (sync, MCP over HTTP, UI login);
 the "Brain" web UI with a review queue; benchmarks and four evaluations.
 
-**Measured** (docs/BENCHMARKS.md, docs/results/): eval v3 R@5 225/231, R@1 189/231, MRR 0.883, negatives
-26/26, outdated-above-current 0/15, fresh held-out 56/64 over four sets, p95 3.3 ms; eval v2 R@5 108/108; automatic memory 12/19
+**Measured** (docs/BENCHMARKS.md, docs/results/): eval v3 R@5 234/247, R@1 193/247, MRR 0.850, negatives
+26/26, outdated-above-current 0/15, fresh held-out 65/80 over five sets, p95 3.3 ms; eval v2 R@5 108/108; automatic memory 12/19
 deterministic, 18–19/19 with haiku, 0 secrets; your data R@5 187/200; prompt hook p95 32 ms (small store) / 29 ms
 (367 MB store); 100k files (2026-11-30): hook p95 19.8 ms, scan 1,763 files/s.
 
@@ -285,9 +285,10 @@ compaction (fixture only); live `PermissionDenied`; MCP 2026-07-28 `server/disco
 - **Hook latency:** p95 of the prompt hook on the 367 MB store is 28.6–29.6 ms (under the plan's 35 ms); more than half
   of it is the durable write (`F_FULLFSYNC` on an external USB SSD), so a slower disk or heavy I/O moves it directly.
 - Search by meaning needs the resident encoder (`men ui`); without it hooks fall back to words (150 ms deadline).
-- **Unseen questions:** four sets written before their first run: 13/16, 13/16, 16/16, 14/16 — 56/64 (88 %) together,
-  below the plan's 13/14 (93 %); one set (16/16) meets it. The rest of the gap is questions that share no word with the
-  answer and that the small multilingual model does not bridge ("hosting plan" ↔ "Hetzner CX32").
+- **Unseen questions:** five sets written before their first run: 13/16, 13/16, 16/16, 14/16 and, deliberately
+  adversarial (no shared words), 9/16 — 65/80 (81 %) together, below the plan's 13/14 (93 %); one set meets it. The gap
+  is questions that share no word with the answer. A transformer model (multilingual-e5-small, optional) gets 11/16 on
+  the adversarial set but loses a no-answer question and is 3× slower, so it is not the default.
 - Symbol references are **syntactic** (tree-sitter identifiers); no LSP confirmation.
 - Attribution of changes made from Bash/an editor is **probabilistic** (tool window + mtime); on overlap → `uncertain`.
 - Deduplication of UserPromptSubmit without `prompt_id` is approximate (hash of the raw stdin).

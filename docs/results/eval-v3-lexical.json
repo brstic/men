@@ -1,20 +1,20 @@
 {
   "dataset_version": 3,
   "lexicon_version": 3,
-  "questions": 257,
-  "positive_questions": 231,
+  "questions": 273,
+  "positive_questions": 247,
   "mode": "lexical",
   "recall_at_5": {
-    "men": "221/231",
-    "plain_fts_baseline": "150/231"
+    "men": "230/247",
+    "plain_fts_baseline": "153/247"
   },
   "recall_at_1": {
-    "men": "188/231",
-    "plain_fts_baseline": "87/231"
+    "men": "193/247",
+    "plain_fts_baseline": "88/247"
   },
   "mrr": {
-    "men": 0.877,
-    "plain_fts_baseline": 0.483
+    "men": 0.846,
+    "plain_fts_baseline": 0.459
   },
   "per_kind": {
     "as_of": {
@@ -171,6 +171,19 @@
         "recall_at_1": "5/16",
         "recall_at_5": "9/16",
         "mrr": 0.393
+      }
+    },
+    "heldout6": {
+      "n": 16,
+      "men": {
+        "recall_at_1": "5/16",
+        "recall_at_5": "9/16",
+        "mrr": 0.396
+      },
+      "baseline": {
+        "recall_at_1": "1/16",
+        "recall_at_5": "3/16",
+        "mrr": 0.115
       }
     },
     "hex": {
@@ -336,8 +349,8 @@
     "men_false_positives": 0,
     "men_correct": "26/26",
     "max_score_on_negatives": 4.479,
-    "min_correct_answer_score_on_positives": 2.514,
-    "correct_answers_below_threshold": 27,
+    "min_correct_answer_score_on_positives": 1.913,
+    "correct_answers_below_threshold": 33,
     "baseline_false_positives": 23,
     "baseline_correct": "3/26",
     "note": "MEN: false positive = at least one result with score >= threshold; the baseline has no calibrated score, so every returned row is a false positive"
@@ -356,25 +369,25 @@
     "plain_fts_baseline": 3
   },
   "recall_latency_ms": {
-    "n": 257,
-    "p50": 1.15,
+    "n": 273,
+    "p50": 1.17,
     "p95": 2.44,
-    "p99": 2.98,
-    "max": 3.61
+    "p99": 3.19,
+    "max": 3.59
   },
   "context_tokens_used": {
-    "n": 257,
-    "p50": 649.0,
-    "p95": 819.0,
+    "n": 273,
+    "p50": 650.0,
+    "p95": 806.0,
     "p99": 926.0,
-    "max": 1167.0
+    "max": 1166.0
   },
   "semantic_mode": "off (lexical mode)",
   "handoff": {
     "open_items_carried": "2/2",
     "changes_detected": "1/1",
     "evidence_ids_valid": "2/2",
-    "tokens": 396
+    "tokens": 394
   },
   "rows": [
     {
@@ -3572,6 +3585,214 @@
         "6.1 [memory:decision] CRC16 se koristi za pojedinačne CAN okvire",
         "6.0 [code] fw/util/crc16.c:3",
         "3.5 [path] fw/util/crc16.c"
+      ]
+    },
+    {
+      "query": "which machine do I code on",
+      "kind": "heldout6",
+      "expect": "MacBook",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "3.7 [memory:preference] I prefer short answers with the code first and the explanation after",
+        "3.5 [code] docs/RELEASE.md:4",
+        "1.8 [event:tool_fail] Bash FAIL: make -C fw all Exit code 2 ld: region `FLASH' overflowed by…"
+      ]
+    },
+    {
+      "query": "where does the bookkeeper's data come from",
+      "kind": "heldout6",
+      "expect": "Jelena",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "4.6 [code] docs/PROTOCOL.md:5",
+        "2.8 [code] fw/uds/uds_transfer.c:10",
+        "2.2 [memory:fact] Radim na MacBook Pro M3 sa 36 GB RAM-a; veliki fajlovi idu na eksterni…"
+      ]
+    },
+    {
+      "query": "koji provajder hostuje prodavnicu",
+      "kind": "heldout6",
+      "expect": "Hetzner",
+      "rank": 3,
+      "baseline_rank": null,
+      "answer_score": 2.437,
+      "top": [
+        "4.7 [memory:decision] Retry za slanje mejlova: 5 pokušaja kroz red čekanja",
+        "2.7 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
+        "2.4 [memory:fact] Produkcioni server prodavnice je na Hetzner CX32"
+      ]
+    },
+    {
+      "query": "what do customers see when they pay, VAT included or not",
+      "kind": "heldout6",
+      "expect": "PDV",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "2.4 [memory:failure_cause] uds_security_unlock vraća NRC 0x35 jer seed_to_key koristi pogrešan …",
+        "2.2 [path] web/src/checkout/PaymentForm.ts",
+        "2.2 [path] shop/app/Services/PaymentGateway.php"
+      ]
+    },
+    {
+      "query": "u kojoj valuti držimo iznose",
+      "kind": "heldout6",
+      "expect": "EUR",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 4.783,
+      "top": [
+        "4.8 [symbol:type] Currency (web/src/util/currency.ts:1-1)",
+        "3.5 [code] shop/config/shop.php:3",
+        "3.0 [code] web/src/cart/CartStore.ts:1"
+      ]
+    },
+    {
+      "query": "what stops brute force on the login",
+      "kind": "heldout6",
+      "expect": "blokada",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 8.346,
+      "top": [
+        "8.3 [memory:decision] Limit prijava: 5 neuspešnih pokušaja pa blokada od 15 minuta",
+        "3.4 [symbol:function] login (web/src/api/auth.ts:3-6)",
+        "1.8 [code] shop/app/Http/RateLimiter.php:5"
+      ]
+    },
+    {
+      "query": "why was the firmware not shrunk before sending",
+      "kind": "heldout6",
+      "expect": "RAM",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "4.9 [memory:decision] Retry za slanje mejlova: 5 pokušaja kroz red čekanja",
+        "4.7 [memory:decision] Logger piše u rotirajući fajl od 5 MB",
+        "4.2 [memory:decision] U grani other Logger šalje zapise na syslog"
+      ]
+    },
+    {
+      "query": "kome se obraćam za pcb narudžbine",
+      "kind": "heldout6",
+      "expect": "sales@pcbfab-demo.com",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 4.09,
+      "top": [
+        "4.1 [memory:fact] Dobavljač štampanih ploča je pcbfab-demo.com, kontakt sales@pcbfab-…",
+        "2.4 [memory:attempt] Probali smo LZ4 kompresiju firmvera pre upload-a — bootloader nema d…",
+        "1.8 [code] shop/app/Services/OrderService.php:4"
+      ]
+    },
+    {
+      "query": "how do we make sure an old device still boots new firmware",
+      "kind": "heldout6",
+      "expect": "BOOT_MAGIC",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "3.7 [memory:constraint] Maksimalna veličina firmvera je 960 KB",
+        "3.4 [code] fw/Makefile:9",
+        "2.6 [memory:procedure] Release firmvera: tag vX.Y.Z, make -C fw sign, pa upload na updates.fl…"
+      ]
+    },
+    {
+      "query": "šta je bio problem sa duplim mejlovima",
+      "kind": "heldout6",
+      "expect": "idempotentnog",
+      "rank": 4,
+      "baseline_rank": null,
+      "answer_score": 1.913,
+      "top": [
+        "3.1 [code] shop/app/Services/Mailer.php:4",
+        "2.5 [memory:decision] Logger piše u rotirajući fajl od 5 MB",
+        "2.4 [memory:decision] Retry za slanje mejlova: 5 pokušaja kroz red čekanja"
+      ]
+    },
+    {
+      "query": "which test rig has the CAN adapter",
+      "kind": "heldout6",
+      "expect": "PCAN-USB",
+      "rank": 1,
+      "baseline_rank": 3,
+      "answer_score": 6.453,
+      "top": [
+        "6.5 [memory:fact] Test ECU klupa je na buildbox (builder@192.168.1.136), adapter PCAN-US…",
+        "4.3 [code] shop/tests/OrderServiceTest.php:5",
+        "4.2 [memory:attempt] Probali smo paralelni upload na 4 uređaja preko jednog CAN adaptera …"
+      ]
+    },
+    {
+      "query": "how strong is the password hashing",
+      "kind": "heldout6",
+      "expect": "cost 12",
+      "rank": 4,
+      "baseline_rank": null,
+      "answer_score": 3.57,
+      "top": [
+        "5.4 [code] shop/app/Models/User.php:5",
+        "4.3 [symbol:method] User\\verifyPassword (shop/app/Models/User.php:9-11)",
+        "3.6 [code] web/src/api/auth.ts:3"
+      ]
+    },
+    {
+      "query": "gde živi stanje korpe između poseta",
+      "kind": "heldout6",
+      "expect": "localStorage",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "2.4 [symbol:interface] CartItem (web/src/cart/CartStore.ts:3-3)",
+        "2.4 [symbol:class] CartStore (web/src/cart/CartStore.ts:5-25)",
+        "2.1 [code] web/src/i18n/sr.ts:2"
+      ]
+    },
+    {
+      "query": "what is the cadence of the accounting export",
+      "kind": "heldout6",
+      "expect": "mesečni",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "3.0 [memory:failure_cause] Webhook za plaćanje odbija zahteve jer se potpis računa nad parsiran…",
+        "2.7 [memory:failure_cause] HexParser odbacuje fajlove sa CRLF završecima linija",
+        "2.4 [memory:decision] Lista želja se čuva na serveru, vezana za nalog"
+      ]
+    },
+    {
+      "query": "koja je veza sa uređajem preko USB-a i zašto ne DMA",
+      "kind": "heldout6",
+      "expect": "2 Mbaud",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 5.532,
+      "top": [
+        "5.5 [memory:attempt] Probali smo DMA za USB CDC prijem — gubi bajtove iznad 2 Mbaud, vra…",
+        "4.5 [memory:decision] Lista želja se čuva na serveru, vezana za nalog",
+        "4.0 [memory:decision] Veličina bloka za upload firmvera je 4096 bajtova preko USB-a, 1024 p…"
+      ]
+    },
+    {
+      "query": "in which part of the world is the user",
+      "kind": "heldout6",
+      "expect": "Europe/Belgrade",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 4.922,
+      "top": [
+        "6.6 [symbol:class] User (shop/app/Models/User.php:4-12)",
+        "4.9 [memory:fact] Vremenska zona korisnika je Europe/Belgrade",
+        "4.6 [path] shop/app/Models/User.php"
       ]
     }
   ]

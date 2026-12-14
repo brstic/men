@@ -68,6 +68,11 @@ fn agent_shell_cannot_confirm_retract_or_forget() {
     assert!(std::fs::read_to_string(r.join(".mcp.json")).unwrap().contains("--men-managed"), "integracija je ostala");
     assert_eq!(e.run(&r, &["unintegrate", "claude", "--dry-run"], "", AGENT).code, 0);
 
+    // switching the embedding model is the user's call too
+    let o = e.run(&r, &["vectors", "use", "multilingual-e5-small"], "", AGENT);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    assert!(!e.home.join("models").join("ACTIVE").exists());
+
     // read-only commands are unaffected
     let o = e.run(&r, &["rule", "list"], "", AGENT);
     assert_eq!(o.code, 0);

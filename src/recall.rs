@@ -825,6 +825,12 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
             semantic_state = "on";
             let kinds: Vec<&str> = [("memory:", want("memory")), ("event:", want("event"))].iter().filter(|x| x.1).map(|x| x.0).collect();
             sem_cands = crate::embed::nearest(st, &qv, &projects, &kinds, 40).unwrap_or_default();
+            if std::env::var_os("MEN_DEBUG_SEM").is_some() {
+                for (r, k, c) in &sem_cands {
+                    let t: String = st.conn.query_row("SELECT title FROM memories WHERE id=?", [r], |x| x.get(0)).unwrap_or_else(|_| r.clone());
+                    eprintln!("sem {c:.3} {k} {}", t.chars().take(80).collect::<String>());
+                }
+            }
             for (r, _, c) in &sem_cands {
                 sem.insert(r.clone(), *c);
             }

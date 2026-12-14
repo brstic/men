@@ -297,7 +297,7 @@ pub enum Cmd {
     /// Knowledge maintenance: entities, importance, consolidation of leftover sessions
     Maintain,
     /// Vectors for semantic search: status | build | install (downloads the 500 MB multilingual model once)
-    Vectors { action: String },
+    Vectors { action: String, args: Vec<String> },
     /// Entities (people, servers, devices…): without a name a list, with a name its card
     Entity {
         name: Vec<String>,
@@ -899,7 +899,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             let v = crate::maintain::tick(&mut st)?;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
-        Cmd::Vectors { action } => {
+        Cmd::Vectors { action, args } => {
             let mut st = Store::open(5000)?;
             match action.as_str() {
                 "status" => println!("{}", serde_json::to_string_pretty(&crate::embed::status(&st))?),
@@ -908,10 +908,19 @@ pub fn run(cli: Cli) -> Result<i32> {
                     println!("vectors added: {n}");
                 }
                 "install" => {
-                    let d = crate::embed::install_model(&st.home)?;
-                    println!("model installed: {}\nrun `men vectors build` (or keep `men ui` / `men server` running) to index existing memory", d.display());
+                    let name = args.first().map(|s| s.as_str()).unwrap_or(crate::embed::MODEL_NAME);
+                    let d = crate::embed::install_named(&st.home, name)?;
+                    println!("model installed: {}\nto use it: men vectors use {name}", d.display());
                 }
-                _ => bail!("men vectors status|build|install"),
+                "use" => {
+                    let Some(name) = args.first() else { bail!("men vectors use <{}>", crate::embed::KNOWN_MODELS.iter().map(|m| m.0).collect::<Vec<_>>().join("|")) };
+                    if agent_shell() {
+                        return refuse_agent(j, "switching the embedding model (men vectors use)");
+                    }
+                    let d = crate::embed::use_model(&st.home, name)?;
+                    println!("active model: {} — existing vectors are re-embedded in the background (or now: men vectors build)", d.display());
+                }
+                _ => bail!("men vectors status|build|install [model]|use <model>"),
             }
         }
         Cmd::Entity { name, typ } => {

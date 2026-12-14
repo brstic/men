@@ -338,3 +338,32 @@ answer; the label expected the CRC32 module), and "which hosting plan does the s
 
 All fresh sets on their first run: v2 13/16, v3 13/16, v4 16/16, v5 14/16 — **56/64 (88 %)**; plain FTS 39/64 (61 %).
 Eval v3 is now 257 questions: R@5 225/231, R@1 189/231, MRR 0.883, negatives 26/26.
+
+### Held-out v6 and a second embedding model (2026-12-14, later)
+
+The remaining misses share no word with their answer, so the next lever is the meaning model. Two ideas were tried:
+
+- **Glossing the query with the lexicon** before embedding it (Serbian ↔ English words added): the answer to "which hosting
+  plan…" moved into the semantic top 3, but three no-answer questions started returning confident results (negatives
+  26/26 → 23/26). Not adopted.
+- **A transformer model**, `intfloat/multilingual-e5-small` (BERT, 384 dims, run with candle on the CPU, Accelerate on
+  macOS), now supported next to the default static model (`men vectors install multilingual-e5-small`,
+  `men vectors use …`). Its cosines sit close together (unrelated text ≈ 0.79–0.87, answers ≈ 0.80–0.85), so the
+  calibration (0.82 / 0.88) was chosen on the non-held-out questions only.
+
+Held-out v6 (16 paraphrases with as few shared words as possible) was written to choose between them and run once per model:
+
+| | potion-multilingual-128M (default) | multilingual-e5-small |
+|---|---|---|
+| held-out v6 R@5 | 9/16 | **11/16** |
+| non-held-out questions R@5 | **151/153** | 150/153 |
+| no-answer questions correct | **26/26** | 25/26 |
+| search p95 | **2.8 ms** | 8.9 ms |
+| resident encoder RAM | ~600 MB | ~1.5 GB |
+| embedding a store of ~87k vectors | minutes | ~15 min, once |
+
+e5 is better only on the hardest paraphrases and worse or slower everywhere else, so the default stays potion; e5 is
+an option. Plain FTS on v6: 3/16.
+
+All fresh sets on their first run with the default model: v2 13/16, v3 13/16, v4 16/16, v5 14/16, v6 9/16 — **65/80
+(81 %)**; plain FTS 42/80 (53 %). Eval v3 is now 273 questions: R@5 234/247, R@1 193/247, MRR 0.850, negatives 26/26.

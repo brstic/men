@@ -25,6 +25,9 @@ pub const MODEL_NAME: &str = "potion-multilingual-128M";
 pub const SEM_FLOOR: f32 = 0.20;
 /// At or above this cosine a neighbour counts as a full semantic match.
 pub const SEM_FULL: f32 = 0.50;
+/// The same two points for multilingual-e5 (measured on the eval sets, see BENCHMARKS).
+pub const E5_FLOOR: f32 = 0.82;
+pub const E5_FULL: f32 = 0.88;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -47,22 +50,58 @@ pub fn mode() -> Mode {
     match MODE.load(std::sync::atomic::Ordering::Relaxed) { 1 => Mode::RemoteThenLocal, 2 => Mode::Local, _ => Mode::Remote }
 }
 
+/// The model a models directory uses: the name in `<models>/ACTIVE`, else the default static model.
+fn active_name(models: &Path) -> String {
+    std::fs::read_to_string(models.join("ACTIVE")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && !s.contains('/')).unwrap_or_else(|| MODEL_NAME.to_string())
+}
+
 pub fn model_dir(home: &Path) -> PathBuf {
     if let Ok(p) = std::env::var("MEN_EMBED_MODEL") {
         return PathBuf::from(p);
     }
     // the store's own copy, else the installation's shared models directory (tests use fresh homes)
-    let own = home.join("models").join(MODEL_NAME);
+    let own = home.join("models").join(active_name(&home.join("models")));
     if own.join("model.safetensors").exists() {
         return own;
     }
     if let Ok(h) = std::fs::read_to_string(crate::store::pointer_file()) {
-        let p = PathBuf::from(h.trim()).join("models").join(MODEL_NAME);
+        let models = PathBuf::from(h.trim()).join("models");
+        let p = models.join(active_name(&models));
         if p.join("model.safetensors").exists() {
             return p;
         }
     }
     own
+}
+
+/// A transformer (BERT-family) model rather than a static one.
+fn is_transformer(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("config.json")).ok().and_then(|c| serde_json::from_str::<Value>(&c).ok()).map(|c| c["model_type"] == "bert" || c["model_type"] == "xlm-roberta").unwrap_or(false)
+}
+
+/// E5 models expect "query: " / "passage: " in front of the text.
+fn e5(home: &Path) -> bool {
+    model_dir(home).file_name().map(|n| n.to_string_lossy().contains("e5")).unwrap_or(false)
+}
+
+pub fn doc_prefix(home: &Path) -> &'static str {
+    if e5(home) { "passage: " } else { "" }
+}
+
+/// Cosine calibration of the active model: (noise floor, full match). Static Model2Vec vectors spread
+/// widely (0.20 / 0.50); a contrastively trained transformer puts unrelated text near 0.7.
+static CALIB: OnceLock<(f32, f32)> = OnceLock::new();
+
+fn calib() -> (f32, f32) {
+    // MEN_SEM_CALIB="floor,full": calibration experiments only
+    if let Some((a, b)) = std::env::var("MEN_SEM_CALIB").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))) {
+        return (a, b);
+    }
+    CALIB.get().copied().unwrap_or((SEM_FLOOR, SEM_FULL))
+}
+
+pub fn sem_floor() -> f32 {
+    calib().0
 }
 
 /// Model identity stored with each vector: vectors of another model version are re-embedded.
@@ -72,16 +111,79 @@ pub fn model_id(home: &Path) -> Option<String> {
         return None;
     }
     let rev = std::fs::read_to_string(d.join("REVISION")).unwrap_or_default();
-    Some(format!("{MODEL_NAME}@{}", rev.trim().get(..7).unwrap_or("local")))
+    let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| MODEL_NAME.into());
+    let _ = CALIB.set(if is_transformer(&d) { (E5_FLOOR, E5_FULL) } else { (SEM_FLOOR, SEM_FULL) });
+    Some(format!("{name}@{}", rev.trim().get(..7).unwrap_or("local")))
 }
 
 pub fn installed(home: &Path) -> bool {
     std::env::var("MEN_SEMANTIC").map(|v| v != "0").unwrap_or(true) && model_id(home).is_some()
 }
 
-static MODEL: OnceLock<Mutex<Option<std::sync::Arc<model2vec_rs::model::StaticModel>>>> = OnceLock::new();
+/// A loaded encoder: the static Model2Vec model or a BERT-family transformer (candle, CPU).
+pub enum Encoder {
+    Static(model2vec_rs::model::StaticModel),
+    Bert { model: candle_transformers::models::bert::BertModel, tok: tokenizers::Tokenizer, dev: candle_core::Device },
+}
 
-fn slot() -> &'static Mutex<Option<std::sync::Arc<model2vec_rs::model::StaticModel>>> {
+impl Encoder {
+    fn encode(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        match self {
+            Encoder::Static(m) => Ok(m.encode(texts)),
+            Encoder::Bert { model, tok, dev } => {
+                use candle_core::{DType, Tensor};
+                let mut out = Vec::with_capacity(texts.len());
+                for chunk in texts.chunks(32) {
+                    let enc = tok.encode_batch(chunk.to_vec(), true).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let len = enc.iter().map(|e| e.get_ids().len()).max().unwrap_or(1).min(256);
+                    let (mut ids, mut mask) = (vec![], vec![]);
+                    for e in &enc {
+                        let (i, m) = (e.get_ids(), e.get_attention_mask());
+                        for k in 0..len {
+                            ids.push(*i.get(k).unwrap_or(&1));
+                            mask.push(*m.get(k).unwrap_or(&0));
+                        }
+                    }
+                    let b = enc.len();
+                    let ids = Tensor::from_vec(ids, (b, len), dev)?;
+                    let mask = Tensor::from_vec(mask, (b, len), dev)?;
+                    let types = ids.zeros_like()?;
+                    let h = model.forward(&ids, &types, Some(&mask))?; // (b, len, dim)
+                    // mean over real tokens, then unit length
+                    let m = mask.to_dtype(DType::F32)?.unsqueeze(2)?;
+                    let sum = h.broadcast_mul(&m)?.sum(1)?;
+                    let n = m.sum(1)?.clamp(1e-9, f64::MAX)?;
+                    let mean = sum.broadcast_div(&n)?;
+                    let norm = mean.sqr()?.sum_keepdim(1)?.sqrt()?.clamp(1e-12, f64::MAX)?;
+                    let v = mean.broadcast_div(&norm)?.to_vec2::<f32>()?;
+                    out.extend(v);
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn load_encoder(d: &Path) -> Result<Encoder> {
+    if !is_transformer(d) {
+        let m = model2vec_rs::model::StaticModel::from_pretrained(d, None, Some(true), None).map_err(|e| anyhow::anyhow!("{e}")).context("loading the model")?;
+        return Ok(Encoder::Static(m));
+    }
+    use candle_transformers::models::bert::{BertModel, Config};
+    let dev = candle_core::Device::Cpu;
+    let cfg: Config = serde_json::from_str(&std::fs::read_to_string(d.join("config.json"))?).context("model config")?;
+    let mut tok = tokenizers::Tokenizer::from_file(d.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    tok.with_truncation(Some(tokenizers::TruncationParams { max_length: 256, ..Default::default() })).map_err(|e| anyhow::anyhow!("{e}"))?;
+    tok.with_padding(None);
+    // SAFETY: the weights file is not modified while mapped (models are written once, renamed into place)
+    let vb = unsafe { candle_nn::VarBuilder::from_mmaped_safetensors(&[d.join("model.safetensors")], candle_core::DType::F32, &dev)? };
+    let model = BertModel::load(vb, &cfg).context("loading the transformer")?;
+    Ok(Encoder::Bert { model, tok, dev })
+}
+
+static MODEL: OnceLock<Mutex<Option<std::sync::Arc<Encoder>>>> = OnceLock::new();
+
+fn slot() -> &'static Mutex<Option<std::sync::Arc<Encoder>>> {
     MODEL.get_or_init(|| Mutex::new(None))
 }
 
@@ -90,7 +192,7 @@ pub fn local_loaded() -> bool {
 }
 
 /// Load the model into this process (once).
-pub fn load_local(home: &Path) -> Result<std::sync::Arc<model2vec_rs::model::StaticModel>> {
+pub fn load_local(home: &Path) -> Result<std::sync::Arc<Encoder>> {
     if let Some(m) = slot().lock().unwrap().as_ref() {
         return Ok(m.clone());
     }
@@ -98,8 +200,7 @@ pub fn load_local(home: &Path) -> Result<std::sync::Arc<model2vec_rs::model::Sta
     if !d.join("model.safetensors").exists() {
         bail!("model is not installed ({})", d.display());
     }
-    let m = model2vec_rs::model::StaticModel::from_pretrained(&d, None, Some(true), None).map_err(|e| anyhow::anyhow!("{e}")).context("loading the model")?;
-    let m = std::sync::Arc::new(m);
+    let m = std::sync::Arc::new(load_encoder(&d)?);
     *slot().lock().unwrap() = Some(m.clone());
     Ok(m)
 }
@@ -115,7 +216,7 @@ pub fn prep(text: &str, max_chars: usize) -> String {
 
 fn encode_in_process(home: &Path, texts: &[String]) -> Result<Vec<Vec<f32>>> {
     let m = load_local(home)?;
-    Ok(m.encode(texts))
+    m.encode(texts)
 }
 
 pub fn sock_path(home: &Path) -> PathBuf {
@@ -246,7 +347,8 @@ pub fn dot_q(q: &[f32], blob: &[u8]) -> f32 {
 
 /// Map a cosine to a 0..1 semantic coverage (0 below the noise floor).
 pub fn sem_cov(cos: f32) -> f64 {
-    (((cos - SEM_FLOOR) / (SEM_FULL - SEM_FLOOR)).clamp(0.0, 1.0)) as f64
+    let (floor, full) = calib();
+    (((cos - floor) / (full - floor)).clamp(0.0, 1.0)) as f64
 }
 
 // ---------- what gets a vector ----------
@@ -363,7 +465,8 @@ pub fn index_pending(st: &mut Store, mode: Mode, max: usize, budget_ms: i64) -> 
         if todo.is_empty() {
             break;
         }
-        let texts: Vec<String> = todo.iter().map(|t| t.3.clone()).collect();
+        let pre = doc_prefix(&home);
+        let texts: Vec<String> = todo.iter().map(|t| format!("{pre}{}", t.3)).collect();
         let Some(vecs) = encode(&home, &texts, mode) else { break };
         let tx = st.conn.transaction()?;
         for ((rf, p, k, _), v) in todo.iter().zip(vecs) {
@@ -386,7 +489,7 @@ pub fn nearest(st: &Store, q: &[f32], projects: &[String], kind_prefixes: &[&str
     // kind prefixes as index ranges: only the rows asked for are read (symbols are ~90% of a big store)
     let kinds = kind_prefixes.iter().map(|_| "(kind >= ? AND kind < ?)").collect::<Vec<_>>().join(" OR ");
     let sql = format!(
-        "SELECT ref, kind, v FROM vectors WHERE (project IS NULL{}){} AND length(v)>4",
+        "SELECT ref, kind, v FROM vectors WHERE (project IS NULL{}){} AND length(v)>4 AND model=?",
         if projects.is_empty() { String::new() } else { format!(" OR project IN ({ph})") },
         if kinds.is_empty() { String::new() } else { format!(" AND ({kinds})") }
     );
@@ -397,10 +500,13 @@ pub fn nearest(st: &Store, q: &[f32], projects: &[String], kind_prefixes: &[&str
         args.push(p as &dyn rusqlite::ToSql);
         args.push(e as &dyn rusqlite::ToSql);
     }
+    // vectors of another model (or version) are not comparable: they wait to be re-embedded
+    let mid = model_id(&st.home).unwrap_or_default();
+    args.push(&mid as &dyn rusqlite::ToSql);
     let rows = s.query_map(args.as_slice(), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))?;
     for r in rows.flatten() {
         let c = dot_q(q, &r.2);
-        if c >= SEM_FLOOR {
+        if c >= sem_floor() {
             out.push((r.0, r.1, c));
         }
     }
@@ -411,7 +517,8 @@ pub fn nearest(st: &Store, q: &[f32], projects: &[String], kind_prefixes: &[&str
 
 /// Query embedding for `text` (None when semantics are unavailable in this mode).
 pub fn query_vec(home: &Path, text: &str, mode: Mode) -> Option<Vec<f32>> {
-    encode(home, &[prep(text, 1000)], mode).and_then(|mut v| v.pop())
+    let q = if e5(home) { format!("query: {}", prep(text, 1000)) } else { prep(text, 1000) };
+    encode(home, &[q], mode).and_then(|mut v| v.pop())
 }
 
 pub fn status(st: &Store) -> Value {
@@ -424,15 +531,41 @@ pub fn status(st: &Store) -> Value {
 /// Pinned model revision downloaded by `men vectors install`.
 pub const MODEL_REVISION: &str = "73908c3438cf03b6a01bcb9611d62b23d0726f08";
 
-/// Download the model (pinned revision) into `<home>/models/<name>`; files are written next to their
-/// final name and renamed into place, so an interrupted download never leaves a half model.
+/// Models MEN knows how to install: (directory name, Hugging Face repo, pinned revision, files).
+pub const KNOWN_MODELS: &[(&str, &str, &str, &[&str])] = &[
+    (MODEL_NAME, "minishlab/potion-multilingual-128M", MODEL_REVISION, &["config.json", "modules.json", "tokenizer.json", "model.safetensors"]),
+    // a small multilingual transformer: better on paraphrases with no shared words, ~3x slower per query
+    // and ~1.5 GB of RAM in the resident encoder (see BENCHMARKS, "embedding models")
+    ("multilingual-e5-small", "intfloat/multilingual-e5-small", "614241f622f53c4eeff9890bdc4f31cfecc418b3", &["config.json", "tokenizer.json", "model.safetensors"]),
+];
+
+/// Download the default model.
 pub fn install_model(home: &Path) -> Result<PathBuf> {
+    install_named(home, MODEL_NAME)
+}
+
+/// Make `name` (installed under `<home>/models`) the active model. Vectors of the previous model stop
+/// being used at once and are re-embedded by the background drain.
+pub fn use_model(home: &Path, name: &str) -> Result<PathBuf> {
+    let Some(m) = KNOWN_MODELS.iter().find(|m| m.0 == name) else { bail!("unknown model {name}") };
+    let d = home.join("models").join(m.0);
+    if !d.join("model.safetensors").exists() {
+        bail!("{name} is not installed: men vectors install {name}");
+    }
+    std::fs::write(home.join("models").join("ACTIVE"), m.0)?;
+    Ok(d)
+}
+
+/// Download a known model (pinned revision) into `<home>/models/<name>`; files are written next to their
+/// final name and renamed into place, so an interrupted download never leaves a half model.
+pub fn install_named(home: &Path, name: &str) -> Result<PathBuf> {
     use std::io::{Read, Write};
-    let dir = home.join("models").join(MODEL_NAME);
+    let Some(&(dirname, repo, rev, files)) = KNOWN_MODELS.iter().find(|m| m.0 == name) else { bail!("unknown model {name}") };
+    let dir = home.join("models").join(dirname);
     std::fs::create_dir_all(&dir)?;
     let agent = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(20)).user_agent(concat!("men/", env!("CARGO_PKG_VERSION"))).build();
-    for f in ["config.json", "modules.json", "tokenizer.json", "model.safetensors"] {
-        let url = format!("https://huggingface.co/minishlab/{MODEL_NAME}/resolve/{MODEL_REVISION}/{f}");
+    for f in files {
+        let url = format!("https://huggingface.co/{repo}/resolve/{rev}/{f}");
         let res = agent.get(&url).call().map_err(|e| anyhow::anyhow!("download {f}: {e}"))?;
         let total: u64 = res.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
         let tmp = dir.join(format!(".{f}.part"));
@@ -461,6 +594,6 @@ pub fn install_model(home: &Path) -> Result<PathBuf> {
         }
         std::fs::rename(&tmp, dir.join(f))?;
     }
-    std::fs::write(dir.join("REVISION"), MODEL_REVISION)?;
+    std::fs::write(dir.join("REVISION"), rev)?;
     Ok(dir)
 }

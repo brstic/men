@@ -93,6 +93,19 @@ The secret rules apply to new writes. `men audit` shows what was stored earlier 
 hits are ordinary assignments in code, e.g. `secret_key = get_option(…)`). Removal: `men forget path <path> --yes`, then
 `men snapshot` (also deletes the version history of that file), or `men forget text "<secret>" --yes`.
 
+## Embedding model
+
+The default is `potion-multilingual-128M` (static, fast). An optional transformer, `multilingual-e5-small`, finds more
+answers that share no word with the question but is ~3× slower per search and needs ~1.5 GB of RAM in `men ui`:
+
+```sh
+men vectors install multilingual-e5-small   # ~470 MB, pinned revision
+men vectors use multilingual-e5-small       # user only (refused from an agent's shell); back: men vectors use potion-multilingual-128M
+men vectors build                           # re-embed now (otherwise the background drain does it)
+```
+
+Vectors of the other model are ignored until re-embedded. `MEN_DEBUG_SEM=1` prints the semantic neighbours of a search.
+
 ## Indexes
 
 `men reindex` drops and rebuilds FTS/symbols from the stored objects and the journal (IDs stay the same).
