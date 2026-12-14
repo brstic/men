@@ -262,6 +262,9 @@ fn hooks_bench(home: &Path, repo: &Path, reps: usize) -> Result<Value> {
             let p = json!({"session_id": sid, "hook_event_name": "PostToolUse", "cwd": repo, "tool_name": "Bash", "tool_use_id": format!("hb-{label}-{i}"),
                 "tool_input": {"command": "git status --short"}, "tool_response": {"stdout": "", "stderr": "", "interrupted": false}});
             post.push(run_timed(home, repo, &["hook", "PostToolUse"], &p.to_string())?.0);
+            // real hooks start a background drain (indexing + WAL checkpoint); do the same, unmeasured,
+            // so the WAL does not grow without bound and inflate the next store open
+            run_timed(home, repo, &["drain", "--budget-ms", "3000"], "")?;
             if i % 6 == 0 {
                 let p = json!({"session_id": format!("hb-{label}-s{i}"), "hook_event_name": "SessionStart", "cwd": repo, "source": "startup"});
                 start.push(run_timed(home, repo, &["hook", "SessionStart"], &p.to_string())?.0);
@@ -966,7 +969,7 @@ fn real_eval(n: usize, lexical: bool) -> Result<Value> {
     let mut q = st.conn.prepare(
         "SELECT m.id, m.key, m.title, m.kind, m.project_id, (SELECT w.id FROM worktrees w WHERE w.project_id=m.project_id ORDER BY w.last_seen DESC LIMIT 1)
          FROM memories m WHERE m.status='active' AND m.tombstoned=0 AND m.project_id IS NOT NULL AND length(m.title) >= 25
-         ORDER BY (abs(random()) % 1000) LIMIT ?",
+         ORDER BY substr(m.id, -6) LIMIT ?",
     )?;
     let rows: Vec<(String, String, String, String, String, Option<String>)> =
         q.query_map([n as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.flatten().collect();

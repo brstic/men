@@ -255,6 +255,7 @@ pub fn run(event: &str, global: bool) -> (String, i32) {
     }
     let cwd = json_str(&inp, "cwd").map(PathBuf::from).or_else(|| std::env::var("CLAUDE_PROJECT_DIR").ok().map(PathBuf::from)).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let st = Store::open_at(&home, 150).ok();
+    crate::util::mark("hook: store open");
     // Hooks never pay for a WAL checkpoint (F_FULLFSYNC of the main DB): the background drain they
     // spawn checkpoints instead. Commits stay fully durable (WAL is synced on every commit).
     if let Some(s) = &st {

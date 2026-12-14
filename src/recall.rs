@@ -282,6 +282,15 @@ pub enum Intent {
 
 pub fn intent(q: &str) -> Intent {
     let l = fold(q);
+    // the question word it starts with decides ("where is the login attempt limit" is a Where question,
+    // although "attempt" alone would suggest "what did we try")
+    let lead = l.trim_start_matches(|c: char| !c.is_alphanumeric());
+    if ["gde ", "gdje ", "where ", "u kom fajlu", "u kojem fajlu", "which file", "in which file"].iter().any(|w| lead.starts_with(w)) {
+        return Intent::Where;
+    }
+    if ["zasto ", "why "].iter().any(|w| lead.starts_with(w)) {
+        return Intent::Why;
+    }
     if ["zasto", "why", "razlog", "reason", "obrazloz"].iter().any(|w| l.contains(w)) {
         Intent::Why
     } else if ["probali", "pokusali", "pokusaj", "tried", "attempt", "sta smo radili", "did we try"].iter().any(|w| l.contains(w)) {
@@ -408,6 +417,10 @@ pub fn terms(q: &str) -> Terms {
             }
         } else {
             let st = stem(f);
+            // Serbian diminutives (pločica → ploča, kutijica → kutija): also match the base word
+            if let Some(base) = st.strip_suffix("ic").filter(|b| b.len() >= 4 && st.len() < f.len()) {
+                g.prefix.push(base.to_string());
+            }
             if st.chars().count() >= 3 {
                 g.prefix.push(st);
             }
@@ -1360,7 +1373,20 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
     } else {
         Default::default()
     };
+    // "When / how long …?": the expected answer is a time span or a date; candidates that contain one
+    // are preferred (answer-type matching).
+    let asks_time = {
+        static Q: OnceLock<Regex> = OnceLock::new();
+        Q.get_or_init(|| Regex::new(r"(?i)(?:^|\W)(?:kada|kad|when|how long|koliko dugo|do kada|until when|od kada|since when)(?:\W|$)").unwrap()).is_match(a.query)
+    };
+    static SPAN: OnceLock<Regex> = OnceLock::new();
+    let span = SPAN.get_or_init(|| {
+        Regex::new(r"(?i)\b\d+\s*(?:s|ms|sec\w*|sekund\w*|min\w*|h|sat\w*|hours?|dan\w*|days?|nedelj\w*|weeks?|mesec\w*|meseci|months?|godin\w*|years?)\b|\b(?:19|20)\d\d-\d\d-\d\d\b|strtotime|expires?_?(?:at|in)?|ttl\b").unwrap()
+    });
     for h in hits.iter_mut() {
+        if asks_time && span.is_match(&h.text) {
+            h.score += 1.5;
+        }
         let hay = Hay::new(&h.text);
         let lex_cov = coverage(&tm.groups, &hay);
         // semantic closeness stands in for word coverage (paraphrase, other language)
@@ -1397,6 +1423,62 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
         }
         h.score = if s > 0.0 { s * (0.15 + 0.85 * cov) } else { s };
         h.text = String::new();
+    }
+    // "Where …?": a recorded fact that names the file it is about leads to that file (one hop in the
+    // knowledge graph). The file inherits most of the fact's score, unless it already ranks higher.
+    if it == Intent::Where && want("code") && as_of.is_none() {
+        let mut mem_hits: Vec<(String, f64)> = hits.iter().filter(|h| h.kind.starts_with("memory")).map(|h| (h.id.clone(), h.score)).collect();
+        mem_hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        let mut extra: Vec<Hit> = vec![];
+        for (mid, mscore) in mem_hits.into_iter().take(5) {
+            if mscore <= 0.0 {
+                continue;
+            }
+            let paths: Vec<String> = st
+                .conn
+                .query_row("SELECT revalidate FROM memories WHERE id=?", [&mid], |r| r.get::<_, Option<String>>(0))
+                .ok()
+                .flatten()
+                .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+                .and_then(|v| v["paths"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()))
+                .unwrap_or_default();
+            for path in paths.into_iter().take(3) {
+                let row: Option<(i64, String)> = st
+                    .conn
+                    .query_row(
+                        "SELECT cf.snap_seq, cf.status FROM current_files cf WHERE cf.worktree_id=? AND cf.path=? AND cf.status<>'deleted'",
+                        params![id.worktree_id, path],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((sq, status)) = row else { continue };
+                let score = 0.95 * mscore;
+                if let Some(h) = hits.iter_mut().chain(extra.iter_mut()).find(|h| h.path.as_deref() == Some(path.as_str())) {
+                    if h.score < score {
+                        h.score = score;
+                        h.reason = format!("{} · the file recorded fact {mid} is about", h.reason);
+                    }
+                    continue;
+                }
+                extra.push(Hit {
+                    id: format!("file:{path}@S#{sq}"),
+                    kind: "path".into(),
+                    title: path.clone(),
+                    snippet: format!("status: {status}"),
+                    path: Some(path.clone()),
+                    revision: None,
+                    snapshot: Some(format!("S#{sq}")),
+                    date: String::new(),
+                    freshness: "current".into(),
+                    provenance: Some("tool_observation(scan)".into()),
+                    reason: format!("the file recorded fact {mid} is about"),
+                    score,
+                    dedup: format!("{path}:path"),
+                    text: String::new(),
+                });
+            }
+        }
+        hits.extend(extra);
     }
     // Dedup: keep best per dedup key; also collapse same path across sources.
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());

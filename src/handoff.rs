@@ -209,7 +209,9 @@ pub struct ResumeOpts<'a> {
 }
 
 pub fn resume(st: &mut Store, id: &mut Ident, o: ResumeOpts) -> Result<Handoff> {
+    crate::util::mark("resume: begin");
     ident::refresh_head(id);
+    crate::util::mark("resume: head refreshed");
     let mut h = Handoff::default();
     let last_seq: i64 = st.conn.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
     let searchable = crate::indexer::cursor(st, "fts_events")?;
@@ -238,6 +240,7 @@ pub fn resume(st: &mut Store, id: &mut Ident, o: ResumeOpts) -> Result<Handoff> 
             ));
         }
     }
+    crate::util::mark("resume: rules and conflicts");
     let task = match resolve_task(st, id, o.task, o.session, o.prompt)? {
         Resolved::Task(t) => t,
         Resolved::Options(opts) => {
@@ -267,15 +270,20 @@ pub fn resume(st: &mut Store, id: &mut Ident, o: ResumeOpts) -> Result<Handoff> 
     h.mode = "handoff".into();
     h.task_id = Some(task.id.clone());
     if let (Some(s), true) = (o.session, o.bind) {
-        let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        knowledge::bind_session_task(&tx, s, &task.id)?;
-        tx.commit()?;
+        // made durable by the caller's next full commit (the prompt event), see Store::relaxed
+        st.relaxed(|st| {
+            let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            knowledge::bind_session_task(&tx, s, &task.id)?;
+            tx.commit()?;
+            Ok(())
+        })?;
     }
     let reqs = recent_prompts(st, &task.id, 3);
     if let Some((eid, txt, at)) = reqs.first() {
         h.last_request = Some(format!("({}) “{}” [{}]", &at[..10], one_line(txt, 220), eid));
     }
     h.earlier_requests = reqs.iter().skip(1).map(|(eid, txt, at)| format!("({}) “{}” [{}]", &at[..10], one_line(txt, 110), eid)).collect();
+    crate::util::mark("resume: task resolved, requests");
     let cp = knowledge::last_checkpoint(&st.conn, &task.id)?;
     let (beliefs, cp_ms) = match &cp {
         Some(c) => {
@@ -297,7 +305,9 @@ pub fn resume(st: &mut Store, id: &mut Ident, o: ResumeOpts) -> Result<Handoff> 
     };
     // Re-observe believed files NOW (cheap, targeted), journaling any change.
     let paths: Vec<String> = beliefs["files"].as_array().map(|a| a.iter().filter_map(|f| f["path"].as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+    crate::util::mark("resume: beliefs");
     let fresh = snapshot::observe_paths(st, id, &paths)?;
+    crate::util::mark("resume: paths observed");
     {
         let _g = crate::objects::writer_guard(&st.home)?;
         for f in &fresh {
@@ -308,6 +318,7 @@ pub fn resume(st: &mut Store, id: &mut Ident, o: ResumeOpts) -> Result<Handoff> 
             }
         }
     }
+    crate::util::mark("resume: reconcile journaled");
     // HEAD comparison
     let then_head = beliefs["head"].as_str().map(|s| s.to_string());
     if then_head != id.loc.head {
@@ -450,7 +461,9 @@ pub fn resume(st: &mut Store, id: &mut Ident, o: ResumeOpts) -> Result<Handoff> 
             }
         }
     }
+    crate::util::mark("resume: files, tests, decisions in beliefs");
     decisions_section(st, id, &mut h, Some(cp_ms), Some(&task.id))?;
+    crate::util::mark("resume: decisions section");
     // Checkpoint content
     if let Some(c) = &cp {
         for x in c["open"].as_array().cloned().unwrap_or_default() {
@@ -514,20 +527,25 @@ pub fn resume(st: &mut Store, id: &mut Ident, o: ResumeOpts) -> Result<Handoff> 
             }
         }
     }
+    crate::util::mark("resume: open/tried/causes");
     render(&mut h, id, Some(&task), o.budget_tokens);
+    crate::util::mark("resume: rendered");
     if o.record_delivery {
         if let Some(s) = o.session {
-            let epoch: i64 = st.conn.query_row("SELECT context_epoch FROM sessions WHERE id=?", [s], |r| r.get(0)).optional()?.unwrap_or(0);
-            let _ = st.conn.execute(
-                "INSERT OR REPLACE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)",
-                params![s, epoch, format!("handoff:{}", task.id), h.checkpoint_id.clone().unwrap_or_default(), crate::util::now_iso()],
-            );
-            for r in knowledge::active_rules(&st.conn, &id.project_id)? {
-                let _ = st.conn.execute(
-                    "INSERT OR REPLACE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)",
-                    params![s, epoch, format!("mem:{}", r.key), r.id, crate::util::now_iso()],
-                );
-            }
+            // one commit for all delivery notes, without an fsync of its own (losing them only re-delivers)
+            let cp = h.checkpoint_id.clone().unwrap_or_default();
+            let rules = knowledge::active_rules(&st.conn, &id.project_id)?;
+            st.relaxed(|st| {
+                let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let epoch: i64 = tx.query_row("SELECT context_epoch FROM sessions WHERE id=?", [s], |r| r.get(0)).optional()?.unwrap_or(0);
+                let now = crate::util::now_iso();
+                tx.execute("INSERT OR REPLACE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)", params![s, epoch, format!("handoff:{}", task.id), cp, now])?;
+                for r in &rules {
+                    tx.execute("INSERT OR REPLACE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)", params![s, epoch, format!("mem:{}", r.key), r.id, now])?;
+                }
+                tx.commit()?;
+                Ok(())
+            })?;
         }
     }
     Ok(h)

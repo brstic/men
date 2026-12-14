@@ -203,13 +203,14 @@ Claude Code integration: [docs/INTEGRATION.md](docs/INTEGRATION.md)
 
 | | |
 |---|---|
-| Recall@5 on 167 labelled questions (eval v3: code, decisions, Serbian ↔ English, personal, people, time windows, changed facts) | **163 / 167** (plain full-text search: 111) |
+| Recall@5 on 199 labelled questions (eval v3: code, decisions, Serbian ↔ English, personal, people, time windows, changed facts) | **193 / 199** (plain full-text search: 129) |
+| … of which questions written *after* the system was tuned and never used to tune it | **13 / 16** (plain full-text search: 9) |
 | Questions with no answer that correctly return nothing | **26 / 26** |
 | An outdated fact ranked above the current one | **0 / 15** |
 | Facts kept from a conversation by themselves | **12 / 19** without any LLM · **18–19 / 19** with the optional haiku pass (two runs) |
 | Secrets stored after being typed into the chat | **0** |
-| Search latency p95 | **3.5 ms** |
-| Prompt hook, whole process with a durable write, p50 / p95 | **21 / 32 ms** on a small store · **33 / 149 ms** on a 367 MB store with the disk under load |
+| Search latency p95 | **3.3 ms** |
+| Prompt hook, whole process with a durable write, p50 / p95 | **21 / 32 ms** on a small store · **29 / 33 ms** on a 367 MB store (external SSD) |
 | A new repo knows your preferences and the people from your other projects | ✅ live check with `claude -p` |
 
 All of it is reproducible: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).

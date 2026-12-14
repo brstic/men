@@ -1,20 +1,20 @@
 {
   "dataset_version": 3,
   "lexicon_version": 3,
-  "questions": 193,
-  "positive_questions": 167,
+  "questions": 225,
+  "positive_questions": 199,
   "mode": "lexical",
   "recall_at_5": {
-    "men": "159/167",
-    "plain_fts_baseline": "111/167"
+    "men": "190/199",
+    "plain_fts_baseline": "129/199"
   },
   "recall_at_1": {
-    "men": "143/167",
-    "plain_fts_baseline": "66/167"
+    "men": "163/199",
+    "plain_fts_baseline": "74/199"
   },
   "mrr": {
-    "men": 0.9,
-    "plain_fts_baseline": 0.5
+    "men": 0.879,
+    "plain_fts_baseline": 0.481
   },
   "per_kind": {
     "as_of": {
@@ -112,13 +112,39 @@
       "n": 14,
       "men": {
         "recall_at_1": "7/14",
-        "recall_at_5": "11/14",
-        "mrr": 0.643
+        "recall_at_5": "13/14",
+        "mrr": 0.693
       },
       "baseline": {
         "recall_at_1": "0/14",
         "recall_at_5": "4/14",
         "mrr": 0.11
+      }
+    },
+    "heldout2": {
+      "n": 16,
+      "men": {
+        "recall_at_1": "11/16",
+        "recall_at_5": "16/16",
+        "mrr": 0.818
+      },
+      "baseline": {
+        "recall_at_1": "5/16",
+        "recall_at_5": "9/16",
+        "mrr": 0.419
+      }
+    },
+    "heldout3": {
+      "n": 16,
+      "men": {
+        "recall_at_1": "9/16",
+        "recall_at_5": "12/16",
+        "mrr": 0.646
+      },
+      "baseline": {
+        "recall_at_1": "3/16",
+        "recall_at_5": "9/16",
+        "mrr": 0.346
       }
     },
     "hex": {
@@ -151,8 +177,8 @@
       "n": 10,
       "men": {
         "recall_at_1": "7/10",
-        "recall_at_5": "9/10",
-        "mrr": 0.783
+        "recall_at_5": "10/10",
+        "mrr": 0.833
       },
       "baseline": {
         "recall_at_1": "1/10",
@@ -285,7 +311,7 @@
     "men_correct": "26/26",
     "max_score_on_negatives": 4.479,
     "min_correct_answer_score_on_positives": 1.884,
-    "correct_answers_below_threshold": 13,
+    "correct_answers_below_threshold": 23,
     "baseline_false_positives": 23,
     "baseline_correct": "3/26",
     "note": "MEN: false positive = at least one result with score >= threshold; the baseline has no calibrated score, so every returned row is a false positive"
@@ -304,16 +330,16 @@
     "plain_fts_baseline": 3
   },
   "recall_latency_ms": {
-    "n": 193,
-    "p50": 1.15,
-    "p95": 2.54,
-    "p99": 3.11,
-    "max": 3.47
+    "n": 225,
+    "p50": 1.12,
+    "p95": 2.55,
+    "p99": 3.31,
+    "max": 3.49
   },
   "context_tokens_used": {
-    "n": 193,
-    "p50": 643.0,
-    "p95": 822.0,
+    "n": 225,
+    "p50": 648.0,
+    "p95": 820.0,
     "p99": 1107.0,
     "max": 1167.0
   },
@@ -322,7 +348,7 @@
     "open_items_carried": "2/2",
     "changes_detected": "1/1",
     "evidence_ids_valid": "2/2",
-    "tokens": 398
+    "tokens": 396
   },
   "rows": [
     {
@@ -838,7 +864,7 @@
       "top": [
         "10.2 [code] shop/app/Services/PaymentGateway.php:14",
         "8.0 [memory:failure_cause] Webhook za plaćanje odbija zahteve jer se potpis računa nad parsiran…",
-        "5.8 [symbol:method] PaymentGateway\\verifyWebhookSignature (shop/app/Services/PaymentGatewa…"
+        "7.6 [symbol:method] PaymentGateway\\verifyWebhookSignature (shop/app/Services/PaymentGatewa…"
       ]
     },
     {
@@ -955,7 +981,7 @@
       "top": [
         "12.4 [code] fw/flash/flash_drv.c:12",
         "7.9 [memory:failure_cause] Upload puca na 87% jer watchdog resetuje MCU tokom brisanja sektora",
-        "5.7 [code] fw/power/watchdog.c:11"
+        "7.5 [symbol:function] flash_erase_sector (fw/flash/flash_drv.c:13-20)"
       ]
     },
     {
@@ -1198,10 +1224,10 @@
       "expect": "fajlovima na disku",
       "rank": 1,
       "baseline_rank": 1,
-      "answer_score": 9.116,
+      "answer_score": 9.41,
       "top": [
-        "9.1 [memory:decision] Sesije web prodavnice čuvaju se u fajlovima na disku",
-        "7.9 [memory:decision] Timeout sesije u web prodavnici je 30 minuta",
+        "9.4 [memory:decision] Sesije web prodavnice čuvaju se u fajlovima na disku",
+        "9.0 [memory:decision] Timeout sesije u web prodavnici je 30 minuta",
         "5.5 [code] shop/config/shop.php:5"
       ]
     },
@@ -1633,13 +1659,13 @@
       "query": "gde se zaključava nalog posle previše pokušaja",
       "kind": "heldout",
       "expect": "RateLimiter.php",
-      "rank": null,
+      "rank": 2,
       "baseline_rank": null,
-      "answer_score": null,
+      "answer_score": 2.514,
       "top": [
-        "3.7 [memory:attempt] Probali smo PayPal kao drugi način plaćanja — provizija od 4,5% je…",
-        "3.4 [memory:decision] Limit prijava: 5 neuspešnih pokušaja pa blokada od 15 minuta",
-        "2.1 [memory:decision] Retry za slanje mejlova: 5 pokušaja kroz red čekanja"
+        "2.6 [memory:decision] Limit prijava: 5 neuspešnih pokušaja pa blokada od 15 minuta",
+        "2.5 [path] shop/app/Http/RateLimiter.php",
+        "2.2 [code] tools/uploader/download.py:14"
       ]
     },
     {
@@ -1789,12 +1815,12 @@
       "query": "kada ističe licenca",
       "kind": "heldout",
       "expect": "12 meseci",
-      "rank": null,
+      "rank": 5,
       "baseline_rank": null,
-      "answer_score": null,
+      "answer_score": 4.721,
       "top": [
+        "6.8 [code] shop/app/Services/LicenseService.php:6",
         "5.7 [code] web/src/i18n/sr.ts:4",
-        "5.6 [code] shop/app/Services/LicenseService.php:6",
         "5.4 [code] shop/app/Services/Mailer.php:9"
       ]
     },
@@ -1867,9 +1893,9 @@
       "expect": "30 minuta",
       "rank": 1,
       "baseline_rank": null,
-      "answer_score": 6.278,
+      "answer_score": 7.51,
       "top": [
-        "6.3 [memory:decision] Timeout sesije u web prodavnici je 30 minuta",
+        "7.5 [memory:decision] Timeout sesije u web prodavnici je 30 minuta",
         "2.8 [code] docs/SHOP.md:5",
         "2.4 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…"
       ]
@@ -2374,8 +2400,8 @@
       "answer_score": 9.525,
       "top": [
         "9.5 [memory:fact] Produkcioni server prodavnice je na Hetzner CX32",
-        "8.0 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
-        "6.3 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)"
+        "8.8 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
+        "7.2 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)"
       ]
     },
     {
@@ -2400,8 +2426,8 @@
       "answer_score": 9.74,
       "top": [
         "9.7 [memory:decision] Podrazumevani jezik prodavnice je srpski",
-        "2.5 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
-        "2.3 [memory:fact] Produkcioni server prodavnice je na Hetzner CX32"
+        "2.8 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
+        "2.7 [memory:fact] Produkcioni server prodavnice je na Hetzner CX32"
       ]
     },
     {
@@ -2512,11 +2538,12 @@
       "query": "where are passwords hashed",
       "kind": "paraphrase2",
       "expect": "Models/User.php",
-      "rank": null,
+      "rank": 2,
       "baseline_rank": null,
-      "answer_score": null,
+      "answer_score": 2.941,
       "top": [
         "3.1 [memory:attempt] Probali smo bcrypt cost 14 za lozinke — prijava traje 1,2 s, vraćen…",
+        "2.9 [path] shop/app/Models/User.php",
         "2.8 [memory:constraint] Lozinke se nikad ne loguju, ni u debug režimu"
       ]
     },
@@ -2696,6 +2723,414 @@
       "confident_results": 0,
       "baseline_results": 5,
       "top": []
+    },
+    {
+      "query": "kada klijent obnavlja pristupni token",
+      "kind": "heldout2",
+      "expect": "60 sekundi",
+      "rank": 2,
+      "baseline_rank": 2,
+      "answer_score": 7.38,
+      "top": [
+        "8.1 [code] web/src/api/http.ts:2",
+        "7.4 [memory:decision] ApiClient osvežava token 60 sekundi pre isteka",
+        "5.2 [symbol:method] ApiClient.refreshToken (web/src/api/http.ts:11-16)"
+      ]
+    },
+    {
+      "query": "where is the login lockout implemented",
+      "kind": "heldout2",
+      "expect": "RateLimiter.php",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 10.401,
+      "top": [
+        "10.4 [code] shop/app/Http/RateLimiter.php:13",
+        "5.8 [symbol:function] login (web/src/api/auth.ts:3-6)",
+        "1.7 [memory:attempt] Probali smo bcrypt cost 14 za lozinke — prijava traje 1,2 s, vraćen…"
+      ]
+    },
+    {
+      "query": "koliko dugo traje blokada naloga",
+      "kind": "heldout2",
+      "expect": "15 minuta",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 6.344,
+      "top": [
+        "6.3 [memory:decision] Limit prijava: 5 neuspešnih pokušaja pa blokada od 15 minuta",
+        "3.2 [memory:attempt] Probali smo bcrypt cost 14 za lozinke — prijava traje 1,2 s, vraćen…",
+        "3.1 [memory:decision] Timeout za upload je 30 sekundi"
+      ]
+    },
+    {
+      "query": "u kom fajlu se računa kontrolna suma celog firmvera",
+      "kind": "heldout2",
+      "expect": "crc32.c",
+      "rank": 4,
+      "baseline_rank": null,
+      "answer_score": 4.123,
+      "top": [
+        "7.2 [memory:failure_cause] HexParser odbacuje fajlove sa CRLF završecima linija",
+        "6.8 [symbol:function] HexParser::checksum (core/src/HexParser.cpp:13-17)",
+        "4.6 [symbol:function] SrecParser::checksum (core/src/SrecParser.cpp:13-17)"
+      ]
+    },
+    {
+      "query": "where do we keep the shopping cart contents",
+      "kind": "heldout2",
+      "expect": "CartStore.ts",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 4.539,
+      "top": [
+        "4.5 [path] web/src/cart/CartStore.ts",
+        "3.5 [code] web/src/cart/CartStore.ts:3",
+        "3.2 [code] web/src/i18n/sr.ts:2"
+      ]
+    },
+    {
+      "query": "zašto ne koristimo kompresiju firmvera",
+      "kind": "heldout2",
+      "expect": "LZ4",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 9.278,
+      "top": [
+        "9.3 [memory:attempt] Probali smo LZ4 kompresiju firmvera pre upload-a — bootloader nema d…",
+        "3.6 [memory:decision] Veličina bloka za upload firmvera je 4096 bajtova preko USB-a, 1024 p…",
+        "3.4 [memory:decision] CRC32 se koristi za proveru celog firmvera"
+      ]
+    },
+    {
+      "query": "kojom brzinom radi serijski port",
+      "kind": "heldout2",
+      "expect": "115200",
+      "rank": 3,
+      "baseline_rank": 1,
+      "answer_score": 8.098,
+      "top": [
+        "9.0 [code] core/src/Transport.cpp:7",
+        "8.8 [code] core/src/SerialPort.cpp:4",
+        "8.1 [memory:decision] Serijski port se otvara sa 115200 baud, 8N1"
+      ]
+    },
+    {
+      "query": "how long can a firmware upload take before it times out",
+      "kind": "heldout2",
+      "expect": "30 sekundi",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 4.88,
+      "top": [
+        "4.9 [memory:decision] Timeout za upload je 30 sekundi",
+        "4.8 [code] tools/uploader/upload.py:17",
+        "3.3 [memory:attempt] Probali smo LZ4 kompresiju firmvera pre upload-a — bootloader nema d…"
+      ]
+    },
+    {
+      "query": "ko nam pravi pločice",
+      "kind": "heldout2",
+      "expect": "pcbfab-demo.com",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 2.545,
+      "top": [
+        "3.0 [memory:decision] Cene u korpi prikazuju se sa PDV-om",
+        "2.5 [memory:fact] Dobavljač štampanih ploča je pcbfab-demo.com, kontakt sales@pcbfab-…"
+      ]
+    },
+    {
+      "query": "gde se čita privatni ključ za potpis",
+      "kind": "heldout2",
+      "expect": "keystore.py",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 7.255,
+      "top": [
+        "7.6 [memory:constraint] Privatni ključ za potpisivanje ne sme u repozitorijum; čita se iz HS…",
+        "7.3 [symbol:function] load_private_key (tools/uploader/keystore.py:4-6)",
+        "5.0 [code] tools/uploader/signing.py:1"
+      ]
+    },
+    {
+      "query": "how big does the log file get before it rotates",
+      "kind": "heldout2",
+      "expect": "5 MB",
+      "rank": 1,
+      "baseline_rank": 5,
+      "answer_score": 4.396,
+      "top": [
+        "4.4 [memory:decision] Logger piše u rotirajući fajl od 5 MB",
+        "3.0 [memory:failure_cause] uds_security_unlock vraća NRC 0x35 jer seed_to_key koristi pogrešan …",
+        "2.4 [code] shop/app/Http/RateLimiter.php:9"
+      ]
+    },
+    {
+      "query": "kojim alatom instaliram python pakete",
+      "kind": "heldout2",
+      "expect": "uv",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 7.497,
+      "top": [
+        "7.5 [memory:preference] For Python I use uv, never pip install into the system interpreter"
+      ]
+    },
+    {
+      "query": "why did the uds unlock fail",
+      "kind": "heldout2",
+      "expect": "endianness",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 8.659,
+      "top": [
+        "8.7 [memory:failure_cause] uds_security_unlock vraća NRC 0x35 jer seed_to_key koristi pogrešan …",
+        "4.9 [code] fw/uds/uds_session.c:13",
+        "3.2 [memory:decision] Cene se čuvaju u EUR centima kao integer"
+      ]
+    },
+    {
+      "query": "gde se proverava da li porudžbina sme da se otkaže",
+      "kind": "heldout2",
+      "expect": "OrderService.php",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 6.59,
+      "top": [
+        "6.6 [code] shop/app/Services/OrderService.php:9",
+        "6.0 [code] shop/app/Services/InvoiceService.php:10",
+        "5.1 [code] core/src/FlashSession.cpp:12"
+      ]
+    },
+    {
+      "query": "koliko traje izrada pločica",
+      "kind": "heldout2",
+      "expect": "10 dana",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 4.984,
+      "top": [
+        "5.0 [memory:fact] Dobavljač štampanih ploča je pcbfab-demo.com, kontakt sales@pcbfab-…",
+        "2.5 [memory:attempt] Probali smo bcrypt cost 14 za lozinke — prijava traje 1,2 s, vraćen…",
+        "2.4 [code] tools/scripts/pack_release.py:6"
+      ]
+    },
+    {
+      "query": "where is the jump into the application done",
+      "kind": "heldout2",
+      "expect": "bootloader.c",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 5.214,
+      "top": [
+        "5.2 [code] fw/boot/bootloader.c:12",
+        "4.4 [code] fw/boot/bootloader.h:7"
+      ]
+    },
+    {
+      "query": "gde se proverava CRC pojedinačnog CAN okvira",
+      "kind": "heldout3",
+      "expect": "crc16.c",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 8.136,
+      "top": [
+        "8.1 [code] fw/util/crc16.c:3",
+        "7.4 [memory:decision] CRC16 se koristi za pojedinačne CAN okvire",
+        "7.0 [path] fw/util/crc16.c"
+      ]
+    },
+    {
+      "query": "koliko čekamo na download pre odustajanja",
+      "kind": "heldout3",
+      "expect": "120 sekundi",
+      "rank": null,
+      "baseline_rank": 2,
+      "answer_score": null,
+      "top": [
+        "6.6 [code] core/src/DownloadSession.cpp:10",
+        "3.7 [symbol:function] FlashSession::abort (core/src/FlashSession.cpp:12-15)",
+        "3.5 [path] tools/uploader/download.py"
+      ]
+    },
+    {
+      "query": "where is the session timeout of the web shop configured",
+      "kind": "heldout3",
+      "expect": "30 minuta",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 7.478,
+      "top": [
+        "7.5 [memory:decision] Timeout sesije u web prodavnici je 30 minuta",
+        "6.1 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)",
+        "4.7 [code] shop/config/shop.php:5"
+      ]
+    },
+    {
+      "query": "zašto se cene čuvaju kao celi brojevi",
+      "kind": "heldout3",
+      "expect": "centima",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 9.055,
+      "top": [
+        "9.1 [memory:decision] Cene se čuvaju u EUR centima kao integer",
+        "4.3 [code] web/src/cart/CartStore.ts:3",
+        "3.5 [memory:decision] Cene u korpi prikazuju se sa PDV-om"
+      ]
+    },
+    {
+      "query": "u kom fajlu je limit pokušaja za upload",
+      "kind": "heldout3",
+      "expect": "upload.py",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 4.531,
+      "top": [
+        "5.0 [code] core/src/RetryPolicy.cpp:6",
+        "4.5 [code] tools/uploader/upload.py:11",
+        "4.5 [memory:decision] Limit prijava: 5 neuspešnih pokušaja pa blokada od 15 minuta"
+      ]
+    },
+    {
+      "query": "who keeps the accounting books",
+      "kind": "heldout3",
+      "expect": "Jelena",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "3.3 [memory:failure_cause] Webhook za plaćanje odbija zahteve jer se potpis računa nad parsiran…",
+        "3.0 [memory:failure_cause] HexParser odbacuje fajlove sa CRLF završecima linija",
+        "2.7 [memory:decision] Lista želja se čuva na serveru, vezana za nalog"
+      ]
+    },
+    {
+      "query": "kojom brzinom radi CAN na svim ECU",
+      "kind": "heldout3",
+      "expect": "500 kbit",
+      "rank": 2,
+      "baseline_rank": 2,
+      "answer_score": 8.523,
+      "top": [
+        "8.9 [code] fw/can/can_filter.c:4",
+        "8.5 [memory:decision] CAN brzina je 500 kbit/s za sve ECU",
+        "7.7 [memory:decision] U grani other CAN brzina se podiže na 1 Mbit/s"
+      ]
+    },
+    {
+      "query": "gde se upisuju logovi aplikacije",
+      "kind": "heldout3",
+      "expect": "Logger.cpp",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": []
+    },
+    {
+      "query": "why are passwords hashed with cost 12",
+      "kind": "heldout3",
+      "expect": "bcrypt",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 8.959,
+      "top": [
+        "9.0 [memory:attempt] Probali smo bcrypt cost 14 za lozinke — prijava traje 1,2 s, vraćen…",
+        "5.6 [code] shop/app/Models/User.php:6",
+        "3.9 [memory:decision] Licencni ključ je potpisan JWT sa rokom od 12 meseci"
+      ]
+    },
+    {
+      "query": "kada se izdaje faktura u odnosu na otkazivanje",
+      "kind": "heldout3",
+      "expect": "pre izdavanja",
+      "rank": 1,
+      "baseline_rank": 3,
+      "answer_score": 7.156,
+      "top": [
+        "7.2 [memory:decision] Otkazivanje porudžbine je dozvoljeno samo pre izdavanja fakture",
+        "6.9 [code] shop/app/Services/InvoiceService.php:10",
+        "5.9 [code] shop/app/Services/OrderService.php:9"
+      ]
+    },
+    {
+      "query": "where is the empty cart total bug",
+      "kind": "heldout3",
+      "expect": "CartStore.ts",
+      "rank": 1,
+      "baseline_rank": 5,
+      "answer_score": 5.934,
+      "top": [
+        "5.9 [symbol:method] CartStore.total (web/src/cart/CartStore.ts:18-20)",
+        "5.7 [memory:failure_cause] CartStore.total vraća NaN kada je korpa prazna",
+        "4.2 [code] web/src/cart/CartStore.test.ts:4"
+      ]
+    },
+    {
+      "query": "koji je najveći dozvoljeni firmver",
+      "kind": "heldout3",
+      "expect": "960 KB",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "2.9 [memory:decision] Otkazivanje porudžbine je dozvoljeno samo pre izdavanja fakture",
+        "2.5 [code] fw/usb/usb_cdc.c:13",
+        "2.4 [code] fw/can/can_tp.c:12"
+      ]
+    },
+    {
+      "query": "gde stoji kod za lozinke korisnika",
+      "kind": "heldout3",
+      "expect": "User.php",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 9.872,
+      "top": [
+        "9.9 [code] shop/app/Models/User.php:5",
+        "6.4 [symbol:method] User\\verifyPassword (shop/app/Models/User.php:9-11)",
+        "4.5 [memory:fact] Vremenska zona korisnika je Europe/Belgrade"
+      ]
+    },
+    {
+      "query": "na kom serveru je ECU klupa",
+      "kind": "heldout3",
+      "expect": "192.168.1.136",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 7.131,
+      "top": [
+        "7.1 [memory:fact] Test ECU klupa je na buildbox (builder@192.168.1.136), adapter PCAN-US…",
+        "3.3 [memory:decision] CAN brzina je 500 kbit/s za sve ECU",
+        "2.8 [memory:failure_cause] uds_security_unlock vraća NRC 0x35 jer seed_to_key koristi pogrešan …"
+      ]
+    },
+    {
+      "query": "how long is a license key valid",
+      "kind": "heldout3",
+      "expect": "12 meseci",
+      "rank": 3,
+      "baseline_rank": null,
+      "answer_score": 5.325,
+      "top": [
+        "9.3 [code] shop/app/Services/LicenseService.php:11",
+        "6.3 [code] shop/app/Services/Mailer.php:9",
+        "5.3 [memory:decision] Licencni ključ je potpisan JWT sa rokom od 12 meseci"
+      ]
+    },
+    {
+      "query": "gde se parsiraju hex fajlovi",
+      "kind": "heldout3",
+      "expect": "HexParser.cpp",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 6.136,
+      "top": [
+        "6.1 [code] core/src/HexParser.cpp:1",
+        "5.8 [path] core/src/HexParser.cpp",
+        "5.6 [code] core/CMakeLists.txt:3"
+      ]
     }
   ]
 }

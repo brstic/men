@@ -162,5 +162,49 @@ for query in [
 ]:
     q("negative2", query)
 
+# held-out v2 (written 2026-12-14 after the original 14 held-out questions had been looked at while
+# debugging; these were written before the first run and are never used to tune anything)
+for query, expect in [
+    ("kada klijent obnavlja pristupni token", "60 sekundi"),
+    ("where is the login lockout implemented", "RateLimiter.php"),
+    ("koliko dugo traje blokada naloga", "15 minuta"),
+    ("u kom fajlu se računa kontrolna suma celog firmvera", "crc32.c"),
+    ("where do we keep the shopping cart contents", "CartStore.ts"),
+    ("zašto ne koristimo kompresiju firmvera", "LZ4"),
+    ("kojom brzinom radi serijski port", "115200"),
+    ("how long can a firmware upload take before it times out", "30 sekundi"),
+    ("ko nam pravi pločice", "pcbfab-demo.com"),
+    ("gde se čita privatni ključ za potpis", "keystore.py"),
+    ("how big does the log file get before it rotates", "5 MB"),
+    ("kojim alatom instaliram python pakete", "uv"),
+    ("why did the uds unlock fail", "endianness"),
+    ("gde se proverava da li porudžbina sme da se otkaže", "OrderService.php"),
+    ("koliko traje izrada pločica", "10 dana"),
+    ("where is the jump into the application done", "bootloader.c"),
+]:
+    q("heldout2", query, expect)
+
+# held-out v3 (written 2026-12-14 after the fixes prompted by held-out v2's misses — leading question word,
+# diminutives, "where" → the file a fact names, "when/how long" → a time span; written before the first run)
+for query, expect in [
+    ("gde se proverava CRC pojedinačnog CAN okvira", "crc16.c"),
+    ("koliko čekamo na download pre odustajanja", "120 sekundi"),
+    ("where is the session timeout of the web shop configured", "30 minuta"),
+    ("zašto se cene čuvaju kao celi brojevi", "centima"),
+    ("u kom fajlu je limit pokušaja za upload", "upload.py"),
+    ("who keeps the accounting books", "Jelena"),
+    ("kojom brzinom radi CAN na svim ECU", "500 kbit"),
+    ("gde se upisuju logovi aplikacije", "Logger.cpp"),
+    ("why are passwords hashed with cost 12", "bcrypt"),
+    ("kada se izdaje faktura u odnosu na otkazivanje", "pre izdavanja"),
+    ("where is the empty cart total bug", "CartStore.ts"),
+    ("koji je najveći dozvoljeni firmver", "960 KB"),
+    ("gde stoji kod za lozinke korisnika", "User.php"),
+    ("na kom serveru je ECU klupa", "192.168.1.136"),
+    ("how long is a license key valid", "12 meseci"),
+    ("gde se parsiraju hex fajlovi", "HexParser.cpp"),
+]:
+    q("heldout3", query, expect)
+
 json.dump(d, open(os.path.join(here, "dataset-v3.json"), "w"), ensure_ascii=False, indent=1)
 print(len(Q), "questions,", len(M), "memories")

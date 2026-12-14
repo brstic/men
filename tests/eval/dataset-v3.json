@@ -2055,6 +2055,166 @@
    "kind": "negative2",
    "query": "ko je Petar Jovanović",
    "expect_none": true
+  },
+  {
+   "kind": "heldout2",
+   "query": "kada klijent obnavlja pristupni token",
+   "expect": "60 sekundi"
+  },
+  {
+   "kind": "heldout2",
+   "query": "where is the login lockout implemented",
+   "expect": "RateLimiter.php"
+  },
+  {
+   "kind": "heldout2",
+   "query": "koliko dugo traje blokada naloga",
+   "expect": "15 minuta"
+  },
+  {
+   "kind": "heldout2",
+   "query": "u kom fajlu se računa kontrolna suma celog firmvera",
+   "expect": "crc32.c"
+  },
+  {
+   "kind": "heldout2",
+   "query": "where do we keep the shopping cart contents",
+   "expect": "CartStore.ts"
+  },
+  {
+   "kind": "heldout2",
+   "query": "zašto ne koristimo kompresiju firmvera",
+   "expect": "LZ4"
+  },
+  {
+   "kind": "heldout2",
+   "query": "kojom brzinom radi serijski port",
+   "expect": "115200"
+  },
+  {
+   "kind": "heldout2",
+   "query": "how long can a firmware upload take before it times out",
+   "expect": "30 sekundi"
+  },
+  {
+   "kind": "heldout2",
+   "query": "ko nam pravi pločice",
+   "expect": "pcbfab-demo.com"
+  },
+  {
+   "kind": "heldout2",
+   "query": "gde se čita privatni ključ za potpis",
+   "expect": "keystore.py"
+  },
+  {
+   "kind": "heldout2",
+   "query": "how big does the log file get before it rotates",
+   "expect": "5 MB"
+  },
+  {
+   "kind": "heldout2",
+   "query": "kojim alatom instaliram python pakete",
+   "expect": "uv"
+  },
+  {
+   "kind": "heldout2",
+   "query": "why did the uds unlock fail",
+   "expect": "endianness"
+  },
+  {
+   "kind": "heldout2",
+   "query": "gde se proverava da li porudžbina sme da se otkaže",
+   "expect": "OrderService.php"
+  },
+  {
+   "kind": "heldout2",
+   "query": "koliko traje izrada pločica",
+   "expect": "10 dana"
+  },
+  {
+   "kind": "heldout2",
+   "query": "where is the jump into the application done",
+   "expect": "bootloader.c"
+  },
+  {
+   "kind": "heldout3",
+   "query": "gde se proverava CRC pojedinačnog CAN okvira",
+   "expect": "crc16.c"
+  },
+  {
+   "kind": "heldout3",
+   "query": "koliko čekamo na download pre odustajanja",
+   "expect": "120 sekundi"
+  },
+  {
+   "kind": "heldout3",
+   "query": "where is the session timeout of the web shop configured",
+   "expect": "30 minuta"
+  },
+  {
+   "kind": "heldout3",
+   "query": "zašto se cene čuvaju kao celi brojevi",
+   "expect": "centima"
+  },
+  {
+   "kind": "heldout3",
+   "query": "u kom fajlu je limit pokušaja za upload",
+   "expect": "upload.py"
+  },
+  {
+   "kind": "heldout3",
+   "query": "who keeps the accounting books",
+   "expect": "Jelena"
+  },
+  {
+   "kind": "heldout3",
+   "query": "kojom brzinom radi CAN na svim ECU",
+   "expect": "500 kbit"
+  },
+  {
+   "kind": "heldout3",
+   "query": "gde se upisuju logovi aplikacije",
+   "expect": "Logger.cpp"
+  },
+  {
+   "kind": "heldout3",
+   "query": "why are passwords hashed with cost 12",
+   "expect": "bcrypt"
+  },
+  {
+   "kind": "heldout3",
+   "query": "kada se izdaje faktura u odnosu na otkazivanje",
+   "expect": "pre izdavanja"
+  },
+  {
+   "kind": "heldout3",
+   "query": "where is the empty cart total bug",
+   "expect": "CartStore.ts"
+  },
+  {
+   "kind": "heldout3",
+   "query": "koji je najveći dozvoljeni firmver",
+   "expect": "960 KB"
+  },
+  {
+   "kind": "heldout3",
+   "query": "gde stoji kod za lozinke korisnika",
+   "expect": "User.php"
+  },
+  {
+   "kind": "heldout3",
+   "query": "na kom serveru je ECU klupa",
+   "expect": "192.168.1.136"
+  },
+  {
+   "kind": "heldout3",
+   "query": "how long is a license key valid",
+   "expect": "12 meseci"
+  },
+  {
+   "kind": "heldout3",
+   "query": "gde se parsiraju hex fajlovi",
+   "expect": "HexParser.cpp"
   }
  ],
  "handoff_expect": {

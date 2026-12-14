@@ -1,0 +1,73 @@
+{
+ "reps": 90,
+ "environment": {
+  "hardware": "Apple M5",
+  "cores": "10",
+  "memory_bytes": "17179869184",
+  "os": "27.2.1",
+  "filesystem": "File System Personality: APFS; Protocol: USB; Solid State: Info not available;",
+  "durability": "SQLite WAL synchronous=FULL, fullfsync=true ; objects: fsync(F_FULLFSYNC on macOS) + rename + fsync dir",
+  "men_version": "0.1.0"
+ },
+ "lexical_only": {
+  "user_prompt_submit_ms": {
+   "n": 90,
+   "p50": 28.51,
+   "p95": 31.43,
+   "p99": 31.95,
+   "max": 32.37
+  },
+  "post_tool_use_bash_ms": {
+   "n": 90,
+   "p50": 17.11,
+   "p95": 17.98,
+   "p99": 18.6,
+   "max": 19.15
+  },
+  "session_start_ms": {
+   "n": 15,
+   "p50": 31.04,
+   "p95": 31.94,
+   "p99": 32.18,
+   "max": 32.18
+  }
+ },
+ "with_resident_encoder": {
+  "user_prompt_submit_ms": {
+   "n": 90,
+   "p50": 29.5,
+   "p95": 33.49,
+   "p99": 34.91,
+   "max": 37.53
+  },
+  "post_tool_use_bash_ms": {
+   "n": 90,
+   "p50": 16.99,
+   "p95": 17.74,
+   "p99": 18.34,
+   "max": 21.96
+  },
+  "session_start_ms": {
+   "n": 15,
+   "p50": 31.89,
+   "p95": 33.04,
+   "p99": 34.57,
+   "max": 34.57
+  }
+ },
+ "encoder_ready_after_ms": 631,
+ "target": "UserPromptSubmit p95 <= 35 ms",
+ "all_runs_p95_prompt": {
+  "lexical_only": [
+   34.42,
+   31.74,
+   31.43
+  ],
+  "with_resident_encoder": [
+   37.0,
+   32.78,
+   33.49
+  ]
+ },
+ "note": "367 MB copy of a real store on an external USB SSD (F_FULLFSYNC ~10-15 ms); an unmeasured `men drain` runs between iterations as the real hooks start one; machine load average 6-8"
+}

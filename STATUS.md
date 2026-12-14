@@ -22,11 +22,11 @@ Every item of `docs/PLAN-2026-12.md` was checked against the code. What was miss
 | F6.2 revalidation of hosts | ✅ new | `context::revalidate_procedure`: a procedure naming `ssh host`/`user@ip` gets "last command with … FAILED n d ago" / "last successful use n days ago" at session start |
 | F6.3 review keyboard + Merge | ✅ new | Knowledge: j/k move, a correct, e edit, m merge, x dismiss; Merge offers look-alike entries (meaning, else words) |
 | F7 `prefers-reduced-motion`, 390 px | ✅ new | CSS + no neuron firing; screenshots checked light/dark at 390 × 844 |
-| F8.1 eval v3 (~200 questions) | ✅ new | 193 questions, R@5 163/167, negatives 26/26 (BENCHMARKS) |
+| F8.1 eval v3 (~200 questions) | ✅ new | 225 questions, R@5 193/199, negatives 26/26; two fresh held-out sets (BENCHMARKS) |
 | F8.2 automatic memory test | ✅ new | `men eval capture`: 12/19 deterministic, 18–19/19 with haiku, 0 secrets |
 | F8.3 eval on your data | ✅ new | `men eval real`: R@5 180/200 — report only in `bench/`, never committed |
 | F8.4 live `claude -p` | ✅ new | `examples/live_global.sh`: new repo knows your preference (A) and a person (B) |
-| F8.5 hook latency with semantics | ✅ measured | p95 32 ms (small store); 149 ms on the 367 MB store under disk load — see Limitations |
+| F8.5 hook latency with semantics | ✅ measured | p95 32 ms (small store); 31–37 ms on the 367 MB store (3 runs, load 6–8) |
 | F2, F4, F5.1–5.2, F6.1, F7 (rest), F9 | ✅ earlier | sections below (2026-12-13) |
 
 Bugs found by the new measurements and fixed: a password written in prose reached the journal (`prose_secret` rule);
@@ -35,6 +35,11 @@ their full name (now a unique first name, Serbian cases included); entities wait
 every drain and before `men_entity`); two extra fsyncs per prompt (WAL checkpoint on exit, re-binding a bound task)
 and one per delivered item; `nearest()` read all 87k vectors to use 6k; sentence splitting broke e-mail addresses.
 Tests: 64 (unit 22, acceptance 10, authority 7, global 1, memory 3, realworld 9, remote 1, scenarios 8, ui 3), all passing.
+
+Afterwards (same day): fresh held-out sets v2/v3 (13/16 each on first run); the intent of a question follows the word it
+starts with; diminutives; "where" questions follow a fact to the file it names; "when/how long" prefers time spans;
+"continue" no longer pays one fsync per delivered rule; the hook benchmark runs the drain real hooks start (the 36 MB
+WAL it let grow made every store open 8 ms slower); the test suite passes on Linux (Debian, Docker).
 
 ## Changes 2026-12-14: English everywhere, MEN Hub (remote), new README
 
@@ -196,8 +201,8 @@ running (it inherits disk access from Claude Code). Permanent fix for launchd: t
 Hooks and MCP are not affected (Claude Code starts them, and it has access).
 
 ### Remaining search misses (eval v3, honestly)
-- held-out (never tuned on): "kada ističe licenca" (rank 4; the answer says "rok od 12 meseci") and "gde se zaključava
-  nalog posle previše pokušaja" (the code says `tooManyAttempts`/`LOCKOUT`) — 12/14 hybrid, 11/14 words only.
+- held-out v3 (unseen): 3 of 16 outside the top 5 — "kontrolna suma" finding `HexParser::checksum` before the CRC32
+  decision, and two questions whose answer shares no word with them; see `docs/results/eval-v3.json` (rows, kind heldout3).
 - "what laptop does the user have" (the memory: "Radim na MacBook Pro M3…"), "Markov mejl" in a plain search (the entity
   lookup does handle "Markov").
 - Rank 2–5 instead of 1 when code shares the words of the asked-for decision (e.g. "how are invoice numbers formatted").
@@ -260,38 +265,40 @@ importance; 10 MCP tools with JSON Schema and error codes; integration (project 
 backup (automatic, rotated)/restore/verify/forget with a tombstone ledger; MEN Hub (sync, MCP over HTTP, UI login);
 the "Brain" web UI with a review queue; benchmarks and four evaluations.
 
-**Measured** (docs/BENCHMARKS.md, docs/results/): eval v3 R@5 163/167 (FTS 111), R@1 145/167, MRR 0.911, negatives
-26/26, outdated-above-current 0/15, held-out 12/14, p95 3.5 ms; eval v2 R@5 106/108; automatic memory 12/19
-deterministic, 18–19/19 with haiku, 0 secrets; your data R@5 180/200; prompt hook p95 32 ms (small store) / 149 ms
-(367 MB store, disk under load); 100k files (2026-11-30): hook p95 19.8 ms, scan 1,763 files/s.
+**Measured** (docs/BENCHMARKS.md, docs/results/): eval v3 R@5 193/199 (FTS 129), R@1 163/199, MRR 0.882, negatives
+26/26, outdated-above-current 0/15, fresh held-out 13/16 (twice), p95 3.3 ms; eval v2 R@5 108/108; automatic memory 12/19
+deterministic, 18–19/19 with haiku, 0 secrets; your data R@5 186/200; prompt hook p95 32 ms (small store) / 31–37 ms
+(367 MB store); 100k files (2026-11-30): hook p95 19.8 ms, scan 1,763 files/s.
 
 **Verified live:** `examples/live_claude.sh` (handoff with no memory-tool call, refused self-confirmation of a rule),
 `examples/live_global.sh` (a new repo knows your preference and a person from another project), LLM consolidation on a
-copy of your store, the hub in a Linux Docker container (sync of 188 records, `/mcp` recall).
+copy of your store, the hub in a Linux Docker container (sync of 188 records, `/mcp` recall), the full test suite on
+Debian (Docker, arm64): 64/64.
 
 **Unverified:** the hub on a real server over the internet (TLS via Caddy, firewall, several machines for days);
-the full test suite on Linux (only the hub image was built and run there); interactive MCP approval; live
+interactive MCP approval; live
 compaction (fixture only); live `PermissionDenied`; MCP 2026-07-28 `server/discover` against a live client.
 
 ## Limitations (honestly)
 
-- **Hook latency on a big store under disk load:** p95 of the prompt hook is ~150 ms on the 367 MB store while the disk
-  is busy (the first prompt of a session and "continue" do more work; a durable commit there took up to 30 ms). A regular
-  prompt is ~30 ms. The plan's target (p95 ≤ 35 ms) holds only on a small store or an idle disk.
+- **Hook latency on a big store:** p95 of the prompt hook on the 367 MB store is 31–34 ms with words only and 33–37 ms
+  with the resident encoder (three runs, load average 6–8, external USB SSD). Half of it is the durable write; the plan's
+  ≤ 35 ms holds on a warm store, not always on a cold one under load.
 - Search by meaning needs the resident encoder (`men ui`); without it hooks fall back to words (150 ms deadline).
-- Held-out search is 12/14, below the plan's 13/14 target; the two misses need vocabulary the questions do not share.
+- **Unseen questions:** on question sets written before their first run, R@5 is 13/16 (81 %) — twice (held-out v2 before
+  its fixes, held-out v3). The plan's 13/14 (93 %) is reached only on the original set, which has since been seen.
 - Symbol references are **syntactic** (tree-sitter identifiers); no LSP confirmation.
 - Attribution of changes made from Bash/an editor is **probabilistic** (tool window + mtime); on overlap → `uncertain`.
 - Deduplication of UserPromptSubmit without `prompt_id` is approximate (hash of the raw stdin).
 - The MCP server does not receive `session_id`; it infers it only when it is unique.
 - Deterministic extraction is precise but narrow (sentence-initial forms); narrative facts need the LLM pass.
-- Linux: the code is portable and the hub image runs on Debian, but the test suite has not been run on Linux.
+- Linux: the full test suite passes on Debian bookworm (arm64, Docker); x86-64 Linux and long-running use are untested.
 - Disk: the trigram index is the largest part of the store (see BENCHMARKS); it can be turned off (`trigram: false`).
 - The transcript adapter targets an undocumented format; it reports "unsupported" instead of guessing.
 
 ## Next steps (proposal)
 
-1. Run the hub on a real server for a week with two machines; CI with the test suite on Linux.
+1. Run the hub on a real server for a week with two machines (needs a server and your go-ahead); CI on x86-64 Linux.
 2. Hook latency on big stores: keep the store open in the resident process and let hooks hand events to it over the
    socket (one durable write there, the hook returns after the ACK).
 3. LSP-based confirmation of semantic references.

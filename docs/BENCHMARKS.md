@@ -248,3 +248,45 @@ hybrid R@5 180/200, R@1 149/200, p95 10.7 ms; words only R@5 182/200 (a differen
 
 Real Claude Code (`claude -p`, haiku) in a brand-new repo answers in Serbian (a personal preference recorded in
 project A) and gives the e-mail and role of a person recorded in project B — through the global hooks and MCP alone.
+
+## 2026-12-14 (2) — fresh held-out sets, the big store, Linux
+
+**Held-out, done properly.** The 14 original held-out questions had been looked at while debugging, so they are no
+longer a clean test. Two new sets were written, each *before* its first run and never edited afterwards:
+
+| Set | Written | Hybrid R@5 | Words only | Plain FTS |
+|---|---|---|---|---|
+| held-out v1 (14) | with dataset v3; seen while debugging | 14/14 (was 12/14) | 13/14 | 4/14 |
+| held-out v2 (16) | before the fixes below | **13/16** before the fixes · 15/16 after (no longer clean) | 16/16 | 9/16 |
+| held-out v3 (16) | after the fixes, before any run | **13/16** | 12/16 | 9/16 |
+
+The honest generalization figure is the first run on a fresh set: **13/16 (81 %)**, twice. The plan's 13/14 (93 %) is
+not reached on unseen questions.
+
+What held-out v2 exposed, fixed as general rules (no words taken from the questions):
+- the question word at the start decides the intent ("**where** is the lockout after too many *attempts*" was treated as
+  "what did we try");
+- Serbian diminutives match their base word (pločica → ploča);
+- a "where" question follows a matching fact to the file it names (54 % of real memories name a file);
+- "when / how long" questions prefer candidates that contain a time span or a date.
+
+The original 167 questions: R@5 163 → 165, R@1 145 → 144, MRR 0.911 → 0.913, negatives 26/26, outdated-above-current 0/15.
+Eval v2: 108/108 (was 106). Your own data (200 questions, the same sample for both builds): 186/200 before and after —
+neutral there. Full eval v3 now: 225 questions, R@5 193/199, R@1 163/199, MRR 0.882, p95 3.3 ms
+([eval-v3.json](results/eval-v3.json)).
+
+**Hook latency on the 367 MB store** ([hooks-latency-large.json](results/hooks-latency-large.json)). The earlier
+149 ms p95 had three causes: "continue" re-bound the task and wrote every delivery note in its own fsync'd commit
+(now one relaxed commit, made durable by the prompt event's commit), and the benchmark ran without the background drain
+that real hooks start, so the WAL grew to 36 MB and every store open rebuilt its index from it (8 ms; the live store's
+WAL is ~170 KB). With an unmeasured `men drain` between iterations, as in real use:
+
+| run (load avg 6–8) | prompt p50 / p95, words only | with the resident encoder |
+|---|---|---|
+| 1 (cold copy) | 30.2 / 34.4 ms | 31.4 / 37.0 ms |
+| 2 | 28.6 / 31.7 ms | 29.4 / 32.8 ms |
+| 3 | 28.5 / 31.4 ms | 29.5 / 33.5 ms |
+
+About half of it is the durable write itself (`F_FULLFSYNC` on this external USB SSD: 13–17 ms).
+
+**Linux.** The whole test suite (64 tests) passes on Debian bookworm (arm64, `rust:1-bookworm` in Docker).
