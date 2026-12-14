@@ -470,13 +470,54 @@ fn file_content(st: &Store, id: &crate::ident::Ident, path: &str, seq: Option<i6
     Some((v, text))
 }
 
+/// The slow part of the System page (doctor: quick_check over the whole store, `claude --version`; table sizes via
+/// dbstat): computed in the background and served from memory; refreshed when older than SLOW_TTL_MS.
+static SLOW: std::sync::Mutex<Option<(i64, Value)>> = std::sync::Mutex::new(None);
+static SLOW_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SLOW_TTL_MS: i64 = 5 * 60_000;
+
+fn slow_compute() -> Value {
+    let tables = Store::open(5000).map(|st| q(&st.conn, "SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC LIMIT 8", &[])).unwrap_or_default();
+    json!({"doctor": crate::cli::doctor(&None).unwrap_or_else(|e| json!({"error": format!("{e:#}")})), "tables": tables})
+}
+
+/// Start a background refresh unless one is running.
+pub(crate) fn slow_refresh() {
+    if SLOW_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let v = slow_compute();
+        *SLOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((now_ms(), v));
+        SLOW_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+fn slow_get() -> Value {
+    let cur = SLOW.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match cur {
+        Some((at, v)) => {
+            if now_ms() - at > SLOW_TTL_MS {
+                slow_refresh();
+            }
+            v
+        }
+        None => {
+            // not computed yet (the server warms it at start): answer now, the page asks again shortly
+            slow_refresh();
+            json!({"doctor": {"pending": true, "checks": []}, "tables": []})
+        }
+    }
+}
+
 fn system(st: &Store) -> Value {
     let c = &st.conn;
     let last_seq = one(c, "SELECT COALESCE(MAX(seq),0) FROM events", &[]);
-    let tables = q(c, "SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name ORDER BY bytes DESC LIMIT 8", &[]);
+    let slow = slow_get();
+    let tables = slow["tables"].clone();
     json!({
         "home": st.home, "schema": store::SCHEMA_VERSION, "version": env!("CARGO_PKG_VERSION"), "durability": store::durability(),
-        "doctor": crate::cli::doctor(&None).unwrap_or_else(|e| json!({"error": format!("{e:#}")})),
+        "doctor": slow["doctor"].clone(),
         "sizes": {"db": fsize(st.home.join("men.db")) + fsize(st.home.join("men.db-wal")), "objects": dir_size(&st.home.join("objects")), "tables": tables},
         "pipeline": {"last_seq": last_seq, "searchable_seq": one(c, "SELECT seq FROM cursors WHERE consumer='fts_events'", &[]),
             "index_backlog": crate::indexer::backlog(st).unwrap_or(0), "spool": crate::journal::spool_backlog(&st.home),
@@ -1230,6 +1271,7 @@ pub fn serve(port: u16, open: bool) -> Result<()> {
     crate::embed::set_mode(crate::embed::Mode::Local);
     crate::embed::serve_socket(home.clone());
     std::thread::spawn(move || background_loop(home));
+    slow_refresh();
     for c in l.incoming().flatten() {
         // bounded: beyond the cap a connection is closed at once instead of exhausting threads/fds
         if CONNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_CONNS {
