@@ -2295,6 +2295,86 @@
    "kind": "heldout4",
    "query": "ko dobija mesečni izvoz faktura",
    "expect": "Jelena"
+  },
+  {
+   "kind": "heldout5",
+   "query": "zašto ne nudimo PayPal",
+   "expect": "4,5%"
+  },
+  {
+   "kind": "heldout5",
+   "query": "na kom računaru radim",
+   "expect": "MacBook"
+  },
+  {
+   "kind": "heldout5",
+   "query": "gde se proverava da je fajl za flešovanje ispravan",
+   "expect": "crc32.c"
+  },
+  {
+   "kind": "heldout5",
+   "query": "koliko puta ponavljamo slanje mejla",
+   "expect": "5 pokušaja"
+  },
+  {
+   "kind": "heldout5",
+   "query": "what happens to the hash cost for user passwords",
+   "expect": "cost 12"
+  },
+  {
+   "kind": "heldout5",
+   "query": "gde se obrađuje SREC format",
+   "expect": "SrecParser.cpp"
+  },
+  {
+   "kind": "heldout5",
+   "query": "zašto ključ za potpis nije u gitu",
+   "expect": "HSM"
+  },
+  {
+   "kind": "heldout5",
+   "query": "kako ide izdavanje nove verzije firmvera",
+   "expect": "make -C fw sign"
+  },
+  {
+   "kind": "heldout5",
+   "query": "which hosting plan does the shop run on now",
+   "expect": "CX32"
+  },
+  {
+   "kind": "heldout5",
+   "query": "da li smem automatski da ponovim naplatu",
+   "expect": "nikad"
+  },
+  {
+   "kind": "heldout5",
+   "query": "gde se otvara serijska veza",
+   "expect": "SerialPort.cpp"
+  },
+  {
+   "kind": "heldout5",
+   "query": "zašto se korpa ne čuva na serveru",
+   "expect": "localStorage"
+  },
+  {
+   "kind": "heldout5",
+   "query": "which language does the store show by default",
+   "expect": "srpski"
+  },
+  {
+   "kind": "heldout5",
+   "query": "kome javljam promene u CAN drajveru",
+   "expect": "Marko"
+  },
+  {
+   "kind": "heldout5",
+   "query": "gde se šalje mejl sa licencom",
+   "expect": "Mailer.php"
+  },
+  {
+   "kind": "heldout5",
+   "query": "kako se računa CRC za jedan okvir",
+   "expect": "CRC16"
   }
  ],
  "handoff_expect": {

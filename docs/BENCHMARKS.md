@@ -328,3 +328,13 @@ when a clause can match, configuration without the policy, code frequencies only
 The durable write is ~16 ms of it. Search quality is unchanged (eval v3 211/215, v2 108/108); your own data through the
 hook's memory-only path: 187/200 (was 186). x86-64 Linux: the full suite (64 tests at `98be8d5`) passes on Debian under
 emulation, as it does on arm64.
+
+### Held-out v5 (deliberately harder)
+
+Written after v4 had no misses, as paraphrases with few shared words (plain FTS 9/16), run once: **14/16** hybrid, 13/16
+words only. The two misses: "where is it checked that the file to flash is valid" found `FlashSession::verify` (a fair
+answer; the label expected the CRC32 module), and "which hosting plan does the shop run on now" shares no word with
+"Produkcioni server prodavnice je na Hetzner CX32". No rule was added for them.
+
+All fresh sets on their first run: v2 13/16, v3 13/16, v4 16/16, v5 14/16 — **56/64 (88 %)**; plain FTS 39/64 (61 %).
+Eval v3 is now 257 questions: R@5 225/231, R@1 189/231, MRR 0.883, negatives 26/26.

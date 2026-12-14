@@ -1,20 +1,20 @@
 {
   "dataset_version": 3,
   "lexicon_version": 3,
-  "questions": 241,
-  "positive_questions": 215,
+  "questions": 257,
+  "positive_questions": 231,
   "mode": "lexical",
   "recall_at_5": {
-    "men": "208/215",
-    "plain_fts_baseline": "141/215"
+    "men": "221/231",
+    "plain_fts_baseline": "150/231"
   },
   "recall_at_1": {
-    "men": "179/215",
-    "plain_fts_baseline": "82/215"
+    "men": "188/231",
+    "plain_fts_baseline": "87/231"
   },
   "mrr": {
-    "men": 0.892,
-    "plain_fts_baseline": 0.489
+    "men": 0.877,
+    "plain_fts_baseline": 0.483
   },
   "per_kind": {
     "as_of": {
@@ -158,6 +158,19 @@
         "recall_at_1": "8/16",
         "recall_at_5": "12/16",
         "mrr": 0.589
+      }
+    },
+    "heldout5": {
+      "n": 16,
+      "men": {
+        "recall_at_1": "9/16",
+        "recall_at_5": "13/16",
+        "mrr": 0.677
+      },
+      "baseline": {
+        "recall_at_1": "5/16",
+        "recall_at_5": "9/16",
+        "mrr": 0.393
       }
     },
     "hex": {
@@ -324,7 +337,7 @@
     "men_correct": "26/26",
     "max_score_on_negatives": 4.479,
     "min_correct_answer_score_on_positives": 2.514,
-    "correct_answers_below_threshold": 26,
+    "correct_answers_below_threshold": 27,
     "baseline_false_positives": 23,
     "baseline_correct": "3/26",
     "note": "MEN: false positive = at least one result with score >= threshold; the baseline has no calibrated score, so every returned row is a false positive"
@@ -343,17 +356,17 @@
     "plain_fts_baseline": 3
   },
   "recall_latency_ms": {
-    "n": 241,
+    "n": 257,
     "p50": 1.15,
-    "p95": 2.6,
-    "p99": 3.25,
-    "max": 3.72
+    "p95": 2.44,
+    "p99": 2.98,
+    "max": 3.61
   },
   "context_tokens_used": {
-    "n": 241,
-    "p50": 648.0,
-    "p95": 821.0,
-    "p99": 1107.0,
+    "n": 257,
+    "p50": 649.0,
+    "p95": 819.0,
+    "p99": 926.0,
     "max": 1167.0
   },
   "semantic_mode": "off (lexical mode)",
@@ -3353,6 +3366,212 @@
         "10.3 [memory:fact] Jelena Ilić (jelena@flashworks-demo.com) radi knjigovodstvo i dobija …",
         "1.9 [code] shop/app/Services/InvoiceService.php:4",
         "1.5 [event:user_prompt] numeracija faktura mora biti bez rupa"
+      ]
+    },
+    {
+      "query": "zašto ne nudimo PayPal",
+      "kind": "heldout5",
+      "expect": "4,5%",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 6.882,
+      "top": [
+        "6.9 [memory:attempt] Probali smo PayPal kao drugi način plaćanja — provizija od 4,5% je…"
+      ]
+    },
+    {
+      "query": "na kom računaru radim",
+      "kind": "heldout5",
+      "expect": "MacBook",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 5.871,
+      "top": [
+        "5.9 [memory:fact] Radim na MacBook Pro M3 sa 36 GB RAM-a; veliki fajlovi idu na eksterni…",
+        "3.9 [code] shop/app/Services/InvoiceService.php:4",
+        "2.6 [code] shop/app/Services/OrderService.php:6"
+      ]
+    },
+    {
+      "query": "gde se proverava da je fajl za flešovanje ispravan",
+      "kind": "heldout5",
+      "expect": "crc32.c",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "5.6 [symbol:function] FlashSession::verify (core/src/FlashSession.cpp:17-19)",
+        "4.3 [code] core/include/FlashSession.h:6",
+        "4.1 [code] core/src/DownloadSession.cpp:12"
+      ]
+    },
+    {
+      "query": "koliko puta ponavljamo slanje mejla",
+      "kind": "heldout5",
+      "expect": "5 pokušaja",
+      "rank": 3,
+      "baseline_rank": 1,
+      "answer_score": 5.244,
+      "top": [
+        "6.5 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…",
+        "6.2 [code] shop/app/Services/Mailer.php:9",
+        "5.2 [memory:decision] Retry za slanje mejlova: 5 pokušaja kroz red čekanja"
+      ]
+    },
+    {
+      "query": "what happens to the hash cost for user passwords",
+      "kind": "heldout5",
+      "expect": "cost 12",
+      "rank": 2,
+      "baseline_rank": 5,
+      "answer_score": 5.693,
+      "top": [
+        "11.1 [code] shop/app/Models/User.php:6",
+        "5.7 [memory:attempt] Probali smo bcrypt cost 14 za lozinke — prijava traje 1,2 s, vraćen…",
+        "3.3 [symbol:class] User (shop/app/Models/User.php:4-12)"
+      ]
+    },
+    {
+      "query": "gde se obrađuje SREC format",
+      "kind": "heldout5",
+      "expect": "SrecParser.cpp",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 4.592,
+      "top": [
+        "4.6 [path] core/src/SrecParser.cpp",
+        "3.8 [symbol:function] formatPrice (web/src/util/currency.ts:5-7)",
+        "3.5 [code] core/src/SrecParser.cpp:1"
+      ]
+    },
+    {
+      "query": "zašto ključ za potpis nije u gitu",
+      "kind": "heldout5",
+      "expect": "HSM",
+      "rank": 2,
+      "baseline_rank": 3,
+      "answer_score": 7.801,
+      "top": [
+        "8.4 [memory:decision] Licencni ključ je potpisan JWT sa rokom od 12 meseci",
+        "7.8 [memory:constraint] Privatni ključ za potpisivanje ne sme u repozitorijum; čita se iz HS…",
+        "7.5 [memory:decision] Firmver se potpisuje Ed25519 ključem"
+      ]
+    },
+    {
+      "query": "kako ide izdavanje nove verzije firmvera",
+      "kind": "heldout5",
+      "expect": "make -C fw sign",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "5.0 [memory:decision] Otkazivanje porudžbine je dozvoljeno samo pre izdavanja fakture",
+        "2.6 [code] tools/scripts/pack_release.py:6",
+        "2.2 [code] web/src/firmware/DownloadPage.ts:5"
+      ]
+    },
+    {
+      "query": "which hosting plan does the shop run on now",
+      "kind": "heldout5",
+      "expect": "CX32",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "3.0 [code] docs/RELEASE.md:5",
+        "2.5 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
+        "2.3 [code] web/src/api/http.ts:5"
+      ]
+    },
+    {
+      "query": "da li smem automatski da ponovim naplatu",
+      "kind": "heldout5",
+      "expect": "nikad",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 6.874,
+      "top": [
+        "6.9 [memory:decision] Retry za plaćanje se nikad ne radi automatski",
+        "3.7 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…",
+        "2.1 [code] shop/app/Services/PaymentGateway.php:4"
+      ]
+    },
+    {
+      "query": "gde se otvara serijska veza",
+      "kind": "heldout5",
+      "expect": "SerialPort.cpp",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 6.138,
+      "top": [
+        "6.2 [code] core/src/Transport.cpp:7",
+        "6.1 [symbol:function] SerialPort::open (core/src/SerialPort.cpp:4-8)",
+        "4.7 [memory:decision] Serijski port se otvara sa 115200 baud, 8N1"
+      ]
+    },
+    {
+      "query": "zašto se korpa ne čuva na serveru",
+      "kind": "heldout5",
+      "expect": "localStorage",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 12.502,
+      "top": [
+        "12.5 [memory:decision] Korpa se čuva u localStorage, ne na serveru",
+        "8.5 [memory:decision] Lista želja se čuva na serveru, vezana za nalog",
+        "6.4 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)"
+      ]
+    },
+    {
+      "query": "which language does the store show by default",
+      "kind": "heldout5",
+      "expect": "srpski",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 8.71,
+      "top": [
+        "8.7 [memory:decision] Podrazumevani jezik prodavnice je srpski",
+        "2.2 [code] tools/uploader/config.py:3",
+        "2.0 [symbol:class] CartStore (web/src/cart/CartStore.ts:5-25)"
+      ]
+    },
+    {
+      "query": "kome javljam promene u CAN drajveru",
+      "kind": "heldout5",
+      "expect": "Marko",
+      "rank": 1,
+      "baseline_rank": 4,
+      "answer_score": 5.915,
+      "top": [
+        "5.9 [memory:fact] Marko Petrović (marko@flashworks-demo.com) održava CAN drajver i odo…",
+        "3.0 [path] fw/can/can_tp.c",
+        "3.0 [path] fw/can/can_filter.c"
+      ]
+    },
+    {
+      "query": "gde se šalje mejl sa licencom",
+      "kind": "heldout5",
+      "expect": "Mailer.php",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 12.5,
+      "top": [
+        "12.5 [code] shop/app/Services/Mailer.php:9",
+        "6.1 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…",
+        "5.2 [code] web/src/firmware/DownloadPage.ts:9"
+      ]
+    },
+    {
+      "query": "kako se računa CRC za jedan okvir",
+      "kind": "heldout5",
+      "expect": "CRC16",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 6.053,
+      "top": [
+        "6.1 [memory:decision] CRC16 se koristi za pojedinačne CAN okvire",
+        "6.0 [code] fw/util/crc16.c:3",
+        "3.5 [path] fw/util/crc16.c"
       ]
     }
   ]

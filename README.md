@@ -203,8 +203,8 @@ Claude Code integration: [docs/INTEGRATION.md](docs/INTEGRATION.md)
 
 | | |
 |---|---|
-| Recall@5 on 215 labelled questions (eval v3: code, decisions, Serbian ↔ English, personal, people, time windows, changed facts) | **211 / 215** |
-| … questions written before their first run and never used to tune anything (three fresh sets) | **42 / 48** (plain full-text search: 30) |
+| Recall@5 on 231 labelled questions (eval v3: code, decisions, Serbian ↔ English, personal, people, time windows, changed facts) | **225 / 231** |
+| … questions written before their first run and never used to tune anything (four fresh sets) | **56 / 64** (plain full-text search: 39) |
 | Questions with no answer that correctly return nothing | **26 / 26** |
 | An outdated fact ranked above the current one | **0 / 15** |
 | Facts kept from a conversation by themselves | **12 / 19** without any LLM · **18–19 / 19** with the optional haiku pass (two runs) |

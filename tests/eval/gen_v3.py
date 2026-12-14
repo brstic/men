@@ -228,5 +228,27 @@ for query, expect in [
 ]:
     q("heldout4", query, expect)
 
+# held-out v5 (written 2026-12-14 after held-out v4 had no misses; deliberately harder — paraphrases with few shared
+# words; written before the first run, never edited)
+for query, expect in [
+    ("zašto ne nudimo PayPal", "4,5%"),
+    ("na kom računaru radim", "MacBook"),
+    ("gde se proverava da je fajl za flešovanje ispravan", "crc32.c"),
+    ("koliko puta ponavljamo slanje mejla", "5 pokušaja"),
+    ("what happens to the hash cost for user passwords", "cost 12"),
+    ("gde se obrađuje SREC format", "SrecParser.cpp"),
+    ("zašto ključ za potpis nije u gitu", "HSM"),
+    ("kako ide izdavanje nove verzije firmvera", "make -C fw sign"),
+    ("which hosting plan does the shop run on now", "CX32"),
+    ("da li smem automatski da ponovim naplatu", "nikad"),
+    ("gde se otvara serijska veza", "SerialPort.cpp"),
+    ("zašto se korpa ne čuva na serveru", "localStorage"),
+    ("which language does the store show by default", "srpski"),
+    ("kome javljam promene u CAN drajveru", "Marko"),
+    ("gde se šalje mejl sa licencom", "Mailer.php"),
+    ("kako se računa CRC za jedan okvir", "CRC16"),
+]:
+    q("heldout5", query, expect)
+
 json.dump(d, open(os.path.join(here, "dataset-v3.json"), "w"), ensure_ascii=False, indent=1)
 print(len(Q), "questions,", len(M), "memories")
