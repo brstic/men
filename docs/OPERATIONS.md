@@ -4,6 +4,9 @@
 
 ```sh
 cargo build --release
+men setup                                # = integrate claude --global + model download + web UI autostart
+                                         #   (--no-vectors, --no-ui, --no-auto-init, --dry-run)
+# or, per project / by hand:
 men init --home /Volumes/WORK/MEN/data   # store; --name <name>; --no-scan to defer the initial scan
 men integrate claude [--dry-run] [--shared]
 men doctor                               # checks: database, WAL, FTS5, hooks, MCP, CLAUDE.md, spool, git, claude

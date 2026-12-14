@@ -67,6 +67,28 @@ pub enum Cmd {
         /// With --global: do not initialize new repos automatically
         #[arg(long)]
         no_auto_init: bool,
+        /// With --global: do not download the search-by-meaning model
+        #[arg(long)]
+        no_vectors: bool,
+        /// With --global: do not start the web interface (nor start it with each session)
+        #[arg(long)]
+        no_ui: bool,
+    },
+    /// One command for everything: MEN in every Claude session, search by meaning, the web interface
+    /// (= men integrate claude --global)
+    Setup {
+        /// Show what would change, change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not initialize new git repos automatically on their first session
+        #[arg(long)]
+        no_auto_init: bool,
+        /// Do not download the search-by-meaning model
+        #[arg(long)]
+        no_vectors: bool,
+        /// Do not start the web interface (nor start it with each session)
+        #[arg(long)]
+        no_ui: bool,
     },
     /// Remove only MEN entries
     Unintegrate {
@@ -376,7 +398,7 @@ fn exe() -> String {
     std::env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok()).map(|p| p.to_string_lossy().to_string()).unwrap_or("men".into())
 }
 
-fn integrate_global(install: bool, dry_run: bool, no_auto_init: bool) -> Result<i32> {
+fn integrate_global(install: bool, dry_run: bool, no_auto_init: bool, vectors: bool, ui: bool) -> Result<i32> {
     let st = Store::open(5000)?;
     let claude_dir = PathBuf::from(std::env::var("HOME").context("HOME is not set")?).join(".claude");
     let p = integrate::plan_global(&claude_dir, &exe(), install)?;
@@ -399,6 +421,21 @@ fn integrate_global(install: bool, dry_run: bool, no_auto_init: bool) -> Result<
             if no_auto_init { "New repos are NOT initialized automatically: run `men init` manually." } else { "A git repo initializes itself on its first session; to opt out a single repo, put an empty `.nomen` file in its root." }
         );
         println!("Projects with their own MEN integration (men integrate claude) keep using it; global hooks do not duplicate it there.");
+        // the rest of a working setup, so that this is the only command to type
+        if vectors {
+            if crate::embed::installed(&st.home) {
+                println!("Search by meaning: model already installed.");
+            } else {
+                crate::hooks::spawn_background(&["vectors", "install"]);
+                println!("Search by meaning: downloading the model in the background (~500 MB, once); until then search uses words only.");
+            }
+        }
+        if ui {
+            let port = st.meta_get("ui_autostart_port")?.and_then(|p| p.parse::<u16>().ok()).unwrap_or(7777);
+            st.meta_set("ui_autostart_port", &port.to_string())?;
+            crate::hooks::ensure_ui(&st);
+            println!("Web interface: http://127.0.0.1:{port} (starts by itself with every Claude session).");
+        }
     } else {
         println!("Global MEN integration removed; project integrations were not touched.");
     }
@@ -464,12 +501,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                 s
             });
         }
-        Cmd::Integrate { target, dry_run, shared, global, no_auto_init } => {
+        Cmd::Setup { dry_run, no_auto_init, no_vectors, no_ui } => return integrate_global(true, dry_run, no_auto_init, !no_vectors, !no_ui),
+        Cmd::Integrate { target, dry_run, shared, global, no_auto_init, no_vectors, no_ui } => {
             if target != "claude" {
                 bail!("supported: claude");
             }
             if global {
-                return integrate_global(true, dry_run, no_auto_init);
+                return integrate_global(true, dry_run, no_auto_init, !no_vectors, !no_ui);
             }
             let (st, id) = open_id(&cli.cwd)?;
             let p = integrate::plan(&id.loc.root, &exe(), true, shared)?;
@@ -489,7 +527,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 return refuse_agent(j, "removing the MEN integration (men unintegrate)");
             }
             if global {
-                return integrate_global(false, dry_run, false);
+                return integrate_global(false, dry_run, false, false, false);
             }
             let (st, id) = open_id(&cli.cwd)?;
             let mut p = integrate::plan(&id.loc.root, &exe(), false, false)?;

@@ -355,7 +355,7 @@ fn auto_init(st: &Store, home: &std::path::Path, cwd: &std::path::Path) -> Optio
     ident::resolve(st, cwd).ok().flatten()
 }
 
-fn spawn_background(args: &[&str]) {
+pub(crate) fn spawn_background(args: &[&str]) {
     // Detached worker for bounded background work (scan + index). Never waits.
     if std::env::var("MEN_NO_BACKGROUND").is_ok() {
         return;
@@ -376,7 +376,7 @@ fn spawn_background(args: &[&str]) {
 
 /// Opt-in (`men ui --autostart on`): make sure the local web interface is up. A server started from
 /// here inherits Claude Code's disk access, which a launchd agent may not have on external volumes.
-fn ensure_ui(st: &Store) {
+pub(crate) fn ensure_ui(st: &Store) {
     let Some(port) = st.meta_get("ui_autostart_port").ok().flatten().and_then(|p| p.parse::<u16>().ok()) else { return };
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(40)).is_ok() {

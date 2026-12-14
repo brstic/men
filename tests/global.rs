@@ -80,3 +80,26 @@ fn global_hooks_auto_init_git_repos_without_duplicates() {
     assert!(!s.contains("men-managed") && s.contains("\"model\""), "{s}");
     assert!(!fs::read_to_string(fake_home.join(".claude/CLAUDE.md")).unwrap_or_default().contains("MEN:BEGIN"));
 }
+
+#[test]
+fn setup_is_one_command_for_hooks_mcp_vectors_and_the_interface() {
+    let e = Env::new("setup");
+    let fake_home = e.base.join("user");
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    let h = fake_home.to_string_lossy().to_string();
+    let env: &[(&str, &str)] = &[("HOME", &h), ("PATH", "/usr/bin:/bin")];
+    let o = e.run(&e.base, &["setup"], "", env);
+    assert_eq!(o.code, 0, "{}\n{}", o.stderr, o.stdout);
+    let s = fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap();
+    assert!(s.contains("hook SessionStart --global --men-managed"), "{s}");
+    assert!(fs::read_to_string(fake_home.join(".claude/CLAUDE.md")).unwrap().contains("MEN:BEGIN"));
+    assert!(o.stdout.contains("Search by meaning") && o.stdout.contains("Web interface: http://127.0.0.1:7777"), "{}", o.stdout);
+    let db = rusqlite::Connection::open(e.home.join("men.db")).unwrap();
+    let port: String = db.query_row("SELECT v FROM meta WHERE k='ui_autostart_port'", [], |r| r.get(0)).unwrap();
+    assert_eq!(port, "7777", "the interface starts with every session");
+    // opting out of the extras
+    let e2 = Env::new("setup2");
+    let o = e2.run(&e2.base, &["setup", "--no-vectors", "--no-ui"], "", env);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(!o.stdout.contains("Web interface") && !o.stdout.contains("Search by meaning"), "{}", o.stdout);
+}

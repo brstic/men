@@ -23,7 +23,7 @@
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-0f80cc?style=flat-square&logo=sqlite&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
   <img alt="Offline" src="https://img.shields.io/badge/works-offline-34c759?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-66%20passing-34c759?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-67%20passing-34c759?style=flat-square">
   <img alt="Recall" src="https://img.shields.io/badge/recall%405-98%25-34c759?style=flat-square">
 </p>
 
@@ -52,10 +52,12 @@ Tuesday, re-paste the server address, and watch it suggest the library you alrea
 ```sh
 cargo build --release && ln -sf "$PWD/target/release/men" ~/.local/bin/men
 
-men integrate claude --global     # every Claude Code session, every git repo — done
-men vectors install               # optional: search by meaning (500 MB model, downloaded once)
-men ui --open                     # the Brain, at http://127.0.0.1:7777
+men setup                         # that's all: every Claude session, every git repo, search by meaning, the Brain
 ```
+
+`men setup` connects MEN to Claude Code everywhere (hooks, MCP, a short CLAUDE.md block), downloads the
+search-by-meaning model in the background (~500 MB, once) and starts the Brain at http://127.0.0.1:7777 — it also
+starts by itself with every Claude session. Skip parts with `--no-vectors` / `--no-ui`; undo with `men unintegrate claude --global`.
 
 That's it. Open Claude Code in any repository and work as usual. Next time, just say **"continue"**.
 
@@ -262,7 +264,7 @@ profile · timeline · settings · vectors · remote · server · ui` — every 
 ## Development
 
 ```sh
-cargo test --release                       # 66 tests: unit, acceptance, authority, scenarios, memory, hub, UI
+cargo test --release                       # 67 tests: unit, acceptance, authority, scenarios, memory, hub, UI
 men eval run tests/eval/dataset-v3.json    # retrieval quality on 193 labelled questions
 men eval capture tests/eval/capture-v1.json --llm   # what MEN keeps from a conversation by itself
 men bench hooks <store> <repo>             # whole-hook latency, with and without search by meaning

@@ -211,7 +211,7 @@ Hooks and MCP are not affected (Claude Code starts them, and it has access).
 
 ```sh
 cd /Volumes/WORK/MEN/engine
-cargo test --release                                   # 66 tests
+cargo test --release                                   # 67 tests
 ./examples/vertical_slice.sh                           # phase 1 (protocol-faithful hook payloads)
 ./target/release/men eval run tests/eval/dataset-v3.json   # 193 questions (also v2, v1; --lexical)
 ./target/release/men eval capture tests/eval/capture-v1.json --llm   # automatic memory (one haiku call)
