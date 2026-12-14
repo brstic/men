@@ -8,6 +8,7 @@ mod embed;
 mod entities;
 mod export;
 mod extract;
+mod review;
 mod handoff;
 mod hooks;
 mod ident;

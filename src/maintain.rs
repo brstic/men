@@ -20,7 +20,7 @@ pub fn refresh_importance(st: &mut Store) -> Result<usize> {
     let mut n = 0;
     for (rid, kind, prov, acc, reviewed, status, last, created) in rows {
         let age_d = ((now - last.unwrap_or(created)).max(0) as f64) / 86_400_000.0;
-        let rec = if reviewed == 1 || (kind == "instruction" && status == "active") { 1.0 } else { (-age_d / 45.0).exp() };
+        let rec = if reviewed >= 1 || (kind == "instruction" && status == "active") { 1.0 } else { (-age_d / 45.0).exp() };
         let imp = crate::knowledge::base_importance(&kind, &prov) + 0.5 * (1.0 + acc as f64).ln() + rec;
         n += tx.execute("UPDATE memories SET importance=? WHERE rid=?", rusqlite::params![(imp * 1000.0).round() / 1000.0, rid])?;
     }
@@ -49,5 +49,7 @@ pub fn tick(st: &mut Store) -> Result<Value> {
             };
         }
     }
-    Ok(json!({"entities": ents, "importance_rows": imp, "consolidation": cons, "millis": now_ms() - t0}))
+    // what consolidation extracted is reviewed by a stronger model, not by the user
+    let review = crate::review::run_if_due(st).unwrap_or(Value::Null);
+    Ok(json!({"entities": ents, "importance_rows": imp, "consolidation": cons, "auto_review": review, "millis": now_ms() - t0}))
 }

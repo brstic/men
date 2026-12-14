@@ -198,3 +198,72 @@ fn automatic_backup_keeps_rotation_and_writes_a_second_destination() {
     }
     assert_eq!(fs::read_dir(m.join("men-backup").join("db")).unwrap().count(), 3);
 }
+
+const FAKE_REVIEW: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > "$FAKE_ARGS"
+in=$(cat)
+k1=$(printf '%s' "$in" | grep -o '^### [A-Z]-[0-9A-Z]* .decision' | head -1 | sed 's/^### //; s/ .*//')
+k2=$(printf '%s' "$in" | grep -o '^### [A-Z]-[0-9A-Z]* .preference' | tail -1 | sed 's/^### //; s/ .*//')
+k3=$(printf '%s' "$in" | grep -o '^### [A-Z]-[0-9A-Z]* .preference' | head -1 | sed 's/^### //; s/ .*//')
+if [ -n "$FAKE_UNSURE" ]; then
+cat <<JSON
+{"type":"result","is_error":false,"structured_output":{"decisions":[{"key":"$k1","action":"unsure","reason":"contradicts another entry"}]}}
+JSON
+else
+cat <<JSON
+{"type":"result","is_error":false,"structured_output":{"decisions":[
+ {"key":"$k1","action":"drop","reason":"transient"},
+ {"key":"$k3","action":"keep","reason":"useful"},
+ {"key":"$k2","action":"edit","title":"Korisnik želi kratke odgovore, na srpskom","reason":"clearer"}]}}
+JSON
+fi
+"#;
+
+#[test]
+fn automatic_review_decides_instead_of_the_user_and_a_drop_can_be_restored() {
+    let e = Env::new("review");
+    let r = e.base.join("repo");
+    git_repo(&r, &[("app.py", "x=1\n")]);
+    e.men(&r, &["init"]);
+    let fake = fake_bin(&e, "fake-claude.sh", FAKE);
+    let fin = e.base.join("fake-in.txt");
+    e.session(&r, "s1", "Koristimo PostgreSQL 16 umesto MySQL zbog JSONB polja. Odgovaraj kratko na srpskom.");
+    let o = e.run(&r, &["consolidate", "--session", "s1", "--final", "--json"], "", &[("MEN_CLAUDE_BIN", fake.to_str().unwrap()), ("FAKE_IN", fin.to_str().unwrap())]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let db = rusqlite::Connection::open(e.home.join("men.db")).unwrap();
+    // the reviewer waits a moment after extraction; age the entries
+    db.execute("UPDATE memories SET created_ms=created_ms-600000 WHERE origin LIKE 'auto:%'", []).unwrap();
+    let rev = fake_bin(&e, "fake-review.sh", FAKE_REVIEW);
+    let args = e.base.join("fake-args.txt");
+    let envs = [("MEN_CLAUDE_BIN", rev.to_str().unwrap()), ("FAKE_ARGS", args.to_str().unwrap())];
+    let o = e.run(&r, &["review", "run"], "", &envs);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("dropped 1") && o.stdout.contains("fixed 1"), "{}", o.stdout);
+    let a = fs::read_to_string(&args).unwrap();
+    assert!(a.contains("opus") && a.contains("--effort") && a.contains("medium") && a.contains("--json-schema"), "stronger model, medium effort, structured output: {a}");
+    let n = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active'"), 0, "nothing is left for the user");
+    assert_eq!(n("SELECT COUNT(*) FROM memories WHERE title='Korisnik želi kratke odgovore, na srpskom' AND status='active' AND reviewed=2 AND scope='personal'"), 1, "fixed title, a new version");
+    let dropped: String = db.query_row("SELECT key FROM memories m JOIN links l ON l.from_id=m.id AND l.rel='auto_dropped'", [], |r| r.get(0)).unwrap();
+    assert!(!e.men(&r, &["search", "koja baza podataka"]).contains("PostgreSQL 16"), "a dropped entry leaves recall");
+    // the user can undo it
+    let o = e.run(&r, &["review", "restore", &dropped], "", &[]);
+    assert!(o.stdout.contains("restored"), "{}{}", o.stdout, o.stderr);
+    assert!(e.men(&r, &["search", "koja baza podataka"]).contains("PostgreSQL 16"), "restored entry is searchable again");
+    // only what the reviewer could not decide reaches the user
+    db.execute("UPDATE memories SET reviewed=0 WHERE key=?", [&dropped]).unwrap();
+    let o = e.run(&r, &["review", "run"], "", &[envs[0], envs[1], ("FAKE_UNSURE", "1")]);
+    assert!(o.stdout.contains("unsure 1"), "{}", o.stdout);
+    assert_eq!(n("SELECT COUNT(*) FROM memories WHERE reviewed=-1 AND status='active'"), 1);
+    let st = e.run(&r, &["review", "status"], "", &[]);
+    assert!(st.stdout.contains("\"pending\": 0") && st.stdout.contains("unsure 1"), "{}", st.stdout);
+    // the user picks the models and effort; nonsense is refused
+    assert_eq!(e.run(&r, &["settings", "set", "review_model", "gpt-9"], "", &[]).code == 0, false);
+    assert_eq!(e.run(&r, &["settings", "set", "review_effort", "turbo"], "", &[]).code == 0, false);
+    assert_eq!(e.run(&r, &["settings", "set", "review_model", "sonnet"], "", &[]).code, 0);
+    assert_eq!(e.run(&r, &["settings", "set", "review_effort", "high"], "", &[]).code, 0);
+    db.execute("UPDATE memories SET reviewed=0 WHERE reviewed=-1", []).unwrap();
+    e.run(&r, &["review", "run"], "", &[envs[0], envs[1], ("FAKE_UNSURE", "1")]);
+    let a = fs::read_to_string(&args).unwrap();
+    assert!(a.contains("sonnet") && a.contains("high"), "{a}");
+}

@@ -23,7 +23,7 @@
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-0f80cc?style=flat-square&logo=sqlite&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
   <img alt="Offline" src="https://img.shields.io/badge/works-offline-34c759?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-65%20passing-34c759?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-66%20passing-34c759?style=flat-square">
   <img alt="Recall" src="https://img.shields.io/badge/recall%405-98%25-34c759?style=flat-square">
 </p>
 
@@ -174,6 +174,7 @@ flowchart TB
   H --> S[(Snapshots<br/>content-addressed)]
   J --> I[Indexes<br/>FTS5 · trigram · symbols · vectors]
   J --> C[Consolidation<br/>claude -p haiku · evidence-checked]
+  C --> RV[Automatic review<br/>claude -p opus · keep / fix / merge / drop]
   C --> K[(Knowledge<br/>decisions · facts · people)]
   I --> R[Hybrid recall<br/>words + meaning]
   K --> R
@@ -193,6 +194,10 @@ flowchart TB
 - **Consolidation ("sleep").** After a session ends or goes quiet, `claude -p --model haiku` — with no tools and no MCP —
   reads the new part of the conversation (secrets removed) and proposes memories. Each must cite an event from that
   conversation; duplicates (cosine ≥ 0.90) are dropped; at most 40 calls a day, and one switch turns it off.
+- **Automatic review.** What consolidation extracted is then read by a stronger model (`claude -p --model opus --effort medium`
+  by default) next to the entries that look like it: it keeps, fixes the title/kind/scope, merges duplicates or drops noise.
+  Only what it cannot decide (e.g. two entries that contradict each other) reaches *Knowledge → To review*; a drop can be
+  undone. Rules are never reviewed by a model — only the user confirms them. Models, effort and the daily limit: *System*.
 
 Architecture and durability model: [docs/ADR-001-architecture.md](docs/ADR-001-architecture.md) ·
 Claude Code integration: [docs/INTEGRATION.md](docs/INTEGRATION.md)
@@ -257,7 +262,7 @@ profile · timeline · settings · vectors · remote · server · ui` — every 
 ## Development
 
 ```sh
-cargo test --release                       # 65 tests: unit, acceptance, authority, scenarios, memory, hub, UI
+cargo test --release                       # 66 tests: unit, acceptance, authority, scenarios, memory, hub, UI
 men eval run tests/eval/dataset-v3.json    # retrieval quality on 193 labelled questions
 men eval capture tests/eval/capture-v1.json --llm   # what MEN keeps from a conversation by itself
 men bench hooks <store> <repo>             # whole-hook latency, with and without search by meaning

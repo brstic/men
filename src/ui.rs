@@ -218,7 +218,13 @@ fn home(st: &Store) -> Value {
             }
         }
     }
-    let unreviewed = one(c, "SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active' AND tombstoned=0 AND created_ms>=?", &[&(now - 7 * day)]);
+    // with the automatic review on, only what the reviewer could not decide needs the user
+    let auto_review = crate::review::enabled(st);
+    let unreviewed = if auto_review {
+        one(c, "SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=-1 AND status='active' AND tombstoned=0", &[])
+    } else {
+        one(c, "SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active' AND tombstoned=0 AND created_ms>=?", &[&(now - 7 * day)])
+    };
     // deletions Claude asked for (men_forget_request): only the user carries them out
     for r in q(
         c,
@@ -232,8 +238,13 @@ fn home(st: &Store) -> Value {
             "detail": pl["reason"].as_str().unwrap_or("")}));
     }
     if unreviewed > 0 {
-        attention.push(json!({"type": "review", "n": unreviewed, "title": if unreviewed == 1 { "1 new entry from conversations".to_string() } else { format!("{unreviewed} new entries from conversations") },
-            "detail": "MEN extracted these on its own after sessions. Review them: confirm, edit or dismiss."}));
+        attention.push(if auto_review {
+            json!({"type": "review", "n": unreviewed, "title": if unreviewed == 1 { "1 entry MEN could not decide on".to_string() } else { format!("{unreviewed} entries MEN could not decide on") },
+                "detail": "The automatic review kept, fixed, merged or dropped the rest by itself. These need your call."})
+        } else {
+            json!({"type": "review", "n": unreviewed, "title": if unreviewed == 1 { "1 new entry from conversations".to_string() } else { format!("{unreviewed} new entries from conversations") },
+                "detail": "MEN extracted these on its own after sessions. Review them: confirm, edit or dismiss."})
+        });
     }
     let learned = q(
         c,
@@ -534,13 +545,18 @@ fn kb(st: &Store, p: &std::collections::HashMap<String, String>) -> Value {
            AND (?1 IS NULL OR m.kind=?1)
            AND (?2 IS NULL OR (?2='personal' AND m.scope='personal') OR (?2='global' AND m.scope='global') OR m.project_id=?2)
            AND (?3 IS NULL OR (?3='auto' AND m.origin LIKE 'auto:%') OR (?3='claude' AND m.origin NOT LIKE 'auto:%' AND m.provenance='model_inference') OR (?3='user' AND m.provenance='user_claim'))
-           AND (?4 IS NULL OR (m.reviewed=0 AND m.origin LIKE 'auto:%'))
+           AND (?4 IS NULL OR (m.origin LIKE 'auto:%' AND (m.reviewed=-1 OR (m.reviewed=0 AND ?6=0))))
            AND (?5 IS NULL OR lower(m.title||' '||m.body||' '||COALESCE(m.rationale,'')) LIKE ?5)
          ORDER BY m.created_ms DESC LIMIT 600",
-        &[&g("kind"), &g("project"), &g("origin"), &g("review"), &like],
+        &[&g("kind"), &g("project"), &g("origin"), &g("review"), &like, &(crate::review::enabled(st) as i64)],
     ),
     "counts": q(&st.conn, "SELECT kind, COUNT(*) AS n FROM memories WHERE tombstoned=0 AND status='active' GROUP BY kind ORDER BY n DESC", &[]),
-    "unreviewed": one(&st.conn, "SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active' AND tombstoned=0", &[])})
+    "unreviewed": if crate::review::enabled(st) {
+        one(&st.conn, "SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=-1 AND status='active' AND tombstoned=0", &[])
+    } else {
+        one(&st.conn, "SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active' AND tombstoned=0", &[])
+    },
+    "auto_review": crate::review::recent(st)})
 }
 
 /// How MEN learns: semantic index, automatic consolidation, its budget and recent runs.
@@ -550,6 +566,8 @@ fn brain(st: &Store) -> Value {
         "semantic": crate::embed::status(st),
         "consolidation": {
             "enabled": crate::consolidate::enabled(st), "limit": crate::consolidate::daily_limit(st), "today": crate::consolidate::calls_today(st),
+            "model": crate::consolidate::model(st), "effort": crate::consolidate::effort(st).unwrap_or_else(|| "default".into()),
+            "review": crate::review::recent(st), "models": crate::consolidate::MODELS, "efforts": crate::consolidate::EFFORTS,
             "usage": q(c, "SELECT day, calls, chars_in, chars_out, failures FROM llm_usage ORDER BY day DESC LIMIT 14", &[]),
             "recent": q(c, "SELECT c.session_id, c.state, c.note, c.extracted, c.runs, c.updated_ms, p.name AS project FROM consolidation c LEFT JOIN projects p ON p.id=c.project_id ORDER BY c.updated_ms DESC LIMIT 12", &[]),
             "extracted": one(c, "SELECT COUNT(*) FROM memories WHERE origin='auto:llm' AND tombstoned=0", &[]),
@@ -570,6 +588,11 @@ fn any_ident(st: &Store, pid: Option<&str>) -> Option<crate::ident::Ident> {
 }
 
 fn memory_edit(st: &mut Store, p: &std::collections::HashMap<String, String>) -> anyhow::Result<Value> {
+    memory_edit_as(st, p, "user", "ui")
+}
+
+/// A new version of an entry; `caller` "user" (the UI) or "model" (the automatic review).
+pub(crate) fn memory_edit_as(st: &mut Store, p: &std::collections::HashMap<String, String>, caller: &str, origin: &str) -> anyhow::Result<Value> {
     let g = |k: &str| p.get(k).cloned().unwrap_or_default();
     let cur = crate::knowledge::get_memory(&st.conn, &g("key"))?.ok_or_else(|| anyhow::anyhow!("no entry {}", g("key")))?;
     let id = any_ident(st, cur.project_id.as_deref()).ok_or_else(|| anyhow::anyhow!("no project to write through"))?;
@@ -591,10 +614,10 @@ fn memory_edit(st: &mut Store, p: &std::collections::HashMap<String, String>) ->
             affects: vec![],
             revalidate_paths: vec![],
             expires_ms: None,
-            caller: "user".into(),
+            caller: caller.into(),
             session_id: None,
             task_id: None,
-            origin: Some("ui".into()),
+            origin: Some(origin.into()),
             valid_from_ms: None,
         },
     )?;
@@ -953,12 +976,14 @@ fn route(method: &str, path: &str, query: &str, token_ok: bool) -> (u16, &'stati
             Some((a, b)) => crate::context::timeline(&st, p.get("project").map(|s| s.as_str()).filter(|s| !s.is_empty()), a, b, None, 200).unwrap_or_else(|e| err(e)),
             None => err("unrecognized time period"),
         }),
+        ("POST", "/api/review/run") => js(crate::review::run(&mut st).unwrap_or_else(|e| err(format!("{e:#}")))),
+        ("POST", "/api/review/restore") => js(crate::review::restore(&mut st, &g("key")).unwrap_or_else(|e| err(format!("{e:#}")))),
         ("POST", "/api/memory/review") => {
             let n = st.conn.execute("UPDATE memories SET reviewed=1 WHERE key=? AND tombstoned=0", rusqlite::params![g("key")]).unwrap_or(0);
             js(json!({"ok": n > 0}))
         }
         ("POST", "/api/memory/review_all") => {
-            let n = st.conn.execute("UPDATE memories SET reviewed=1 WHERE origin LIKE 'auto:%' AND reviewed=0 AND tombstoned=0", []).unwrap_or(0);
+            let n = st.conn.execute("UPDATE memories SET reviewed=1 WHERE origin LIKE 'auto:%' AND reviewed IN (0,-1) AND tombstoned=0", []).unwrap_or(0);
             js(json!({"ok": true, "n": n}))
         }
         ("POST", "/api/memory/dismiss") => {
@@ -981,6 +1006,9 @@ fn route(method: &str, path: &str, query: &str, token_ok: bool) -> (u16, &'stati
             let ok = match k.as_str() {
                 "llm_consolidation" => ["on", "off"].contains(&v.as_str()),
                 "llm_daily_limit" => v.parse::<i64>().map(|n| (1..=500).contains(&n)).unwrap_or(false),
+                "auto_review" => ["on", "off"].contains(&v.as_str()),
+                "llm_model" | "review_model" => crate::consolidate::MODELS.contains(&v.as_str()),
+                "llm_effort" | "review_effort" => crate::consolidate::EFFORTS.contains(&v.as_str()),
                 _ => false,
             };
             if !ok {
@@ -1223,7 +1251,7 @@ pub fn serve(port: u16, open: bool) -> Result<()> {
 }
 
 /// Entries that say (nearly) the same as `key`: candidates to merge it into (meaning first, words as fallback).
-fn similar(st: &Store, key: &str) -> Result<Value> {
+pub(crate) fn similar(st: &Store, key: &str) -> Result<Value> {
     let (mid, title, body, rationale, project): (String, String, String, Option<String>, Option<String>) = st.conn.query_row(
         "SELECT id, title, body, rationale, project_id FROM memories WHERE key=? AND tombstoned=0 ORDER BY version DESC LIMIT 1",
         [key],
@@ -1262,7 +1290,7 @@ fn similar(st: &Store, key: &str) -> Result<Value> {
 }
 
 /// Merge `key` into `into`: the duplicate leaves recall (history keeps it, linked as duplicate_of).
-fn merge(st: &mut Store, key: &str, into: &str) -> Result<Value> {
+pub(crate) fn merge(st: &mut Store, key: &str, into: &str) -> Result<Value> {
     if key == into || into.is_empty() {
         bail!("pick another entry to merge into");
     }

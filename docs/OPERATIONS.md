@@ -30,6 +30,21 @@ Stored in the database (`men config get|set`) and can be overridden by a `<root>
 | `trigram` | `true` | trigram index for exact strings/hex (the largest part of the disk usage; turn off for large repos) |
 | `share_with` | `[]` | mutual sharing with other projects |
 
+## Learning from conversations: models, effort, limit
+
+Two steps, both `claude -p` with no tools, no MCP, no settings, a JSON schema, secrets redacted first:
+
+1. **Extraction** (`llm_model`, default `haiku`; `llm_effort`, default: none) — after a session ends or goes quiet.
+2. **Automatic review** (`auto_review` on/off, `review_model` default `opus`, `review_effort` default `medium`) — the
+   background tick (`men maintain`, the UI's own loop) reviews up to 40 new `auto:*` entries per call, at most every 10
+   minutes: keep (`reviewed=2`), edit (a new version, `origin=auto:review`), merge (`duplicate_of`), drop (retracted, link
+   `auto_dropped`, `men review restore <key>` or *Restore* in the UI), unsure (`reviewed=-1`, the only ones shown to the
+   user). Rules (`instruction`) are never reviewed here. The last 20 runs: `men review status`.
+
+`llm_daily_limit` (default 40) counts both steps together. Set everything in *System → Models* or with
+`men settings set <key> <value>` (refused from Claude's own shell). Models: `haiku`, `sonnet`, `opus` (CLI also accepts a
+full `claude-…` id); effort: `default`, `low`, `medium`, `high`, `xhigh`, `max`.
+
 ## Background work
 
 Everything works without a daemon: hooks write directly, and a bounded background `men drain` (spool replay, reconcile scan,

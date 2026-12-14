@@ -296,6 +296,8 @@ pub enum Cmd {
     },
     /// Knowledge maintenance: entities, importance, consolidation of leftover sessions
     Maintain,
+    /// Automatic review of extracted entries: status | run | restore <key>
+    Review { action: Option<String>, key: Option<String> },
     /// Vectors for semantic search: status | build | install (downloads the 500 MB multilingual model once)
     Vectors { action: String, args: Vec<String> },
     /// Entities (people, servers, devices…): without a name a list, with a name its card
@@ -894,6 +896,17 @@ pub fn run(cli: Cli) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             }
         }
+        Cmd::Review { action, key } => {
+            let mut st = Store::open(5000)?;
+            crate::embed::set_mode(crate::embed::Mode::Remote);
+            let v = match action.as_deref().unwrap_or("status") {
+                "status" => crate::review::recent(&st),
+                "run" => crate::review::run(&mut st)?,
+                "restore" => crate::review::restore(&mut st, key.as_deref().unwrap_or(""))?,
+                _ => bail!("men review status|run|restore <key>"),
+            };
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
         Cmd::Maintain => {
             let mut st = Store::open(5000)?;
             let v = crate::maintain::tick(&mut st)?;
@@ -969,7 +982,7 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Settings { action, args } => {
             let st = Store::open(5000)?;
-            const KEYS: &[&str] = &["llm_consolidation", "llm_daily_limit", "auto_backup_hours", "auto_backup_dest", "auto_backup_dest2"];
+            const KEYS: &[&str] = &["llm_consolidation", "llm_daily_limit", "auto_backup_hours", "auto_backup_dest", "auto_backup_dest2", "auto_review", "llm_model", "llm_effort", "review_model", "review_effort"];
             match action.as_str() {
                 "get" => {
                     let mut o = serde_json::Map::new();
@@ -987,7 +1000,18 @@ pub fn run(cli: Cli) -> Result<i32> {
                     if agent_shell() {
                         return refuse_agent(j, "changing global settings (men settings set)");
                     }
-                    st.meta_set(&args[0], &args[1])?;
+                    let v = args[1].as_str();
+                    let valid = match args[0].as_str() {
+                        "llm_model" | "review_model" => crate::consolidate::MODELS.contains(&v) || v.starts_with("claude-"),
+                        "llm_effort" | "review_effort" => crate::consolidate::EFFORTS.contains(&v),
+                        "llm_consolidation" | "auto_review" => ["on", "off"].contains(&v),
+                        "llm_daily_limit" => v.parse::<i64>().map(|n| (1..=500).contains(&n)).unwrap_or(false),
+                        _ => true,
+                    };
+                    if !valid {
+                        bail!("invalid value for {}: {v}", args[0]);
+                    }
+                    st.meta_set(&args[0], v)?;
                     println!("ok");
                 }
                 _ => bail!("men settings get|set"),

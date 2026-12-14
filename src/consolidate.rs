@@ -155,14 +155,31 @@ fn known_context(st: &Store, project: Option<&str>) -> Result<String> {
     Ok(format!("ALREADY REMEMBERED (key [kind|scope] title):\n{}\n\nKNOWN ENTITIES: {}", lines.join("\n"), ents.join(", ")))
 }
 
-/// Run the nested model. Returns the structured output.
-fn call_llm(prompt: &str) -> Result<Value> {
+/// Model for extraction (System → Memory; `men settings set llm_model`): haiku by default.
+pub fn model(st: &Store) -> String {
+    st.meta_get("llm_model").ok().flatten().filter(|m| !m.is_empty()).unwrap_or_else(|| "haiku".into())
+}
+
+/// Effort for extraction; "default" (or unset) passes no --effort.
+pub fn effort(st: &Store) -> Option<String> {
+    st.meta_get("llm_effort").ok().flatten().filter(|e| !e.is_empty() && e != "default" && e != "none")
+}
+
+pub const MODELS: &[&str] = &["haiku", "sonnet", "opus"];
+pub const EFFORTS: &[&str] = &["default", "low", "medium", "high", "xhigh", "max"];
+
+/// `claude -p` with no tools, no MCP, no settings, structured output only (used by consolidation and review).
+pub fn call_llm_with(prompt: &str, model: &str, effort: Option<&str>, schema: &str) -> Result<Value> {
     let bin = std::env::var("MEN_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
     let mut c = Command::new(&bin);
     c.args([
-        "-p", "--model", "haiku", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#,
-        "--no-session-persistence", "--setting-sources", "", "--json-schema", SCHEMA,
-    ])
+        "-p", "--model", model, "--output-format", "json", "--tools", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#,
+        "--no-session-persistence", "--setting-sources", "", "--json-schema", schema,
+    ]);
+    if let Some(e) = effort {
+        c.args(["--effort", e]);
+    }
+    c
     .env("MEN_IN_HOOK", "1")
     .env("MEN_CONSOLIDATING", "1")
     .env_remove("CLAUDECODE")
@@ -203,7 +220,7 @@ fn call_llm(prompt: &str) -> Result<Value> {
     serde_json::from_str(&r[a..b]).context("the result is not JSON")
 }
 
-fn record_usage(st: &Store, chars_in: usize, chars_out: usize, failed: bool) {
+pub fn record_usage(st: &Store, chars_in: usize, chars_out: usize, failed: bool) {
     let _ = st.conn.execute(
         "INSERT INTO llm_usage(day,calls,chars_in,chars_out,failures) VALUES(?1,1,?2,?3,?4)
          ON CONFLICT(day) DO UPDATE SET calls=calls+1, chars_in=chars_in+?2, chars_out=chars_out+?3, failures=failures+?4",
@@ -250,7 +267,7 @@ pub fn run_session(st: &mut Store, sid: &str, final_run: bool, force: bool) -> R
     set_state(st, sid, b.project_id.as_deref(), None, "running", "", 0, false);
     // MEN_LLM_REPLAY=<file written by MEN_DEBUG_LLM>: apply a recorded answer again (debugging, tests)
     let replay = std::env::var("MEN_LLM_REPLAY").ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| v["output"].clone());
-    let out = match replay.map(Ok).unwrap_or_else(|| call_llm(&prompt)) {
+    let out = match replay.map(Ok).unwrap_or_else(|| call_llm_with(&prompt, &model(st), effort(st).as_deref(), SCHEMA)) {
         Ok(v) => {
             record_usage(st, prompt.len(), v.to_string().len(), false);
             v
