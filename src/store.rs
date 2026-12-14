@@ -96,9 +96,23 @@ impl Store {
         if cfg!(target_os = "macos") && durability() == "full" {
             conn.execute_batch("PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;")?;
         }
+        // Short-lived processes (every hook is one) must not checkpoint the WAL and delete it on exit:
+        // that is a second full fsync per hook. Checkpoints still happen automatically (every ~4 MB of
+        // WAL) and in the resident UI/maintenance processes.
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         let mut st = Store { home: home.to_path_buf(), conn };
         st.migrate()?;
         Ok(st)
+    }
+
+    /// Run `f` with commits that skip the fsync (synchronous=NORMAL; WAL keeps them atomic and ordered).
+    /// Only for writes that are either made durable by a FULL commit right after them (WAL frames are
+    /// flushed in order) or harmless to lose (a delivery note, an access counter).
+    pub fn relaxed<T>(&mut self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let r = f(self);
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        r
     }
 
     pub fn open(busy_ms: u64) -> Result<Store> {
@@ -135,6 +149,25 @@ impl Store {
         let cur: i64 = self.conn.query_row("SELECT COALESCE(MAX(version),0) FROM schema_migrations", [], |r| r.get(0))?;
         if cur > SCHEMA_VERSION {
             bail!("database has schema v{cur}, this men supports up to v{SCHEMA_VERSION}; upgrade men");
+        }
+        // An existing store gets a full copy of its database before any schema change (F0).
+        if cur > 0 && std::env::var("MEN_NO_PREMIGRATION_COPY").is_err() {
+            let dir = self.home.join("backups").join("pre-migration");
+            let _ = std::fs::create_dir_all(&dir);
+            let dest = dir.join(format!("men-v{cur}-to-v{SCHEMA_VERSION}-{}.db", crate::util::now_ms()));
+            let copy = || -> Result<()> {
+                let mut dst = Connection::open(&dest)?;
+                let b = rusqlite::backup::Backup::new(&self.conn, &mut dst)?;
+                b.run_to_completion(1024, std::time::Duration::from_millis(0), None)?;
+                Ok(())
+            };
+            copy().with_context(|| format!("copy of the database before migrating v{cur} → v{SCHEMA_VERSION} ({})", dest.display()))?;
+            // keep the three most recent copies
+            let mut old: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "db").unwrap_or(false)).collect()).unwrap_or_default();
+            old.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+            for p in old.iter().rev().skip(3) {
+                let _ = std::fs::remove_file(p);
+            }
         }
         for (v, sql) in MIGRATIONS.iter() {
             if *v > cur {

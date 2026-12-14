@@ -23,7 +23,7 @@
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-0f80cc?style=flat-square&logo=sqlite&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
   <img alt="Offline" src="https://img.shields.io/badge/works-offline-34c759?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-58%20passing-34c759?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-64%20passing-34c759?style=flat-square">
   <img alt="Recall" src="https://img.shields.io/badge/recall%405-98%25-34c759?style=flat-square">
 </p>
 
@@ -85,11 +85,13 @@ only MEN's own entries.
 | 💬 **Conversations** | your requests and Claude's answers, searchable; secrets redacted before anything is stored |
 | 🙋 **You** | preferences and personal facts, valid in every project |
 | 👥 **People & things** | colleagues, contacts, companies, servers (`ssh` hosts, IPs), sites, devices — with a card Claude gets the moment you mention one |
-| 🗓️ **Time** | *"what did we do last week"*, *"in November"*, *"the last 3 days"* — a day-by-day timeline |
+| 🗓️ **Time** | *"what did we do last week"*, *"in November"*, *"the last 3 days"* — a day-by-day timeline with commits, releases and deploys |
+| ✍️ **What you say** | *"remember that…"*, *"my e-mail is…"*, *"always / never / don't touch…"*, *"reply in Serbian"* — kept the moment you say it, no LLM needed (rules stay proposals until you confirm) |
 
-Claude reaches it through nine MCP tools — `men_resume`, `men_recall`, `men_read`, `men_remember`, `men_checkpoint`,
-`men_changes`, `men_entity`, `men_profile`, `men_timeline` — and gets the essentials automatically at session start
-and whenever you name something MEN knows. Details: [docs/MCP.md](docs/MCP.md).
+Claude reaches it through ten MCP tools — `men_resume`, `men_recall`, `men_read`, `men_remember`, `men_checkpoint`,
+`men_changes`, `men_entity`, `men_profile`, `men_timeline`, `men_forget_request` — and gets the essentials automatically
+at session start and whenever you name something MEN knows. Claude can *ask* to forget something; only you can make
+it happen. Details: [docs/MCP.md](docs/MCP.md).
 
 <br>
 
@@ -201,11 +203,16 @@ Claude Code integration: [docs/INTEGRATION.md](docs/INTEGRATION.md)
 
 | | |
 |---|---|
-| Recall@5 on 108 real questions | **106 / 108** (MRR 0.944) |
-| Questions with no answer that correctly return nothing | **14 / 14** |
-| Search latency p50 / p95 | **1.9 ms / 4.1 ms** |
-| Hook overhead | a few ms; heavy work runs in the background |
-| Scan of a 100k-file repository | see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
+| Recall@5 on 167 labelled questions (eval v3: code, decisions, Serbian ↔ English, personal, people, time windows, changed facts) | **163 / 167** (plain full-text search: 111) |
+| Questions with no answer that correctly return nothing | **26 / 26** |
+| An outdated fact ranked above the current one | **0 / 15** |
+| Facts kept from a conversation by themselves | **12 / 19** without any LLM · **18–19 / 19** with the optional haiku pass (two runs) |
+| Secrets stored after being typed into the chat | **0** |
+| Search latency p95 | **3.5 ms** |
+| Prompt hook, whole process with a durable write, p50 / p95 | **21 / 32 ms** on a small store · **33 / 149 ms** on a 367 MB store with the disk under load |
+| A new repo knows your preferences and the people from your other projects | ✅ live check with `claude -p` |
+
+All of it is reproducible: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <br>
 
@@ -226,7 +233,7 @@ men search "why is compute_backoff written like this"   # symbol → decision, r
 men show symbol:parseHeader@yesterday            # a function as it was in yesterday's session
 men history src/x.py                             # every version, with coverage gaps
 men timeline "last week"                         # what happened, day by day
-men entity "Austin"                              # a person/server/site card
+men entity "Austin"                              # a person/server/site card (a first name is enough)
 men rule add 'Always run the tests with `make check`'
 men forget path secrets/dump.sql                 # preview; --yes to execute
 men backup /Volumes/Backup/men && men verify
@@ -249,8 +256,11 @@ profile · timeline · settings · vectors · remote · server · ui` — every 
 ## Development
 
 ```sh
-cargo test --release                       # 58 tests: unit, acceptance, authority, scenarios, hub, UI
-men eval run tests/eval/dataset-v2.json    # retrieval quality on 122 labelled questions
+cargo test --release                       # 64 tests: unit, acceptance, authority, scenarios, memory, hub, UI
+men eval run tests/eval/dataset-v3.json    # retrieval quality on 193 labelled questions
+men eval capture tests/eval/capture-v1.json --llm   # what MEN keeps from a conversation by itself
+men bench hooks <store> <repo>             # whole-hook latency, with and without search by meaning
+./examples/live_global.sh                  # live: a new repo, real Claude Code, your memory
 ./examples/vertical_slice.sh               # from an empty directory to Markdown evidence
 ```
 

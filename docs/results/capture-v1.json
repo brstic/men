@@ -1,0 +1,217 @@
+{
+ "date": "2026-12-14",
+ "fixture": "tests/eval/capture-v1.json (24 user messages, 19 known facts, 2 secrets)",
+ "deterministic": {
+  "captured": "12/19",
+  "share": 63.0,
+  "memories": 12,
+  "rows": [
+   {
+    "fact": "semicolon",
+    "form": "explicit",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "02:00",
+    "form": "narrative",
+    "captured_by": null
+   },
+   {
+    "fact": "make lint",
+    "form": "rule",
+    "captured_by": "auto:rule (instruction)"
+   },
+   {
+    "fact": "Ana Kovač",
+    "form": "personal",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "ana.kovac@shop-demo.com",
+    "form": "personal",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "Postgres",
+    "form": "narrative",
+    "captured_by": null
+   },
+   {
+    "fact": "8443",
+    "form": "explicit",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "small commits",
+    "form": "personal",
+    "captured_by": "auto:rule (preference)"
+   },
+   {
+    "fact": "push directly to main",
+    "form": "rule",
+    "captured_by": "auto:rule (instruction)"
+   },
+   {
+    "fact": "kratko",
+    "form": "personal",
+    "captured_by": "auto:rule (preference)"
+   },
+   {
+    "fact": "20%",
+    "form": "narrative",
+    "captured_by": null
+   },
+   {
+    "fact": "ISO 8601",
+    "form": "narrative",
+    "captured_by": null
+   },
+   {
+    "fact": "pytest -q",
+    "form": "rule",
+    "captured_by": "auto:rule (instruction)"
+   },
+   {
+    "fact": "staging.shop-demo.com",
+    "form": "narrative",
+    "captured_by": null
+   },
+   {
+    "fact": "Europe/Belgrade",
+    "form": "personal",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "YYYY-NNNNN",
+    "form": "explicit",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "marko@shop-demo.com",
+    "form": "narrative",
+    "captured_by": null
+   },
+   {
+    "fact": "Decimal",
+    "form": "rule",
+    "captured_by": "auto:rule (instruction)"
+   },
+   {
+    "fact": "WeasyPrint",
+    "form": "narrative",
+    "captured_by": null
+   }
+  ]
+ },
+ "with_llm_haiku": {
+  "captured": "19/19",
+  "share": 100.0,
+  "memories": 21,
+  "seconds": 17,
+  "rows": [
+   {
+    "fact": "semicolon",
+    "form": "explicit",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "02:00",
+    "form": "narrative",
+    "captured_by": "auto:llm (fact)"
+   },
+   {
+    "fact": "make lint",
+    "form": "rule",
+    "captured_by": "auto:rule (instruction)"
+   },
+   {
+    "fact": "Ana Kovač",
+    "form": "personal",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "ana.kovac@shop-demo.com",
+    "form": "personal",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "Postgres",
+    "form": "narrative",
+    "captured_by": "auto:llm (decision)"
+   },
+   {
+    "fact": "8443",
+    "form": "explicit",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "small commits",
+    "form": "personal",
+    "captured_by": "auto:rule (preference)"
+   },
+   {
+    "fact": "push directly to main",
+    "form": "rule",
+    "captured_by": "auto:rule (instruction)"
+   },
+   {
+    "fact": "kratko",
+    "form": "personal",
+    "captured_by": "auto:rule (preference)"
+   },
+   {
+    "fact": "20%",
+    "form": "narrative",
+    "captured_by": "auto:llm (fact)"
+   },
+   {
+    "fact": "ISO 8601",
+    "form": "narrative",
+    "captured_by": "auto:llm (failure_cause)"
+   },
+   {
+    "fact": "pytest -q",
+    "form": "rule",
+    "captured_by": "auto:rule (instruction)"
+   },
+   {
+    "fact": "staging.shop-demo.com",
+    "form": "narrative",
+    "captured_by": "auto:llm (fact)"
+   },
+   {
+    "fact": "Europe/Belgrade",
+    "form": "personal",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "YYYY-NNNNN",
+    "form": "explicit",
+    "captured_by": "auto:rule (fact)"
+   },
+   {
+    "fact": "marko@shop-demo.com",
+    "form": "narrative",
+    "captured_by": "auto:llm (procedure)"
+   },
+   {
+    "fact": "Decimal",
+    "form": "rule",
+    "captured_by": "auto:rule (instruction)"
+   },
+   {
+    "fact": "WeasyPrint",
+    "form": "narrative",
+    "captured_by": "auto:llm (decision)"
+   }
+  ]
+ },
+ "with_llm_haiku_earlier_run": {
+  "captured": "18/19"
+ },
+ "secrets_stored": [],
+ "notes": [
+  "Two of three LLM runs stored no record. In the one whose answer was recorded, haiku had cited whole lines ('[E-…] USER: …') instead of bare IDs, and records without a valid citation are dropped. Fixed: the IDs are taken out of the cited text; re-applying that recorded answer (MEN_LLM_REPLAY) gave 9/9 records. The first run's answer was not recorded, so its cause is presumed, not proven.",
+  "A password written in prose ('the password for the staging admin is …') reached events.summary before the prose_secret redaction rule; after it, nothing in any table, object or spool file."
+ ]
+}

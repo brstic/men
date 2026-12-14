@@ -106,6 +106,9 @@ pub fn drain(cwd: &Path, o: DrainOpts) -> Result<Value> {
         crate::export::export_now(&mut st, &id)?;
         exp = json!({"dir": e.dir, "written": e.written, "unchanged": e.unchanged, "conflicts": e.conflicts, "notes_imported": e.notes_imported});
     }
+    // people / servers named in new events and memories are recognized right away, not at the next
+    // maintenance tick (incremental: a no-op when nothing is new)
+    let _ = crate::entities::scan(&mut st, 2000);
     crate::store::set_health(&st.conn, "last_drain", &crate::util::now_iso());
     let auto = crate::backup::auto_backup_if_due(&mut st).map(|v| json!({"backup_id": v["backup_id"], "last_event_seq": v["last_event_seq"]}));
     crate::remote::auto_sync_if_due(&mut st);

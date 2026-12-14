@@ -4,6 +4,38 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
+## Changes 2026-12-14 (2): PLAN-2026-12 audited item by item and completed
+
+Every item of `docs/PLAN-2026-12.md` was checked against the code. What was missing is now done:
+
+| Plan | State | Where / evidence |
+|---|---|---|
+| F0.2 rotation 7 daily + 4 weekly | ✅ new | `backup::prune_db_snapshots`, unit test `rotation_tests` |
+| F0.3 second destination | — | your decision: only `/Volumes/WORK` |
+| F0.4 red only after 48 h / on failure | ✅ new | UI attention, `men status` "LATE (> 48 h)" |
+| F0.5 copy before a schema migration | ✅ new | `store::migrate` → `backups/pre-migration/` (newest 3) |
+| F1.4 commit messages as events | ✅ new | `hooks::is_git_commit` + event `commit`, test in `tests/memory.rs` |
+| F3.1 deterministic extraction from your words | ✅ new | `src/extract.rs` ("remember…", "always/never/don't touch…" → proposed rule, "my X is…", "my name is…", "reply in…", "I prefer…"), in `UserPromptSubmit`; release/deploy commands → events `release`/`deploy` |
+| F3.4 one gentle Stop reminder | ✅ new | only when the conversation is not consolidated (off or over the limit), ≥ 8 actions, nothing remembered; once per session |
+| F5.3 `men_recall` `mode`, `men_forget_request` | ✅ new | `mode: hybrid|lexical`, `when`; forget requests are approved/kept by you in the UI |
+| F5.4 time filter in recall | ✅ new | `when`, or a period named in the question ("in the last 10 days") |
+| F6.2 revalidation of hosts | ✅ new | `context::revalidate_procedure`: a procedure naming `ssh host`/`user@ip` gets "last command with … FAILED n d ago" / "last successful use n days ago" at session start |
+| F6.3 review keyboard + Merge | ✅ new | Knowledge: j/k move, a correct, e edit, m merge, x dismiss; Merge offers look-alike entries (meaning, else words) |
+| F7 `prefers-reduced-motion`, 390 px | ✅ new | CSS + no neuron firing; screenshots checked light/dark at 390 × 844 |
+| F8.1 eval v3 (~200 questions) | ✅ new | 193 questions, R@5 163/167, negatives 26/26 (BENCHMARKS) |
+| F8.2 automatic memory test | ✅ new | `men eval capture`: 12/19 deterministic, 18–19/19 with haiku, 0 secrets |
+| F8.3 eval on your data | ✅ new | `men eval real`: R@5 180/200 — report only in `bench/`, never committed |
+| F8.4 live `claude -p` | ✅ new | `examples/live_global.sh`: new repo knows your preference (A) and a person (B) |
+| F8.5 hook latency with semantics | ✅ measured | p95 32 ms (small store); 149 ms on the 367 MB store under disk load — see Limitations |
+| F2, F4, F5.1–5.2, F6.1, F7 (rest), F9 | ✅ earlier | sections below (2026-12-13) |
+
+Bugs found by the new measurements and fixed: a password written in prose reached the journal (`prose_secret` rule);
+haiku citing whole lines made every record of a consolidation fail the citation check; people were found only by
+their full name (now a unique first name, Serbian cases included); entities waited for the maintenance tick (now in
+every drain and before `men_entity`); two extra fsyncs per prompt (WAL checkpoint on exit, re-binding a bound task)
+and one per delivered item; `nearest()` read all 87k vectors to use 6k; sentence splitting broke e-mail addresses.
+Tests: 64 (unit 22, acceptance 10, authority 7, global 1, memory 3, realworld 9, remote 1, scenarios 8, ui 3), all passing.
+
 ## Changes 2026-12-14: English everywhere, MEN Hub (remote), new README
 
 - **English.** UI, CLI, hook context, handoffs, MCP descriptions, consolidation prompt (the model writes memories in
@@ -163,21 +195,24 @@ running (it inherits disk access from Claude Code). Permanent fix for launchd: t
 `/Volumes/WORK/MEN/bin/men`), then `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.men.ui.plist`.
 Hooks and MCP are not affected (Claude Code starts them, and it has access).
 
-### Remaining search misses (eval v2, honestly)
-- held-out: "kada ističe licenca" (the answer says "rok od 12 meseci"), "gde se zaključava nalog posle previše pokušaja"
-  (`tooManyAttempts`/`LOCKOUT`), "kako se zove funkcija za skok u aplikaciju" ("skok" → `jump` is not in the lexicon) — without the
-  semantic (embeddings) mode, paraphrases like these stay weak.
-- Rank 2 instead of 1 when code contains the same words as the requested decision/failure (e.g. "koja je CAN brzina").
-- The "confident" score threshold (5.0) for negative questions is not a clean boundary (3 correct answers below the threshold); only 14 negatives.
+### Remaining search misses (eval v3, honestly)
+- held-out (never tuned on): "kada ističe licenca" (rank 4; the answer says "rok od 12 meseci") and "gde se zaključava
+  nalog posle previše pokušaja" (the code says `tooManyAttempts`/`LOCKOUT`) — 12/14 hybrid, 11/14 words only.
+- "what laptop does the user have" (the memory: "Radim na MacBook Pro M3…"), "Markov mejl" in a plain search (the entity
+  lookup does handle "Markov").
+- Rank 2–5 instead of 1 when code shares the words of the asked-for decision (e.g. "how are invoice numbers formatted").
 
 ## How to check everything at once
 
 ```sh
 cd /Volumes/WORK/MEN/engine
-cargo test --release                                   # 13 unit + 10 acceptance/MCP + 8 scenarios + 9 realworld + 7 authority + 3 ui (50 tests)
+cargo test --release                                   # 64 tests
 ./examples/vertical_slice.sh                           # phase 1 (protocol-faithful hook payloads)
-./target/release/men eval run tests/eval/dataset-v2.json   # and dataset-v1.json
-./examples/live_claude.sh                              # live check with `claude -p` (spends tokens)
+./target/release/men eval run tests/eval/dataset-v3.json   # 193 questions (also v2, v1; --lexical)
+./target/release/men eval capture tests/eval/capture-v1.json --llm   # automatic memory (one haiku call)
+./target/release/men eval real 200                     # your own data → bench/eval-real-*.json (never commit)
+./target/release/men bench hooks <store> <repo> 60     # whole-hook latency with/without the resident encoder
+./examples/live_claude.sh && ./examples/live_global.sh # live checks with `claude -p` (spend tokens)
 ```
 
 ## Phases
@@ -214,43 +249,49 @@ cargo test --release                                   # 13 unit + 10 acceptance
 
 ## Implemented / measured / unverified
 
-**Implemented:** a single `men` binary (CLI + hooks + MCP stdio + worker); SQLite WAL journal with idempotency,
-durable spool and replay, CAS objects with a durability barrier, incremental snapshots with a coverage manifest and restore into a
-new directory; identities for installation/project/checkout/worktree/session/task (UUID in the git dir, copy ≠ move, linking
-clones); knowledge with provenance (user_claim/tool_observation/model_inference), links supersedes/contradicts/derived_from/
-affects_symbol/verified_by, expiry, revalidation by path; rules only through the user flow; handoff "believed vs.
-disk now"; recall (path, symbol, string, hex, FTS, intent, as-of, Serbian–English lexicon v1, budget, cursor); 6 MCP tools
-with JSON Schema and error codes; integration/undo; Markdown export with conflicts and note import; backup/restore/verify/
-forget with a tombstone ledger; strict mode; transcript import (adapter v1); benchmark and evaluation.
+**Implemented:** a single `men` binary (CLI + hooks + MCP stdio/HTTP + worker + web UI + hub); SQLite WAL journal with
+idempotency, durable spool and replay, CAS objects with a durability barrier, incremental snapshots with a coverage
+manifest and restore into a new directory; identities for installation/project/checkout/worktree/session/task;
+knowledge with provenance, versions, links, expiry and revalidation (paths and hosts); rules only through the user flow;
+handoff "believed vs. disk now"; hybrid recall (path, symbol, string, hex, FTS, Model2Vec meaning, intent, as-of, time
+windows, Serbian–English lexicon v3, personal intent); deterministic extraction from your words and optional LLM
+consolidation with citations; people and things (entities) with cards; personal scope, profile and project brief;
+importance; 10 MCP tools with JSON Schema and error codes; integration (project and global) and undo; Markdown export;
+backup (automatic, rotated)/restore/verify/forget with a tombstone ledger; MEN Hub (sync, MCP over HTTP, UI login);
+the "Brain" web UI with a review queue; benchmarks and four evaluations.
 
-**Measured** (docs/BENCHMARKS.md, docs/results/, 2026-11-30 02:37, final version): 100k files — hook p95 19.8 ms,
-UserPromptSubmit p95 18.8 ms, exact lookup p95 2.6 ms, lexical p95 58 ms, durable ACK p95 1.6 ms, scan 1,763 files/s, index
-395 obj/s, disk 4.2×; hook during the initial scan (4 sessions) p95 18–20 ms. 10k: hook p95 16 ms, lexical p95 24 ms. Eval v2 —
-Recall@1 98/108 (FTS 50/108), Recall@5 105/108 (80/108), MRR 0.938 (0.576), negatives 14/14 (3/14), held-out Recall@5 11/14
-(3/14), exact symbol 60/60 at 10k (the earlier 59/60 was a sampling error in the measurement: a symbol from an old version of a file), 0 stale
-shown as active; eval v1 20/20.
+**Measured** (docs/BENCHMARKS.md, docs/results/): eval v3 R@5 163/167 (FTS 111), R@1 145/167, MRR 0.911, negatives
+26/26, outdated-above-current 0/15, held-out 12/14, p95 3.5 ms; eval v2 R@5 106/108; automatic memory 12/19
+deterministic, 18–19/19 with haiku, 0 secrets; your data R@5 180/200; prompt hook p95 32 ms (small store) / 149 ms
+(367 MB store, disk under load); 100k files (2026-11-30): hook p95 19.8 ms, scan 1,763 files/s.
 
-**Verified live** (`examples/live_claude.sh`, Claude Code 2.1.332, haiku; repeated 2026-11-30 with the final version, including the refused self-confirmation of a rule): hooks SessionStart/UserPromptSubmit/Pre/PostToolUse/
-PostToolUseFailure/Stop/SessionEnd with real fields; a new session given "continue where we left off" named the exact open item and the
-evidence ID without a single memory-tool call in the first session. Schema migration v3→v5 verified on an existing store.
+**Verified live:** `examples/live_claude.sh` (handoff with no memory-tool call, refused self-confirmation of a rule),
+`examples/live_global.sh` (a new repo knows your preference and a person from another project), LLM consolidation on a
+copy of your store, the hub in a Linux Docker container (sync of 188 records, `/mcp` recall).
 
-**Unverified:** interactive MCP approval, live compaction (fixture only), live `PermissionDenied`, Linux,
-MCP 2026-07-28 `server/discover` against a live client, semantic mode (does not exist).
+**Unverified:** the hub on a real server over the internet (TLS via Caddy, firewall, several machines for days);
+the full test suite on Linux (only the hub image was built and run there); interactive MCP approval; live
+compaction (fixture only); live `PermissionDenied`; MCP 2026-07-28 `server/discover` against a live client.
 
 ## Limitations (honestly)
 
-- **Semantic (embeddings) mode is not implemented.** Only the lexical mode exists; recall has been measured only for it.
-- Symbol references are **syntactic** (tree-sitter identifiers); there is no confirmed semantic link (no LSP).
+- **Hook latency on a big store under disk load:** p95 of the prompt hook is ~150 ms on the 367 MB store while the disk
+  is busy (the first prompt of a session and "continue" do more work; a durable commit there took up to 30 ms). A regular
+  prompt is ~30 ms. The plan's target (p95 ≤ 35 ms) holds only on a small store or an idle disk.
+- Search by meaning needs the resident encoder (`men ui`); without it hooks fall back to words (150 ms deadline).
+- Held-out search is 12/14, below the plan's 13/14 target; the two misses need vocabulary the questions do not share.
+- Symbol references are **syntactic** (tree-sitter identifiers); no LSP confirmation.
 - Attribution of changes made from Bash/an editor is **probabilistic** (tool window + mtime); on overlap → `uncertain`.
 - Deduplication of UserPromptSubmit without `prompt_id` is approximate (hash of the raw stdin).
 - The MCP server does not receive `session_id`; it infers it only when it is unique.
-- `server/discover` (MCP 2026-07-28) has not been verified against a live client.
-- Linux: the code is portable (flock, inotify via `notify`, no F_FULLFSYNC), but **it has not been tested on Linux**.
+- Deterministic extraction is precise but narrow (sentence-initial forms); narrative facts need the LLM pass.
+- Linux: the code is portable and the hub image runs on Debian, but the test suite has not been run on Linux.
 - Disk: the trigram index is the largest part of the store (see BENCHMARKS); it can be turned off (`trigram: false`).
 - The transcript adapter targets an undocumented format; it reports "unsupported" instead of guessing.
 
 ## Next steps (proposal)
 
-1. Optional local embeddings backend (batch, versioned model), measured against lexical.
-2. LSP-based confirmation of semantic references.
-3. CI on Linux.
+1. Run the hub on a real server for a week with two machines; CI with the test suite on Linux.
+2. Hook latency on big stores: keep the store open in the resident process and let hooks hand events to it over the
+   socket (one durable write there, the hook returns after the ACK).
+3. LSP-based confirmation of semantic references.

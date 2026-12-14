@@ -223,6 +223,8 @@ details summary{cursor:pointer;color:var(--ink3);font-size:12px;margin-top:18px}
 .krow{display:flex;gap:12px;padding:13px 16px;align-items:flex-start;cursor:pointer;transition:background .12s;position:relative}
 .krow+.krow::before{content:"";position:absolute;left:58px;right:0;top:0;height:1px;background:var(--line)}
 .krow:hover{background:var(--fill2)}
+.krow.kfocus{background:var(--fill2);box-shadow:inset 3px 0 0 var(--blue)}
+@media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 .krow .t{font-weight:500;line-height:1.35}.krow .s{font-size:12.5px;color:var(--ink2);margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .krow .acts{display:flex;gap:6px;margin-top:8px}
 .meter{display:flex;gap:3px;align-items:flex-end;height:30px}.meter i{flex:1;border-radius:3px;background:var(--blue);min-height:2px;opacity:.8}
@@ -290,7 +292,7 @@ const I={
  box:'<path d="M3 7.5 12 3l9 4.5v9L12 21l-9-4.5z"/><path d="M3 7.5 12 12l9-4.5M12 12v9"/>',link:'<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
  refresh:'<path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/>',chev:'<path d="m9 6 6 6-6 6"/>',
  person:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',server:'<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
- globe:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',building:'<path d="M4 21V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v16M15 9h4a1 1 0 0 1 1 1v11M3 21h18M8 8h3M8 12h3M8 16h3"/>',
+ merge:'<path d="M6 3v6a6 6 0 0 0 6 6h6M18 15l-3-3M18 15l-3 3M6 21v-6"/>',trash:'<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',globe:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',building:'<path d="M4 21V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v16M15 9h4a1 1 0 0 1 1 1v11M3 21h18M8 8h3M8 12h3M8 16h3"/>',
  at:'<circle cx="12" cy="12" r="4"/><path d="M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1"/>',pin:'<path d="M12 21s-7-6.1-7-11.5a7 7 0 0 1 14 0C19 14.9 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/>',
  plus:'<path d="M12 5v14M5 12h14"/>',brain:'<path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 3 3h0a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-3 3h0a3 3 0 0 1-3-3"/>',
  laptop:'<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>',key:'<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3"/>'
@@ -329,6 +331,10 @@ function human(e){
     case 'remember': return {i:'bulb',c:'blue',t:short(e.summary.replace(/^\w+ [A-Z]+-\w+: /,''),200),s:'Remembered'+(e.summary.split(' ')[0]?' · '+((KIND[e.summary.split(' ')[0]]||[])[0]||e.summary.split(' ')[0]):'')};
     case 'checkpoint': { const m=e.summary.replace(/^checkpoint C-\w+: /,''); const nx=(m.match(/(?:sledeće|next): (.+)$/)||[])[1], dn=(m.match(/(?:gotovo|done): (.*?) \| (?:otvoreno|open):/)||[])[1]||'';
       const claim=dn.replace(/^\(model, (?:nepotvrđeno|unconfirmed|unverified)\) /,''); return nx?{i:'flag',c:'orange',t:'Next: '+short(nx,180),s:'Checkpoint'}:{i:'flag',c:'orange',t:short(claim,200)||'State saved',s:claim?'Checkpoint · Claude said so (not proof)':'Checkpoint'} }
+    case 'commit': return {i:'check',c:'blue',t:short(e.summary.replace(/^commit \w+: /,''),200),s:'Commit '+((e.summary.match(/^commit (\w+)/)||[])[1]||'')};
+    case 'release': return {i:'flag',c:'green',t:'Released '+short(e.summary.replace(/^release: /,'').split(' — ')[0],80),s:short((e.summary.split(' — ')[1]||''),140)};
+    case 'deploy': return {i:'globe',c:'green',t:'Deployed '+short(e.summary.replace(/^deploy: /,'').split(' — ')[0],80),s:short((e.summary.split(' — ')[1]||''),140)};
+    case 'forget_request': return {i:'trash',c:'red',t:short(e.summary,180),s:'Claude asks to forget'};
     case 'session_start': return {i:'play',c:'green',t:'Session started',s:short(e.summary,120)};
     case 'session_end': return {i:'clock',c:'gray',t:'Session ended',s:''};
     case 'rule_confirmed': return {i:'shield',c:'purple',t:short(e.summary,160),s:'Rule confirmed'};
@@ -391,9 +397,11 @@ function sparkSvg(a,col){ const W=260,H=34,max=Math.max(1,...a),bw=W/a.length; r
 function attCard(a){
   const M={rule_proposed:['shield','purple','Claude suggests a rule',`<button class="btn sm pri" onclick="event.stopPropagation();ruleConfirm('${a.key}')">Confirm</button><button class="btn sm" onclick="event.stopPropagation();ruleRetract('${a.key}')">Dismiss</button>`],
    conflict:['warn','red','Two versions of one decision',''],test_fail:['xmark','red','Test failing',''],test_unverified:['quest','orange','Test — outcome unconfirmed',''],global_scope:['bulb','blue','Knowledge scope',`<button class="btn sm pri" onclick="event.stopPropagation();scopeOrigin(${+a.n||0})">Move back to origin project</button>`],backup:['box','orange','Backup',''],degraded:['warn','red','Degraded',''],
+   forget_request:['trash','red','Claude asks to forget',`<button class="btn sm pri" style="background:var(--red)" onclick="event.stopPropagation();forgetReq('${a.request_id}','approve')">Forget</button><button class="btn sm" onclick="event.stopPropagation();forgetReq('${a.request_id}','dismiss')">Keep</button>`],
    tests:['xmark','red','Tests',''],review:['spark','blue','Learned from conversations',`<button class="btn sm pri" onclick="event.stopPropagation();go('#/knowledge/review')">Review</button>`]}[a.type]||['warn','orange',a.type,''];
   const click=a.type=='tests'?`go('#/p/${sid(a.project_id)}/tests')`:a.type=='review'?`go('#/knowledge/review')`:a.event_id?`openItem('${a.project_id}','${a.event_id}')`:a.key?`openItem('${a.project_id}','${a.key}')`:a.type=='backup'?`go('#/system')`:a.type=='global_scope'?`go('#/p/${sid(a.project_id)}/knowledge')`:'';
   return `<div class="card tap att" onclick="${click}">${ic(M[0],M[1])}<div style="min-width:0;flex:1"><div class="small dim">${M[2]}${a.project?' · '+esc(a.project):''}${a.at?' · '+rel(a.at):''}</div><div class="t">${esc(short(a.title,150))}</div>${a.detail?`<div class="s">${esc(short(a.detail,170))}</div>`:''}${M[3]?`<div class="row" style="margin-top:10px;gap:8px">${M[3]}</div>`:''}</div></div>` }
+async function forgetReq(id,action){ const r=await api(`/api/forget_request?id=${encodeURIComponent(id)}&action=${action}`,true); toast(r.error?'Error: '+r.error:action=='approve'?'Forgotten for good':'Kept'); renderHome() }
 async function renderHome(first){
   const prevSeq=seenSeq; HOME=await api('/api/home'); sidebar(); if(route.v!='home') return;
   const s=HOME.status, att=HOME.attention||[], n=att.length;
@@ -493,7 +501,7 @@ function setWt(id){ TAB={wt:id}; renderProject() }
 async function taskStatus(id,s){await api(`/api/task/status?id=${id}&status=${s}`,true);toast(s=='done'?'Thread marked done':'Thread reopened');const wt=TAB.wt;P=await api('/api/project?id='+route.pid);TAB={wt};renderProject()}
 async function doExport(){toast('Exporting…');const r=await api('/api/export?project='+route.pid,true);toast(r.ok?`Exported ${pl(r.written,'page','pages')} to ${r.dir.split('/').slice(-2).join('/')}`:'Error: '+r.error)}
 // --- timeline
-const TFILT=[['','All'],['user_prompt','Requests'],['assistant_message','Claude'],['tool_ok,tool_fail,tool_unknown','Commands'],['file_observed','Edits'],['remember,checkpoint,rule_confirmed','Knowledge']];
+const TFILT=[['','All'],['user_prompt','Requests'],['assistant_message','Claude'],['tool_ok,tool_fail,tool_unknown','Commands'],['file_observed','Edits'],['remember,checkpoint,rule_confirmed','Knowledge'],['commit,release,deploy','Commits & releases']];
 async function tabTimeline(){
   TAB.tl=TAB.tl||{kinds:'',q:'',events:[],next:null};
   $('#tab').innerHTML=`<div class="row" style="margin-top:18px;align-items:center;flex-wrap:wrap"><div class="chips">${TFILT.map(([k,l])=>`<button class="chip ${TAB.tl.kinds==k?'on':''}" onclick="TAB.tl.kinds='${k}';tabTimeline()">${l}</button>`).join('')}</div><span class="spacer"></span><div class="field">${svg('search')}<input id="tl-q" placeholder="Filter text…" value="${esc(TAB.tl.q)}"></div></div><div id="tl"></div><div style="text-align:center;margin-top:16px" id="tl-more"></div>`;
@@ -616,7 +624,21 @@ function kRowActs(m){ const K=KIND[m.kind]||[m.kind,'gray','doc'], auto=m.origin
   return `<div class="krow" id="kr-${sid(m.key)}" onclick="openItem('${sid(m.project_id)}','${sid(m.key)}')">${ic(K[2],K[1])}<div style="min-width:0;flex:1"><div class="t">${esc(short(m.title,240))}</div>
     ${m.body?`<div class="s">${esc(short(m.body,260))}</div>`:''}
     <div class="small dim" style="margin-top:5px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">${K[0]} · ${esc(where(m)||'—')} · ${rel(m.created_ms)} ${ORIG(m.origin)}${m.versions>1?`<span class="badge">v${m.version}</span>`:''}${m.status!='active'?`<span class="badge b-orange">${m.status=='proposed'?'awaiting confirmation':esc(m.status)}</span>`:''}</div>
-    ${auto&&!m.reviewed?`<div class="acts"><button class="btn sm pri" onclick="event.stopPropagation();memReview('${sid(m.key)}')">${svg('check')}Correct</button><button class="btn sm" onclick="event.stopPropagation();openItem('${sid(m.project_id)}','${sid(m.key)}',true)">${svg('pencil')}Edit</button><button class="btn sm" onclick="event.stopPropagation();memDismiss('${sid(m.key)}')">${svg('xmark')}Dismiss</button></div>`:''}</div></div>` }
+    ${auto&&!m.reviewed?`<div class="acts"><button class="btn sm pri" onclick="event.stopPropagation();memReview('${sid(m.key)}')">${svg('check')}Correct</button><button class="btn sm" onclick="event.stopPropagation();openItem('${sid(m.project_id)}','${sid(m.key)}',true)">${svg('pencil')}Edit</button><button class="btn sm" onclick="event.stopPropagation();memMerge('${sid(m.key)}')">${svg('merge')}Merge</button><button class="btn sm" onclick="event.stopPropagation();memDismiss('${sid(m.key)}')">${svg('xmark')}Dismiss</button></div>`:''}</div></div>` }
+async function memMerge(k){ const r=await api('/api/memory/similar?key='+encodeURIComponent(k)); const c=r.candidates||[];
+  sheetOpen(`<h2 style="margin:0 0 6px">Merge into…</h2><div class="small muted" style="margin-bottom:14px">Pick the entry that says the same thing. This one leaves search; history keeps it.</div>
+   ${c.length?`<div class="list">${c.map(x=>`<div class="krow" onclick="memMergeDo('${sid(k)}','${sid(x.key)}')">${ic((KIND[x.kind]||['','gray','doc'])[2],(KIND[x.kind]||['','gray'])[1])}<div style="flex:1;min-width:0"><div class="t">${esc(short(x.title,200))}</div><div class="small dim">${esc((KIND[x.kind]||[x.kind])[0])} · ${esc(x.scope=='personal'?'Personal':x.project||'')} · ${rel(x.created_ms)}${x.similarity?` · ${Math.round(x.similarity*100)}% alike`:''}</div></div></div>`).join('')}</div>`:'<div class="empty" style="padding:22px"><b>Nothing similar found</b>Keep it, edit it or dismiss it instead.</div>'}`) }
+async function memMergeDo(k,into){ const r=await api(`/api/memory/merge?key=${encodeURIComponent(k)}&into=${encodeURIComponent(into)}`,true); toast(r.error?'Error: '+r.error:'Merged'); sheetClose(); document.getElementById('kr-'+k)?.remove(); HOME=null }
+// review queue keyboard: j/k move, a correct, e edit, m merge, x dismiss
+let KF=-1;
+function kbKeys(e){ if(route.v!='kb'||['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)||$('#spot').classList.contains('on')||e.metaKey||e.ctrlKey) return false;
+  const rows=[...document.querySelectorAll('.krow[id^="kr-"]')]; if(!rows.length) return false;
+  const mv=d=>{ KF=Math.max(0,Math.min(rows.length-1,KF+d)); rows.forEach((r,i)=>r.classList.toggle('kfocus',i==KF)); rows[KF].scrollIntoView({block:'nearest'}) };
+  const k=rows[KF]?.id.slice(3), r=rows[KF];
+  switch(e.key){ case 'j': mv(1); return true; case 'k': mv(-1); return true;
+   case 'a': if(k){ memReview(k); mv(1) } return true; case 'e': if(r) r.querySelector('.acts .btn:nth-child(2)')?.click(); return true;
+   case 'm': if(k) memMerge(k); return true; case 'x': if(k) memDismiss(k); return true }
+  return false }
 async function memReview(k){ const r=await api('/api/memory/review?key='+k,true); if(r.ok){ const e=document.getElementById('kr-'+k); if(e){ e.style.transition='opacity .3s'; e.style.opacity=.35; e.querySelector('.acts')?.remove() } toast('Confirmed') } HOME=null }
 async function memDismiss(k){ if(!confirm('Dismiss this entry? It will no longer appear in search or resume.')) return; const r=await api('/api/memory/dismiss?key='+k,true); toast(r.ok?'Dismissed':'Error'); const e=document.getElementById('kr-'+k); if(e) e.remove(); sheetClose(); HOME=null }
 async function reviewAll(){ if(!confirm('Mark all automatically extracted entries as reviewed?')) return; const r=await api('/api/memory/review_all',true); toast(`${pl(r.n||0,'entry','entries')} marked as reviewed`); HOME=null; renderKB() }
@@ -730,7 +752,7 @@ function brainLoop(now){ const B=BR; if(!B||!document.body.contains(B.cv)){ if(B
     const fs=(n.t=='project'||n.t=='me'?12.5:11)/Math.sqrt(k); c.font=`${n.t=='project'||n.t=='me'?600:500} ${fs}px -apple-system,BlinkMacSystemFont,sans-serif`;
     c.fillStyle=near&&!near.has(n)?'rgba(255,255,255,.25)':'rgba(255,255,255,.92)'; c.fillText(short(n.label,n===H?60:26),n.x,n.y+n.r+4/Math.sqrt(k)) }
   requestAnimationFrame(brainLoop) }
-function brainFire(id){ const B=BR; const n=B&&B.byId[id]; if(!n) return; const now=performance.now(); B.pulses.push({n,t0:now});
+function brainFire(id){ const B=BR; const n=B&&B.byId[id]; if(!n||REDUCED) return; const now=performance.now(); B.pulses.push({n,t0:now});
   n.nb.slice(0,8).forEach((m,i)=>B.sig.push({a:n,b:m,t0:now+i*60,d:700+Math.random()*500,col:NC[n.t]||'#fff'})) }
 function brainHit(B,ev){ const r=B.cv.getBoundingClientRect(), x=(ev.clientX-r.left-B.w/2-B.cam.x)/B.cam.k, y=(ev.clientY-r.top-B.h/2-B.cam.y)/B.cam.k;
   let best=null,bd=1e9; for(const n of B.nodes){ if(!vis(B,n)) continue; const d=Math.hypot(n.x-x,n.y-y); if(d<n.r+6/B.cam.k&&d<bd){bd=d;best=n} } return {n:best,x,y} }
@@ -770,6 +792,8 @@ function donut(G){ const ks=(G.kinds||[]).filter(k=>k.n>0), tot=ks.reduce((a,b)=
     <text x="70" y="66" text-anchor="middle" font-size="26" font-weight="700" fill="var(--ink)" transform="rotate(90 70 70)">${fmt(tot)}</text><text x="70" y="86" text-anchor="middle" font-size="11" fill="var(--ink3)" transform="rotate(90 70 70)">${tot==1?'memory':'memories'}</text></svg>
     <div style="flex:1;min-width:0">${top.map(k=>`<div class="row small" style="align-items:center;gap:8px;padding:4px 0;cursor:pointer" onclick="KB.kind='${k.kind}';go('#/knowledge')"><i class="lg" style="background:${KCOL[k.kind]||'#8e8e93'}"></i><span style="flex:1">${(KIND[k.kind]||[k.kind])[0]}</span><b>${fmt(k.n)}</b></div>`).join('')}${rest?`<div class="row small dim" style="gap:8px;padding:4px 0"><i class="lg" style="background:var(--fill)"></i><span style="flex:1">other</span><b>${fmt(rest)}</b></div>`:''}</div></div>` }
 // ---------- sheet ----------
+function sheetOpen(html){ $('#sheet-ic').innerHTML=ic('merge','blue'); $('#sheet-kind').textContent='Merge'; $('#sheet-bd').innerHTML=html; $('#sheet').classList.add('on'); $('#scrim').classList.add('on') }
+const REDUCED=matchMedia('(prefers-reduced-motion: reduce)').matches;
 function sheetClose(){$('#sheet').classList.remove('on');$('#scrim').classList.remove('on')}
 $('#sheet-x').innerHTML=svg('xmark');
 async function openItem(pid,id,edit){ if(!id) return; if(id.startsWith('ent:')) return openEntity(id.slice(4)); if(!pid||pid=='null'||pid=='undefined') pid=route.pid||HOME?.projects?.[0]?.id; $('#sheet-ic').innerHTML='';$('#sheet-kind').textContent='';$('#sheet-bd').innerHTML='<div class="empty">Loading…</div>';$('#sheet').classList.add('on');$('#scrim').classList.add('on');
@@ -853,6 +877,7 @@ function spotGo(i){ const x=SP.res[i]; if(!x) return; spotClose(); if(x._ent) re
 document.addEventListener('keydown',e=>{
   if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()=='k'){ e.preventDefault(); $('#spot').classList.contains('on')?spotClose():spotOpen(); return }
   if(e.key=='Escape'){ if($('#spot').classList.contains('on')) spotClose(); else sheetClose(); return }
+  if(kbKeys(e)){ e.preventDefault(); return }
   if($('#spot').classList.contains('on')){ if(e.key=='ArrowDown'){e.preventDefault();spotSel(Math.min(SP.res.length-1,SP.i+1));document.querySelector('.spot .r.on')?.scrollIntoView({block:'nearest'})} if(e.key=='ArrowUp'){e.preventDefault();spotSel(Math.max(0,SP.i-1));document.querySelector('.spot .r.on')?.scrollIntoView({block:'nearest'})} if(e.key=='Enter'){e.preventDefault();spotGo(SP.i)} }
   else if(e.key=='/'&&!['INPUT','TEXTAREA'].includes(document.activeElement.tagName)){ e.preventDefault(); spotOpen() }
 });

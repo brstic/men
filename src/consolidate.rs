@@ -248,7 +248,9 @@ pub fn run_session(st: &mut Store, sid: &str, final_run: bool, force: bool) -> R
     let pname: String = b.project_id.as_deref().and_then(|p| st.conn.query_row("SELECT name FROM projects WHERE id=?", [p], |r| r.get(0)).ok()).unwrap_or_else(|| "?".into());
     let prompt = format!("{INSTRUCTIONS}\n\nPROJECT: {pname}\nTODAY: {}\n\n{}\n\nNEW PART OF THE CONVERSATION:\n{}\n", today(), known_context(st, b.project_id.as_deref())?, b.text);
     set_state(st, sid, b.project_id.as_deref(), None, "running", "", 0, false);
-    let out = match call_llm(&prompt) {
+    // MEN_LLM_REPLAY=<file written by MEN_DEBUG_LLM>: apply a recorded answer again (debugging, tests)
+    let replay = std::env::var("MEN_LLM_REPLAY").ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| v["output"].clone());
+    let out = match replay.map(Ok).unwrap_or_else(|| call_llm(&prompt)) {
         Ok(v) => {
             record_usage(st, prompt.len(), v.to_string().len(), false);
             v
@@ -260,6 +262,9 @@ pub fn run_session(st: &mut Store, sid: &str, final_run: bool, force: bool) -> R
             return Err(e);
         }
     };
+    if std::env::var_os("MEN_DEBUG_LLM").is_some() {
+        let _ = std::fs::write(st.home.join("tmp").join(format!("consolidate-{}.json", now_ms())), json!({"prompt": prompt, "output": out}).to_string());
+    }
     let applied = apply(st, sid, &b, &out)?;
     set_state(st, sid, b.project_id.as_deref(), Some(b.last_seq), "done", "", applied["memories"].as_u64().unwrap_or(0) as usize, true);
     crate::store::set_health(&st.conn, "consolidation", "ok");
@@ -273,6 +278,7 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
     let id = crate::ident::ident_for_worktree(st, &wt).context("the session's worktree")?;
     let valid_ids: std::collections::HashSet<&str> = b.ids.iter().map(|s| s.as_str()).collect();
     let (mut added, mut dup, mut updated, mut ents) = (0, 0, 0, 0);
+    let mut rejected: Vec<String> = vec![];
     let mut new_ids: Vec<String> = vec![];
     for m in out["memories"].as_array().cloned().unwrap_or_default().into_iter().take(25) {
         let kind = m["kind"].as_str().unwrap_or("fact").to_string();
@@ -281,8 +287,17 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
             continue;
         }
         let scope = if m["scope"] == "personal" { "personal" } else { "project" };
-        let evidence: Vec<String> = m["evidence"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|x| valid_ids.contains(x)).map(String::from).collect()).unwrap_or_default();
+        // models sometimes cite the whole line ("[E-01…] USER: …") instead of the bare ID: take the IDs out of it
+        let mut evidence: Vec<String> = vec![];
+        for x in m["evidence"].as_array().cloned().unwrap_or_default() {
+            for tok in x.as_str().unwrap_or("").split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+                if valid_ids.contains(tok) && !evidence.iter().any(|e| e == tok) {
+                    evidence.push(tok.to_string());
+                }
+            }
+        }
         if evidence.is_empty() {
+            rejected.push(format!("no valid citation: {}", one_line(&title, 80)));
             continue; // nothing without a citation
         }
         let body = m["body"].as_str().unwrap_or("").to_string();
@@ -338,7 +353,7 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
                     }
                 }
             }
-            Err(e) => crate::store::set_health(&st.conn, "consolidation", &format!("record rejected: {}", one_line(&format!("{e:#}"), 160))),
+            Err(e) => rejected.push(one_line(&format!("{e:#}"), 160)),
         }
     }
     for e in out["entities"].as_array().cloned().unwrap_or_default().into_iter().take(30) {
@@ -360,7 +375,7 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
         }
         ents += 1;
     }
-    Ok(json!({"memories": added + updated, "added": added, "updated": updated, "duplicates": dup, "entities": ents, "ids": new_ids}))
+    Ok(json!({"memories": added + updated, "added": added, "updated": updated, "duplicates": dup, "entities": ents, "ids": new_ids, "rejected": rejected}))
 }
 
 /// Same meaning already recorded in this project or personally (semantic if available, else words).

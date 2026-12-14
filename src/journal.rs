@@ -220,6 +220,10 @@ fn project(tx: &Transaction, seq: i64, ev: &NewEvent) -> Result<()> {
     if let (Some(s), true) = (&ev.session_id, ev.kind != "session_start") {
         tx.execute("UPDATE sessions SET last_seen=? WHERE id=?", params![iso(ev.observed_ms), s])?;
     }
+    // a prompt keeps its task recent (in the same commit as the event: one fsync per prompt, not two)
+    if let (Some(t), "user_prompt") = (&ev.task_id, ev.kind.as_str()) {
+        tx.execute("UPDATE tasks SET updated_ms=MAX(updated_ms, ?), last_session=COALESCE(?, last_session) WHERE id=?", params![ev.observed_ms, ev.session_id, t])?;
+    }
     Ok(())
 }
 

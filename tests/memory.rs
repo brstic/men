@@ -96,3 +96,65 @@ fn consolidation_off_switch_and_daily_limit() {
     assert!(o.stdout.contains("limit"), "{}", o.stdout);
     assert!(!fin.exists(), "over the daily limit: deferred, not called");
 }
+
+/// F3/F5/F6: deterministic extraction from the user's own words, commits as events, a deletion Claude
+/// can only request, a time filter in recall, and a procedure checked against what actually ran.
+#[test]
+fn statements_commits_forget_requests_time_filter_and_revalidation() {
+    use serde_json::json;
+    let e = Env::new("stmts");
+    let r = e.base.join("repo");
+    git_repo(&r, &[("app.py", "x=1\n")]);
+    e.men(&r, &["init"]);
+    let ctx = e.session(&r, "s1", "ok");
+    let _ = ctx;
+    let c = e.hook_ctx(&r, "UserPromptSubmit", json!({"session_id": "s1", "prompt": "Remember that the staging database is reset every Sunday. Always run make check before committing. My email is ana@example.com"}));
+    assert!(c.contains("MEN already recorded"), "{c}");
+    let db = e.db();
+    let row = |sql: &str| -> (String, String, String, i64) { db.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap() };
+    let f = row("SELECT kind, scope, provenance, reviewed FROM memories WHERE title LIKE 'The staging database%'");
+    assert_eq!((f.0.as_str(), f.1.as_str(), f.2.as_str(), f.3), ("fact", "project", "user_claim", 0));
+    let rule = row("SELECT kind, scope, status, reviewed FROM memories WHERE title LIKE 'Always run make check%'");
+    assert_eq!((rule.0.as_str(), rule.2.as_str()), ("instruction", "proposed"), "a rule from a sentence is only a proposal");
+    let me = row("SELECT kind, scope, provenance, reviewed FROM memories WHERE title LIKE 'My email is%'");
+    assert_eq!(me.1, "personal");
+    // the same sentence again does not duplicate
+    e.hook_ctx(&r, "UserPromptSubmit", json!({"session_id": "s1", "prompt": "remember that the staging database is reset every Sunday"}));
+    let n: i64 = db.query_row("SELECT COUNT(*) FROM memories WHERE title LIKE 'The staging database%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+    // narrative "always" is not a rule
+    e.hook_ctx(&r, "UserPromptSubmit", json!({"session_id": "s1", "prompt": "it always fails on CI, can you look"}));
+    let rules: i64 = db.query_row("SELECT COUNT(*) FROM memories WHERE kind='instruction'", [], |r| r.get(0)).unwrap();
+    assert_eq!(rules, 1);
+
+    // a commit becomes its own event with the message
+    std::fs::write(r.join("app.py"), "x=2\n").unwrap();
+    assert_eq!(e.bash(&r, "s1", "c1", "git add -A && git -c user.email=t@example.invalid -c user.name=t commit -qm 'Switch billing to integer cents' -m 'Float rounding broke VAT totals'"), 0);
+    let cm: String = db.query_row("SELECT summary FROM events WHERE kind='commit'", [], |r| r.get(0)).expect("commit event");
+    assert!(cm.contains("Switch billing to integer cents") && cm.contains("Float rounding"), "{cm}");
+    let s = e.men(&r, &["search", "integer cents billing"]);
+    assert!(s.contains("commit"), "{s}");
+
+    // Claude can only ask to forget; nothing is deleted until the user approves
+    let mid: String = db.query_row("SELECT id FROM memories WHERE title LIKE 'The staging database%'", [], |r| r.get(0)).unwrap();
+    let fr = e.tool(&r, "men_forget_request", json!({"what": "memory", "target": mid, "reason": "the user said this is wrong"}));
+    assert_eq!(fr["structuredContent"]["status"], "pending", "{fr}");
+    let still: i64 = db.query_row("SELECT tombstoned FROM memories WHERE id=?", [&mid], |r| r.get(0)).unwrap();
+    assert_eq!(still, 0);
+    let req: String = db.query_row("SELECT id FROM events WHERE kind='forget_request'", [], |r| r.get(0)).unwrap();
+    assert!(req.len() > 3);
+
+    // time filter: a period named in the question keeps only that period
+    let t = e.tool(&r, "men_recall", json!({"query": "staging database reset", "when": "last month"}));
+    assert_eq!(t["structuredContent"]["results"].as_array().map(|a| a.len()), Some(0), "nothing from last month: {t}");
+    let t = e.tool(&r, "men_recall", json!({"query": "staging database reset", "when": "today"}));
+    assert!(t.to_string().contains("staging database"), "{t}");
+    let t = e.tool(&r, "men_recall", json!({"query": "staging database reset", "mode": "lexical"}));
+    assert!(t.to_string().contains("staging database"), "{t}");
+
+    // a procedure whose host last failed is flagged at session start
+    e.bash(&r, "s1", "b1", "ssh -o BatchMode=yes -o ConnectTimeout=1 deploy@203.0.113.9 true");
+    e.men(&r, &["remember", "procedure", "Deploy: ssh deploy@203.0.113.9 and restart the service"]);
+    let start = e.hook_ctx(&r, "SessionStart", json!({"session_id": "s2", "source": "startup"}));
+    assert!(start.contains("FAILED"), "procedure revalidated against the last ssh run: {start}");
+}

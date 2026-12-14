@@ -1,6 +1,6 @@
 //! Inclusion policy and secret redaction. Applied before anything is persisted
 //! (journal, spool, objects, FTS, exports, backups all receive only policy output).
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobSet, GlobSetBuilder};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -232,6 +232,13 @@ fn rules() -> &'static Vec<Rule> {
                 2,
             ),
             mk("env_token", r#"\b[A-Z0-9_]*TOKEN[A-Z0-9_]*\s*=\s*["']?([^\s"',;]{8,})"#, 1),
+            // secrets in prose: "the password for the staging admin is Winter2026!demo", "lozinka za bazu je x9#…".
+            // The value must look like a secret (a digit or a symbol in it), so "the password is hashed" stays.
+            mk(
+                "prose_secret",
+                r#"(?i)\b(?:password|passwd|passphrase|pass ?code|api ?key|secret|token|lozink[aeiu]|šifr[aeiu]|sifr[aeiu])\b(?:\s+(?:for|of|to|on|za|od|na)\s+[^\n,.;:]{1,40}?)?\s+(?:is|was|=|:|je|glasi)\s+["'`]?([^\s"'`,;]{3,}[0-9!@#$%^&*+=?_\-][^\s"'`,;]*|[0-9!@#$%^&*+=?_\-][^\s"'`,;]{5,})"#,
+                1,
+            ),
         ]
     })
 }
@@ -311,6 +318,16 @@ fn looks_nontext(d: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn redacts_secrets_in_prose() {
+        for t in ["the password for the staging admin is Winter2026!demo, don't write it", "lozinka za bazu je x9#Lq2zz", "my API key is abc123def456"] {
+            let (c, r) = redact(t, "x");
+            assert!(!r.is_empty() && c.contains("[REDACTED:prose_secret]"), "{t} -> {c}");
+        }
+        for t in ["the password is hashed with bcrypt", "the token is refreshed early", "lozinka je obavezna"] {
+            assert!(redact(t, "x").1.is_empty(), "{t}");
+        }
+    }
     #[test]
     fn redacts_marker_and_keys() {
         let (c, r) = redact("token MEN_TEST_SECRET_abc123 and password = \"hunter2hunter2\"", "x");

@@ -364,12 +364,67 @@ pub fn auto_backup_if_due(st: &mut Store) -> Option<Value> {
     }
     match backup(st, path) {
         Ok(v) => {
-            crate::store::set_health(&st.conn, "auto_backup", "ok");
+            let pruned = prune_db_snapshots(&path.join("men-backup").join("db"), now_ms()).unwrap_or(0);
+            crate::store::set_health(&st.conn, "auto_backup", &if pruned > 0 { format!("ok (rotated out {pruned} old snapshots)") } else { "ok".into() });
             Some(v)
         }
         Err(e) => {
             crate::store::set_health(&st.conn, "auto_backup", &format!("error: {e:#}"));
             None
         }
+    }
+}
+
+/// Rotation of the database snapshots of an automatic backup: the newest one per day for 7 days and
+/// the newest one per week for 4 weeks are kept (plus always the newest). Objects are shared by all
+/// snapshots and are never rotated out here.
+pub fn prune_db_snapshots(dir: &Path, now: i64) -> Result<usize> {
+    let mut snaps: Vec<(i64, std::path::PathBuf)> = vec![];
+    for e in fs::read_dir(dir)?.flatten() {
+        let p = e.path();
+        if p.extension().map(|x| x == "db").unwrap_or(false) {
+            let m = e.metadata()?.modified()?.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+            snaps.push((m, p));
+        }
+    }
+    snaps.sort_by(|a, b| b.0.cmp(&a.0));
+    let day = 86_400_000i64;
+    let mut keep_days = std::collections::HashSet::new();
+    let mut keep_weeks = std::collections::HashSet::new();
+    let mut removed = 0;
+    for (i, (m, p)) in snaps.iter().enumerate() {
+        let age = (now - m).max(0);
+        let d = m.div_euclid(day);
+        let w = m.div_euclid(7 * day);
+        let keep = i == 0 || (age < 7 * day && keep_days.insert(d)) || (age < 28 * day && keep_weeks.insert(w));
+        if !keep {
+            fs::remove_file(p)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    #[test]
+    fn keeps_seven_daily_and_four_weekly() {
+        let dir = std::env::temp_dir().join(format!("men-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_800_000_000_000i64;
+        // two snapshots a day for 40 days
+        for h in 0..80 {
+            let t = now - h * 12 * 3_600_000;
+            let f = dir.join(format!("B-{h}.db"));
+            std::fs::write(&f, b"x").unwrap();
+            let ft = std::fs::File::options().write(true).open(&f).unwrap();
+            ft.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(t as u64)).unwrap();
+        }
+        let removed = super::prune_db_snapshots(&dir, now).unwrap();
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(left + removed, 80);
+        assert!((8..=13).contains(&left), "7 daily + up to 4 weekly + newest: {left}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

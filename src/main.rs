@@ -7,6 +7,7 @@ mod context;
 mod embed;
 mod entities;
 mod export;
+mod extract;
 mod handoff;
 mod hooks;
 mod ident;
@@ -31,6 +32,7 @@ mod worker;
 use clap::Parser;
 
 fn main() {
+    util::mark("start");
     let cli = cli::Cli::parse();
     let is_hook = matches!(cli.cmd, cli::Cmd::Hook { .. });
     match cli::run(cli) {

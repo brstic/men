@@ -341,20 +341,45 @@ pub fn word_in(hay: &str, needle: &str) -> bool {
     false
 }
 
-/// Entities named in `text` (prompt trigger): known by name/alias, mentioned at least twice or
-/// recorded deliberately. Most relevant first.
+/// A person's first name as written in a sentence, Serbian cases included ("Marko", "Marka", "Markov",
+/// "Markovog", "Marku"; "Jelena", "Jelenin", "Jeleni"), never a longer unrelated word ("Markdown").
+pub fn first_name_in(hay_lower: &str, first: &str) -> bool {
+    let f = first.to_lowercase();
+    if f.chars().count() < 3 {
+        return false;
+    }
+    if word_in(hay_lower, &f) {
+        return true;
+    }
+    let stem: String = if f.ends_with(['o', 'a', 'e']) { f.chars().take(f.chars().count() - 1).collect() } else { f.clone() };
+    const ENDINGS: &[&str] = &["a", "u", "om", "e", "o", "ov", "ova", "ovo", "ovog", "ovom", "ovu", "ove", "ovi", "in", "ina", "ino", "inog", "inom", "inu", "ine", "ini", "i", "ama"];
+    hay_lower.split(|c: char| !c.is_alphanumeric()).any(|w| w.strip_prefix(stem.as_str()).map(|rest| ENDINGS.contains(&rest)).unwrap_or(false))
+}
+
+/// Entities named in `text` (prompt trigger): known by name/alias, mentioned at least twice, recorded
+/// deliberately or named in a memory. People also by their first name when only one person has it.
+/// Most relevant first.
 pub fn named_in(st: &Store, text: &str, limit: usize) -> Result<Vec<String>> {
     let lt = text.to_lowercase();
     let mut s = st.conn.prepare_cached(
-        "SELECT id, name, aliases, mentions, origin FROM entities WHERE tombstoned=0 AND pinned>=0 AND length(name)>=3 AND (mentions>=2 OR origin<>'auto' OR pinned=1)
+        "SELECT id, name, aliases, type FROM entities e WHERE tombstoned=0 AND pinned>=0 AND length(name)>=3
+           AND (mentions>=2 OR origin<>'auto' OR pinned=1 OR EXISTS(SELECT 1 FROM entity_mentions m WHERE m.entity_id=e.id AND m.ref_kind='memory'))
          ORDER BY pinned DESC, mentions DESC LIMIT 2000",
     )?;
+    let rows: Vec<(String, String, String, String)> = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.flatten().collect();
+    let first = |n: &str| n.split_whitespace().next().unwrap_or("").to_lowercase();
     let mut out = vec![];
-    for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?.flatten() {
+    for r in &rows {
         let mut names = vec![r.1.to_lowercase()];
         names.extend(serde_json::from_str::<Vec<String>>(&r.2).unwrap_or_default().into_iter().map(|x| x.to_lowercase()));
-        if names.iter().any(|n| n.chars().count() >= 3 && word_in(&lt, n)) {
-            out.push(r.0);
+        let by_name = names.iter().any(|n| n.chars().count() >= 3 && word_in(&lt, n));
+        let by_first = !by_name
+            && r.3 == "person"
+            && r.1.split_whitespace().count() >= 2
+            && first_name_in(&lt, &first(&r.1))
+            && rows.iter().filter(|o| o.3 == "person" && first(&o.1) == first(&r.1)).count() == 1;
+        if by_name || by_first {
+            out.push(r.0.clone());
             if out.len() >= limit {
                 break;
             }
@@ -376,6 +401,25 @@ pub fn card(st: &Store, id_or_name: &str) -> Result<Option<Value>> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?)),
         )
         .optional()?;
+    // a person asked for by one part of the name ("Marko", "Petrović") when exactly one person has it
+    let row = match row {
+        Some(r) => Some(r),
+        None if !n.contains(' ') && n.chars().count() >= 3 => {
+            let ids: Vec<String> = st
+                .conn
+                .prepare("SELECT id, norm FROM entities WHERE tombstoned=0 AND type='person'")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .flatten()
+                .filter(|(_, nm)| nm.split_whitespace().any(|w| w == n || first_name_in(&n, w)))
+                .map(|x| x.0)
+                .collect();
+            if ids.len() == 1 {
+                return card(st, &ids[0]);
+            }
+            None
+        }
+        None => None,
+    };
     let Some((id, typ, name, aliases, summary, attrs, created, last, mentions, origin, pinned)) = row else { return Ok(None) };
     let mut mems = vec![];
     {
@@ -522,6 +566,20 @@ pub fn merge_dupes(st: &Store) -> Result<usize> {
         st.conn.execute("DELETE FROM vectors WHERE ref=?1", params![auto])?;
     }
     Ok(pairs.len())
+}
+
+#[cfg(test)]
+mod first_name_tests {
+    #[test]
+    fn serbian_cases_but_not_other_words() {
+        for t in ["what is marko's e-mail", "pitaj marka", "markov mejl", "javi marku", "sa markom"] {
+            assert!(super::first_name_in(t, "Marko"), "{t}");
+        }
+        for t in ["markdown file", "the market", "markovic"] {
+            assert!(!super::first_name_in(t, "Marko"), "{t}");
+        }
+        assert!(super::first_name_in("jelenin broj", "Jelena"));
+    }
 }
 
 #[cfg(test)]

@@ -276,3 +276,13 @@ mod tests {
         assert!(a < b);
     }
 }
+
+/// `MEN_TIMING=1`: phase timings on stderr (ms since the process started), for latency work.
+pub fn mark(label: &str) {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let t0 = *T0.get_or_init(std::time::Instant::now);
+    if *ON.get_or_init(|| std::env::var_os("MEN_TIMING").is_some()) {
+        eprintln!("[men timing] {:>8.2} ms  {label}", t0.elapsed().as_secs_f64() * 1000.0);
+    }
+}

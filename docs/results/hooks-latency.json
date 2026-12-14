@@ -1,0 +1,124 @@
+{
+ "date": "2026-12-14",
+ "note": "whole hook processes (spawn + store open + durable append + recall + exit). 'eval_store': the eval v3 store; 'large_store': a copy of a real 367 MB store (36k events, 87k vectors), project with 7.5k events. Measured on an external USB SSD (APFS) under background load (Spotlight indexing, load average 4-9); a durable commit there took p50 10 ms vs 4 ms on the internal SSD. Prompts cycle through 12 texts incl. one 'continue' (full handoff) and a new session every 10 prompts.",
+ "eval_store": {
+  "reps": 60,
+  "environment": {
+   "hardware": "Apple M5",
+   "cores": "10",
+   "memory_bytes": "17179869184",
+   "os": "27.2.1",
+   "filesystem": "File System Personality: APFS; Protocol: USB; Solid State: Info not available;",
+   "durability": "SQLite WAL synchronous=FULL, fullfsync=true ; objects: fsync(F_FULLFSYNC on macOS) + rename + fsync dir",
+   "men_version": "0.1.0"
+  },
+  "lexical_only": {
+   "user_prompt_submit_ms": {
+    "n": 60,
+    "p50": 20.28,
+    "p95": 33.13,
+    "p99": 42.78,
+    "max": 58.19
+   },
+   "post_tool_use_bash_ms": {
+    "n": 60,
+    "p50": 16.29,
+    "p95": 22.37,
+    "p99": 26.02,
+    "max": 26.72
+   },
+   "session_start_ms": {
+    "n": 10,
+    "p50": 21.26,
+    "p95": 34.48,
+    "p99": 34.48,
+    "max": 34.48
+   }
+  },
+  "with_resident_encoder": {
+   "user_prompt_submit_ms": {
+    "n": 60,
+    "p50": 20.58,
+    "p95": 32.31,
+    "p99": 32.45,
+    "max": 186.7
+   },
+   "post_tool_use_bash_ms": {
+    "n": 60,
+    "p50": 16.46,
+    "p95": 18.75,
+    "p99": 19.41,
+    "max": 34.16
+   },
+   "session_start_ms": {
+    "n": 10,
+    "p50": 20.69,
+    "p95": 24.8,
+    "p99": 24.8,
+    "max": 24.8
+   }
+  },
+  "encoder_ready_after_ms": 13777,
+  "target": "UserPromptSubmit p95 <= 35 ms"
+ },
+ "large_store": {
+  "reps": 90,
+  "environment": {
+   "hardware": "Apple M5",
+   "cores": "10",
+   "memory_bytes": "17179869184",
+   "os": "27.2.1",
+   "filesystem": "File System Personality: APFS; Protocol: USB; Solid State: Info not available;",
+   "durability": "SQLite WAL synchronous=FULL, fullfsync=true ; objects: fsync(F_FULLFSYNC on macOS) + rename + fsync dir",
+   "men_version": "0.1.0"
+  },
+  "lexical_only": {
+   "user_prompt_submit_ms": {
+    "n": 90,
+    "p50": 28.65,
+    "p95": 110.63,
+    "p99": 342.89,
+    "max": 1030.86
+   },
+   "post_tool_use_bash_ms": {
+    "n": 90,
+    "p50": 16.94,
+    "p95": 22.39,
+    "p99": 26.75,
+    "max": 30.22
+   },
+   "session_start_ms": {
+    "n": 15,
+    "p50": 31.87,
+    "p95": 33.59,
+    "p99": 1354.85,
+    "max": 1354.85
+   }
+  },
+  "with_resident_encoder": {
+   "user_prompt_submit_ms": {
+    "n": 90,
+    "p50": 32.6,
+    "p95": 148.77,
+    "p99": 168.58,
+    "max": 194.62
+   },
+   "post_tool_use_bash_ms": {
+    "n": 90,
+    "p50": 21.29,
+    "p95": 24.35,
+    "p99": 29.53,
+    "max": 34.65
+   },
+   "session_start_ms": {
+    "n": 15,
+    "p50": 36.27,
+    "p95": 39.24,
+    "p99": 68.83,
+    "max": 68.83
+   }
+  },
+  "encoder_ready_after_ms": 13766,
+  "target": "UserPromptSubmit p95 <= 35 ms"
+ }
+}

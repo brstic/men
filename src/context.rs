@@ -65,7 +65,14 @@ fn lines_within(items: &[Value], budget: usize, header: &str) -> String {
 /// Text for SessionStart: profile + brief + the people/servers this project involves.
 pub fn session_text(st: &Store, project: &str, budget: usize) -> Result<String> {
     let p = profile(st, 40)?;
-    let b = brief(st, project, 40)?;
+    let mut b = brief(st, project, 40)?;
+    for m in b.iter_mut() {
+        if m["kind"] == "procedure" {
+            if let Some(note) = revalidate_procedure(st, &format!("{} {}", m["title"].as_str().unwrap_or(""), m["body"].as_str().unwrap_or(""))) {
+                m["body"] = json!(format!("{} [{note}]", m["body"].as_str().unwrap_or("")).trim().to_string());
+            }
+        }
+    }
     let mut s = String::new();
     s.push_str(&lines_within(&p, budget * 2 / 5, "About the user (personal, applies in every project):"));
     s.push_str(&lines_within(&b, budget * 2 / 5, "About this project (standing facts, procedures, constraints):"));
@@ -98,7 +105,7 @@ pub fn timeline(st: &Store, project: Option<&str>, from_ms: i64, to_ms: i64, tex
     let mut s = st.conn.prepare(
         "SELECT e.id, e.kind, substr(e.summary,1,500), e.observed_ms, p.name, e.session_id FROM events e LEFT JOIN projects p ON p.id=e.project_id
          WHERE e.observed_ms BETWEEN ?1 AND ?2 AND e.tombstoned=0 AND (?3 IS NULL OR e.project_id=?3)
-           AND e.kind IN ('user_prompt','remember','checkpoint','rule_confirmed','tool_fail')
+           AND e.kind IN ('user_prompt','remember','checkpoint','rule_confirmed','tool_fail','commit','release','deploy')
            AND (?4 IS NULL OR lower(e.summary) LIKE ?4)
          ORDER BY e.observed_ms LIMIT ?5",
     )?;
@@ -290,5 +297,31 @@ mod tests {
 
         // a word that merely starts like a month is not one
         assert_ne!(r("marketing"), r("in March"));
+    }
+}
+
+/// F6: a procedure that names a host (`ssh buildbox`, `user@1.2.3.4`) or a command is checked against
+/// what actually happened: the last time a command with that host ran, and whether it worked.
+/// Returns a short note only when it matters (failed last time, or not used for 30+ days).
+pub fn revalidate_procedure(st: &Store, text: &str) -> Option<String> {
+    static HOST: OnceLock<Regex> = OnceLock::new();
+    let re = HOST.get_or_init(|| Regex::new(r"(?:\bssh\s+(?:-\S+\s+(?:\S+\s+)?)*(?:[\w.-]+@)?([\w.-]{3,})|\b[\w.-]+@((?:\d{1,3}\.){3}\d{1,3}|[\w-]+\.[\w.-]+))").unwrap());
+    let c = re.captures(text)?;
+    let host = c.get(1).or_else(|| c.get(2))?.as_str().trim_end_matches(['.', ',', ')', '`', '\'', '"']).to_string();
+    let (ms, outcome): (i64, String) = st
+        .conn
+        .query_row(
+            "SELECT COALESCE(ended_ms, started_ms), outcome FROM tool_calls WHERE tool_name='Bash' AND command LIKE '%'||?1||'%' AND outcome IN ('ok','fail') ORDER BY started_ms DESC LIMIT 1",
+            [&host],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    let days = (crate::util::now_ms() - ms) / 86_400_000;
+    if outcome == "fail" {
+        Some(format!("last command with {host} FAILED {days} d ago — verify before relying on it"))
+    } else if days >= 30 {
+        Some(format!("last successful use of {host}: {days} days ago"))
+    } else {
+        None
     }
 }

@@ -49,6 +49,13 @@ Automatic backup (opt-in): in the web interface **System → Backup → Enable**
 The background `men drain` (which the hooks start themselves) makes an incremental backup to the same destination when the last one is older than 24 h and there are
 new events; if the destination is unavailable (e.g. the disk is not attached), it tries again next time and shows this in the interface.
 
+Rotation of the database snapshots in an automatic-backup destination: the newest one, the newest per day for 7 days and the
+newest per week for 4 weeks are kept (objects are content-addressed and shared, so they are not rotated). The web interface and
+`men status` turn red only when the last backup is more than **48 h** late, or when the automatic backup failed.
+
+Before every schema migration MEN copies the database to `<store>/backups/pre-migration/men-v<old>-to-v<new>-<ms>.db`
+(the newest 3 are kept; `MEN_NO_PREMIGRATION_COPY=1` turns it off, e.g. for tests).
+
 Restore works only into an **empty** installation and verifies the hash of every object. A damaged object in the source is not copied (it is reported).
 
 ## Deletion (`men forget`)
@@ -107,6 +114,12 @@ modifies the SQLite file directly, cannot be prevented from within MEN itself.
 | `DEGRADED` in status | neither the database nor the spool accepted the event (e.g. disk full) | free up space; the event was lost and this was reported |
 | `lag_events > 0` | received but not yet searchable | `men drain` |
 | scan `running` | the initial scan was interrupted | the next `men snapshot` continues the same snapshot |
+| a hook feels slow | | `MEN_TIMING=1` prints the phases of one hook run to stderr (store open, task, durable append, recall) |
+| consolidation kept nothing | | `MEN_DEBUG_LLM=1 men consolidate --session <id> --final` writes prompt + answer to `<store>/tmp/`; `MEN_LLM_REPLAY=<that file>` applies it again without a new call; the JSON result lists `rejected` records with the reason |
+
+Claude can ask for a deletion with `men_forget_request` (a memory, an exact text, or a path). Nothing is deleted: the
+request shows up on the Overview as **Claude asks to forget**, with **Forget** (carried out like `men forget`, tombstone
+included) and **Keep** (a kept text request has its text erased from the request itself).
 
 ## MEN Hub
 
@@ -171,3 +184,8 @@ idempotently by stable id; the same entity met on two machines is merged by type
 macOS: `MEN_DURABILITY=full` (default) uses `F_FULLFSYNC` for commits and objects. `MEN_DURABILITY=fast`
 keeps `synchronous=FULL` (fsync), but without flushing the disk cache — faster, at the risk of losing the most recent writes on
 power loss. Measured in [BENCHMARKS.md](BENCHMARKS.md).
+
+Per prompt there is one full flush: the prompt event. The task binding just before it and the delivery notes just after it
+commit with `synchronous=NORMAL`; in WAL mode the event's full commit makes the earlier frames durable too, and a lost
+delivery note only means an item is shown once more. Short-lived processes do not checkpoint the WAL on exit
+(`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`); SQLite checkpoints automatically every ~4 MB of WAL.

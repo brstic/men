@@ -1141,7 +1141,8 @@ fn render_status(v: &Value) -> String {
         match v["last_backup"].as_object() {
             None => "NEVER (men backup <destination on another disk>)".to_string(),
             Some(b) => format!(
-                "{} → {} (covers through #{}; {} later events are not backed up)",
+                "{}{} → {} (covers through #{}; {} later events are not backed up)",
+                if b["at"].as_str().and_then(crate::util::parse_iso).map(|t| crate::util::now_ms() - t > 48 * 3_600_000).unwrap_or(false) { "LATE (> 48 h) — " } else { "" },
                 b["at"].as_str().and_then(crate::util::parse_iso).map(crate::util::local_minute).unwrap_or_default(),
                 b["dest"].as_str().unwrap_or(""),
                 b["covers_through_seq"],

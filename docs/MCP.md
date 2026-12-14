@@ -101,6 +101,18 @@ Search decisions, rules, attempts, events and code (path, symbol, string, hex, F
       "type": "string",
       "description": "ISO date/time or 'yesterday', 'last tuesday', '3d'"
     },
+    "when": {
+      "type": "string",
+      "description": "only events/memories from this period: 'last week', 'in November', 'last 3 days', 'Dec 10' (a period named in the query is applied automatically)"
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "hybrid",
+        "lexical"
+      ],
+      "description": "hybrid (default): words + meaning; lexical: words only"
+    },
     "budget": {
       "type": "integer",
       "minimum": 100,
@@ -157,8 +169,6 @@ Exact content by ID: event (E-…), memory (D-…/R-…/key.vN), task (T-…), c
 ```
 
 ### `men_remember` — MEN: remember
-
-> v2: `scope: "personal"` (about the user, applies in all projects; the model may use it), `valid_from` (when it became true in the world — bi-temporal: `created_ms` is when MEN learned it). A write carries `origin` (`mcp`, `cli`, `ui`, `auto:llm`).
 
 Record a decision, constraint, failure cause, attempt, preference or proposed rule. Call when the user corrects a request, when a decision is made, or when a failure cause is established. Rules (kind=instruction) are only a PROPOSAL until the user confirms them. To update an existing record, pass key + expected_version.
 
@@ -420,6 +430,42 @@ Changes to code, decisions and test status between two checkpoints/snapshots (C-
     },
     "to": {
       "type": "string"
+    }
+  }
+}
+```
+
+### `men_forget_request` — MEN: ask the user to forget something
+
+Propose a permanent deletion (a wrong or sensitive memory, a leaked secret, a file path that should never have been recorded). Nothing is deleted now: the user approves or rejects it in MEN (it shows up as 'Claude asks to forget'). Use when the user asks to forget something or you notice sensitive data in memory.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "what",
+    "target",
+    "reason"
+  ],
+  "properties": {
+    "what": {
+      "type": "string",
+      "enum": [
+        "memory",
+        "text",
+        "path"
+      ],
+      "description": "memory: a memory id or key (D-…, F-…); text: every occurrence of this exact text; path: a file path in this project"
+    },
+    "target": {
+      "type": "string",
+      "minLength": 2
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 3,
+      "description": "one sentence for the user"
     }
   }
 }

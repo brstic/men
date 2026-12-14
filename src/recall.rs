@@ -4,7 +4,9 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
+use regex::Regex;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::ident::Ident;
 use crate::knowledge::{MEM_COLS, mem_from_row};
@@ -12,7 +14,7 @@ use crate::objects;
 use crate::store::Store;
 use crate::util::{date_of, est_tokens, iso, now_ms, one_line, trunc};
 
-pub const LEXICON_VERSION: i64 = 2;
+pub const LEXICON_VERSION: i64 = 3;
 
 /// Results scoring below this are weak partial matches; the evaluation treats a page without any
 /// result at or above it as "nothing relevant found".
@@ -175,6 +177,40 @@ const LEXICON: &[(&str, &[&str])] = &[
     ("pakuj", &["pack", "package", "bundle"]),
     ("pakov", &["pack", "package", "bundle"]),
     ("privremen", &["temp", "temporary", "tmp"]),
+    // v3: product/ops vocabulary, people and approval, time and limits
+    ("firmver", &["firmware", "fw"]),
+    ("maksimal", &["maximum", "max", "largest"]),
+    ("najveć", &["maximum", "max", "largest", "biggest"]),
+    ("minimal", &["minimum", "min", "smallest"]),
+    ("najmanj", &["minimum", "min", "smallest"]),
+    ("jezik", &["language", "lang", "locale"]),
+    ("dobavljač", &["supplier", "vendor"]),
+    ("održav", &["maintain", "maintainer", "maintains", "owner"]),
+    ("zadužen", &["responsible", "owner", "maintains", "charge"]),
+    ("odobr", &["approve", "approval", "review"]),
+    ("ploč", &["board", "pcb"]),
+    ("neaktiv", &["inactive", "idle"]),
+    ("prenos", &["transfer"]),
+    ("izmen", &["change", "modify", "edit"]),
+    ("klup", &["bench", "rig"]),
+    ("izrad", &["manufacture", "manufacturing", "production", "build"]),
+    ("proizvod", &["product", "production"]),
+    ("produkcij", &["production", "prod"]),
+    ("prodavnic", &["shop", "store"]),
+    ("računar", &["computer", "laptop", "machine"]),
+    ("lapto", &["laptop", "notebook", "computer"]),
+    ("objav", &["release", "publish", "deploy"]),
+    ("postavlj", &["deploy", "setup", "install"]),
+    ("instalir", &["install"]),
+    ("paket", &["package", "packages"]),
+    ("urednik", &["editor"]),
+    ("odgovar", &["reply", "answer", "respond"]),
+    ("kratk", &["short", "brief"]),
+    ("formatir", &["format", "formatted"]),
+    ("numeris", &["number", "numbering", "numbered"]),
+    ("numeriš", &["number", "numbering", "numbered"]),
+    ("dvaput", &["twice"]),
+    ("dva put", &["twice"]),
     ("rešil", &[]),
     ("reši", &[]),
 ];
@@ -376,6 +412,15 @@ pub fn terms(q: &str) -> Terms {
                 g.prefix.push(st);
             }
             let singular = f.strip_suffix('s').unwrap_or(f);
+            // English inflection for the reverse direction: signed → sign, prices → price, numbering → number
+            let mut forms: Vec<String> = vec![f.to_string(), singular.to_string()];
+            for (suf, add) in [("es", ""), ("ed", ""), ("ed", "e"), ("d", ""), ("ing", ""), ("ing", "e"), ("ies", "y"), ("ied", "y"), ("er", ""), ("ers", "")] {
+                if let Some(b) = f.strip_suffix(suf) {
+                    if b.chars().count() >= 3 {
+                        forms.push(format!("{b}{add}"));
+                    }
+                }
+            }
             for (lstem, ex) in LEXICON {
                 if lstem.contains(' ') {
                     continue;
@@ -387,7 +432,7 @@ pub fn terms(q: &str) -> Terms {
                             g.exact.push(e.to_string());
                         }
                     }
-                } else if fs.len() >= 3 && ex.iter().any(|e| *e == f.as_str() || *e == singular) && !g.prefix.contains(&fs) {
+                } else if fs.len() >= 3 && ex.iter().any(|e| forms.iter().any(|x| x == e)) && !g.prefix.contains(&fs) {
                     // reverse direction: English query word → Serbian stem (memories are often written in Serbian)
                     g.prefix.push(fs);
                 }
@@ -655,6 +700,7 @@ pub struct Hit {
     pub text: String,
 }
 
+#[derive(Clone, Copy)]
 pub struct RecallArgs<'a> {
     pub query: &'a str,
     pub kind: Option<&'a str>, // code | symbol | memory | event | all
@@ -737,9 +783,12 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
     let mut sem: HashMap<String, f32> = HashMap::new();
     let mut sem_cands: Vec<(String, String, f32)> = vec![];
     let mut semantic_state = "off";
+    // one query vector for both passes (with the resident encoder each call is a socket round trip)
+    let mut qvec: Option<Option<Vec<f32>>> = None;
+    let mut qv_of = |q: &str| -> Option<Vec<f32>> { qvec.get_or_insert_with(|| crate::embed::query_vec(&st.home, q, crate::embed::mode())).clone() };
     if !a.lexical_only && (want("memory") || want("event")) {
         semantic_state = "unavailable";
-        if let Some(qv) = crate::embed::query_vec(&st.home, a.query, crate::embed::mode()) {
+        if let Some(qv) = qv_of(a.query) {
             semantic_state = "on";
             let kinds: Vec<&str> = [("memory:", want("memory")), ("event:", want("event"))].iter().filter(|x| x.1).map(|x| x.0).collect();
             sem_cands = crate::embed::nearest(st, &qv, &projects, &kinds, 40).unwrap_or_default();
@@ -751,7 +800,7 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
     // semantic code: symbols of the current code whose name/doc/body is close in meaning
     let mut sem_syms: Vec<(String, f32)> = vec![];
     if !a.lexical_only && as_of.is_none() && (want("symbol") || want("code")) {
-        if let Some(qv) = crate::embed::query_vec(&st.home, a.query, crate::embed::mode()) {
+        if let Some(qv) = qv_of(a.query) {
             sem_syms = crate::embed::nearest(st, &qv, &projects, &["symbol"], 12).unwrap_or_default().into_iter().map(|(r, _, c)| (r, c)).collect();
             if semantic_state != "on" {
                 semantic_state = "on";
@@ -1293,6 +1342,24 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
     }
     // Intent- and coverage-aware re-ranking over all sources.
     let side_intent = matches!(it, Intent::Why | Intent::Tried | Intent::May);
+    // a question about the user themself ("my editor", "what laptop does the user have", "koji je moj mejl")
+    let personal_intent = {
+        static P: OnceLock<Regex> = OnceLock::new();
+        P.get_or_init(|| Regex::new(r"(?i)(?:^|\W)(?:i|i'm|my|me|mine|myself|the user|user's|moj|moja|moje|mog|mom|mene|meni|mi|ja|korisnik\w*)(?:\W|$)|\b\w{3,}(?:im|am)\b\s*\??$").unwrap())
+            .is_match(a.query)
+    };
+    let personal_ids: std::collections::HashSet<String> = if personal_intent {
+        let ids: Vec<&str> = hits.iter().filter(|h| h.kind.starts_with("memory")).map(|h| h.id.as_str()).collect();
+        let mut out = std::collections::HashSet::new();
+        for i in ids {
+            if st.conn.query_row("SELECT scope='personal' FROM memories WHERE id=?", [i], |r| r.get::<_, bool>(0)).unwrap_or(false) {
+                out.insert(i.to_string());
+            }
+        }
+        out
+    } else {
+        Default::default()
+    };
     for h in hits.iter_mut() {
         let hay = Hay::new(&h.text);
         let lex_cov = coverage(&tm.groups, &hay);
@@ -1300,6 +1367,9 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
         let scov = sem.get(&h.id).map(|c| crate::embed::sem_cov(*c)).unwrap_or(0.0);
         let cov = lex_cov.max(0.85 * scov);
         let mut s = h.score + if h.kind.starts_with("symbol") { 0.0 } else { 2.0 * scov };
+        if personal_ids.contains(&h.id) {
+            s += 2.5;
+        }
         if scov > 0.0 && lex_cov < 0.5 {
             h.reason = format!("{} · semantically close ({:.2})", h.reason, sem.get(&h.id).copied().unwrap_or(0.0));
         }
@@ -1517,4 +1587,79 @@ fn why_block(st: &Store, id: &Ident, tm: &Terms, proj: &str) -> Result<Value> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({"symbol": qual, "path": path, "current_object": &cur_obj[..12], "decisions": decisions, "tests": tests,
         "note": if decisions.is_empty() { Some("no recorded decision; reason unknown") } else { None }}))
+}
+
+/// Time filter for recall results (F5.4): keep events and memories dated inside [from, to); code and
+/// symbols are timeless here. Used for an explicit `when`, and for a period named in the question
+/// itself ("what did we say last week about the cables").
+pub fn filter_range(v: &mut Value, from: i64, to: i64, limit: usize) -> usize {
+    let Some(arr) = v.get_mut("results").and_then(|r| r.as_array_mut()) else { return 0 };
+    let before = arr.len();
+    arr.retain(|h| {
+        let k = h["kind"].as_str().unwrap_or("");
+        if !(k.starts_with("memory") || k.starts_with("event")) {
+            return false;
+        }
+        let d = h["date"].as_str().unwrap_or("");
+        match crate::util::parse_iso(&d.replace(' ', "T")).or_else(|| crate::util::parse_iso(d.get(..10).unwrap_or(""))) {
+            Some(t) => t >= from - 86_400_000 / 2 && t < to,
+            None => false,
+        }
+    });
+    arr.truncate(limit);
+    let removed = before - arr.len();
+    v["time_filter"] = json!({"from": crate::util::iso(from), "to": crate::util::iso(to)});
+    removed
+}
+
+/// A period named in the question (a week or longer: "last week", "in November", "last 10 days").
+pub fn period_in_query(q: &str, now: i64) -> Option<(i64, i64)> {
+    let l = q.to_lowercase();
+    let named = ["last week", "this week", "last month", "this month", "prošle nedelje", "prosle nedelje", "ove nedelje", "prošlog meseca", "proslog meseca", "ovog meseca", "last ", "poslednj", " in ", " u "];
+    if !named.iter().any(|w| l.contains(w)) {
+        return None;
+    }
+    let (a, b) = crate::context::range_of(q, now)?;
+    if b - a >= 2 * 86_400_000 && b - a <= 400 * 86_400_000 { Some((a, b)) } else { None }
+}
+
+/// Recall restricted to a period. When the question names only the period ("what did we try in the last
+/// 9 days"), there are no topic words to match: list what was recorded in that window instead, the kinds
+/// the question asks about first.
+pub fn recall_in_period(st: &Store, id: &Ident, a: &RecallArgs, from: i64, to: i64) -> Result<Value> {
+    let limit = a.limit;
+    let mut v = recall(st, id, &RecallArgs { limit: 50, ..*a })?;
+    filter_range(&mut v, from, to, limit);
+    if v["results"].as_array().map(|r| !r.is_empty()).unwrap_or(false) {
+        return Ok(v);
+    }
+    let l = fold(a.query);
+    let kinds: &[&str] = if ["try", "tried", "prob", "pokus", "attempt"].iter().any(|w| l.contains(w)) {
+        &["attempt", "failure_cause"]
+    } else if ["fail", "wrong", "broke", "bug", "pal", "puk", "naopak", "greš", "gres"].iter().any(|w| l.contains(w)) {
+        &["failure_cause", "attempt"]
+    } else if ["decid", "odluc", "odluč", "chose", "izabr"].iter().any(|w| l.contains(w)) {
+        &["decision", "constraint"]
+    } else {
+        &["decision", "constraint", "failure_cause", "attempt", "fact", "procedure", "preference"]
+    };
+    let projects = projects_in_scope(st, id, a.scope);
+    let ph = projects.iter().map(|p| format!("'{}'", p.replace('\'', ""))).collect::<Vec<_>>().join(",");
+    let kl = kinds.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT id, kind, title, created_ms, provenance FROM memories WHERE kind IN ({kl}) AND status='active' AND tombstoned=0 AND created_ms>=?1 AND created_ms<?2
+         AND (project_id IS NULL{}) ORDER BY created_ms DESC LIMIT ?3",
+        if ph.is_empty() { String::new() } else { format!(" OR project_id IN ({ph})") }
+    );
+    let mut q = st.conn.prepare(&sql)?;
+    let rows: Vec<Value> = q
+        .query_map(params![from, to, limit as i64], |r| {
+            Ok(json!({"id": r.get::<_, String>(0)?, "kind": format!("memory:{}", r.get::<_, String>(1)?), "title": r.get::<_, String>(2)?, "snippet": "",
+                "date": date_of(r.get(3)?), "freshness": "active", "provenance": r.get::<_, String>(4)?, "reason": "recorded in the period the question names", "score": 5.0}))
+        })?
+        .flatten()
+        .collect();
+    v["results"] = json!(rows);
+    v["note"] = json!("the question names only a period: everything recorded in it, newest first");
+    Ok(v)
 }

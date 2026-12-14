@@ -252,7 +252,7 @@ pub fn sem_cov(cos: f32) -> f64 {
 // ---------- what gets a vector ----------
 
 /// Event kinds whose text is worth a vector (what the user asked, what Claude concluded, checkpoints).
-pub const EVENT_KINDS: &[&str] = &["user_prompt", "assistant_message", "checkpoint"];
+pub const EVENT_KINDS: &[&str] = &["user_prompt", "assistant_message", "checkpoint", "commit", "release", "deploy"];
 
 fn event_text(kind: &str, summary: &str) -> Option<String> {
     let s = summary.trim();
@@ -314,7 +314,7 @@ pub fn index_pending(st: &mut Store, mode: Mode, max: usize, budget_ms: i64) -> 
         if todo.len() < 64 {
             let mut s = st.conn.prepare_cached(
                 "SELECT e.id, e.project_id, e.kind, e.summary FROM events e LEFT JOIN vectors v ON v.ref=e.id
-                 WHERE e.kind IN ('user_prompt','assistant_message','checkpoint') AND e.tombstoned=0 AND (v.ref IS NULL OR v.model<>?1)
+                 WHERE e.kind IN ('user_prompt','assistant_message','checkpoint','commit','release','deploy') AND e.tombstoned=0 AND (v.ref IS NULL OR v.model<>?1)
                  ORDER BY e.seq DESC LIMIT 256",
             )?;
             let rows = s.query_map([&mid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
@@ -383,14 +383,22 @@ pub fn index_pending(st: &mut Store, mode: Mode, max: usize, budget_ms: i64) -> 
 pub fn nearest(st: &Store, q: &[f32], projects: &[String], kind_prefixes: &[&str], k: usize) -> Result<Vec<(String, String, f32)>> {
     let mut out: Vec<(String, String, f32)> = vec![];
     let ph = projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!("SELECT ref, kind, v FROM vectors WHERE length(v)>4 AND (project IS NULL{}) ", if projects.is_empty() { String::new() } else { format!(" OR project IN ({ph})") });
+    // kind prefixes as index ranges: only the rows asked for are read (symbols are ~90% of a big store)
+    let kinds = kind_prefixes.iter().map(|_| "(kind >= ? AND kind < ?)").collect::<Vec<_>>().join(" OR ");
+    let sql = format!(
+        "SELECT ref, kind, v FROM vectors WHERE (project IS NULL{}){} AND length(v)>4",
+        if projects.is_empty() { String::new() } else { format!(" OR project IN ({ph})") },
+        if kinds.is_empty() { String::new() } else { format!(" AND ({kinds})") }
+    );
     let mut s = st.conn.prepare_cached(&sql)?;
-    let args: Vec<&dyn rusqlite::ToSql> = projects.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+    let ends: Vec<String> = kind_prefixes.iter().map(|p| format!("{p}\u{10FFFF}")).collect();
+    let mut args: Vec<&dyn rusqlite::ToSql> = projects.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+    for (p, e) in kind_prefixes.iter().zip(&ends) {
+        args.push(p as &dyn rusqlite::ToSql);
+        args.push(e as &dyn rusqlite::ToSql);
+    }
     let rows = s.query_map(args.as_slice(), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))?;
     for r in rows.flatten() {
-        if !kind_prefixes.is_empty() && !kind_prefixes.iter().any(|p| r.1.starts_with(p)) {
-            continue;
-        }
         let c = dot_q(q, &r.2);
         if c >= SEM_FLOOR {
             out.push((r.0, r.1, c));

@@ -227,9 +227,67 @@ pub fn run(action: &str, args: &[String]) -> Result<()> {
             }
             println!("{counts:#?}");
         }
-        _ => bail!("men bench gen|run|ack|classify"),
+        "hooks" => {
+            // whole hook processes on an existing store, with the resident encoder (search by meaning) and without
+            let home = PathBuf::from(args.first().context("men bench hooks <home> <repo> [reps]")?);
+            let repo = PathBuf::from(args.get(1).context("repo dir")?);
+            let reps: usize = args.get(2).and_then(|x| x.parse().ok()).unwrap_or(60);
+            println!("{}", serde_json::to_string_pretty(&hooks_bench(&home, &repo, reps)?)?);
+        }
+        _ => bail!("men bench gen|run|ack|classify|hooks"),
     }
     Ok(())
+}
+
+const PROMPTS: &[&str] = &[
+    "why did we switch the firmware signing", "gde se proverava potpis firmvera", "fix the cart total when the cart is empty",
+    "zašto je timeout za upload 30 sekundi", "add a retry to the e-mail queue", "what did we try for USB receive",
+    "kako se računa broj fakture", "the upload fails at 87%, look at it", "gde je kružni bafer", "refresh the auth token earlier",
+    "continue where we left off", "run the tests and tell me what fails",
+];
+
+fn hooks_bench(home: &Path, repo: &Path, reps: usize) -> Result<Value> {
+    if !crate::embed::installed(home) {
+        bail!("no model for {}: men vectors install", home.display());
+    }
+    let sock = crate::embed::sock_path(home);
+    let measure = |label: &str| -> Result<Value> {
+        let mut prompt = vec![];
+        let mut post = vec![];
+        let mut start = vec![];
+        for i in 0..reps {
+            let sid = format!("hb-{label}-{}", i / 10);
+            let p = json!({"session_id": sid, "hook_event_name": "UserPromptSubmit", "cwd": repo, "prompt": PROMPTS[i % PROMPTS.len()]});
+            prompt.push(run_timed(home, repo, &["hook", "UserPromptSubmit"], &p.to_string())?.0);
+            let p = json!({"session_id": sid, "hook_event_name": "PostToolUse", "cwd": repo, "tool_name": "Bash", "tool_use_id": format!("hb-{label}-{i}"),
+                "tool_input": {"command": "git status --short"}, "tool_response": {"stdout": "", "stderr": "", "interrupted": false}});
+            post.push(run_timed(home, repo, &["hook", "PostToolUse"], &p.to_string())?.0);
+            if i % 6 == 0 {
+                let p = json!({"session_id": format!("hb-{label}-s{i}"), "hook_event_name": "SessionStart", "cwd": repo, "source": "startup"});
+                start.push(run_timed(home, repo, &["hook", "SessionStart"], &p.to_string())?.0);
+            }
+        }
+        Ok(json!({"user_prompt_submit_ms": stats(prompt), "post_tool_use_bash_ms": stats(post), "session_start_ms": stats(start)}))
+    };
+    let lexical = measure("lex")?;
+    // the resident encoder lives in the UI server; start one on a free port for this store
+    let port = 30_000 + (now_ms() % 20_000) as u16;
+    let mut ui = Command::new(men()).args(["ui", "--port", &port.to_string()]).current_dir(repo).env("MEN_HOME", home).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let t0 = Instant::now();
+    let mut ready = false;
+    while t0.elapsed().as_secs() < 60 {
+        if sock.exists() && crate::embed::encode(home, &["warm up".to_string()], crate::embed::Mode::Remote).is_some() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let model_ready_ms = t0.elapsed().as_millis();
+    let semantic = if ready { measure("sem") } else { Ok(json!({"error": "resident encoder did not start"})) };
+    let _ = ui.kill();
+    let _ = ui.wait();
+    Ok(json!({"store": home, "reps": reps, "environment": env_info(home.parent().unwrap_or(home)),
+        "lexical_only": lexical, "with_resident_encoder": semantic?, "encoder_ready_after_ms": model_ready_ms, "target": "UserPromptSubmit p95 <= 35 ms"}))
 }
 
 fn ack_bench(home: &Path, n: usize) -> Result<Value> {
@@ -425,8 +483,29 @@ fn bench_run(corpus: &Path, home: &Path, reps: usize, mode: &str) -> Result<Valu
 // ---------------- quality evaluation ----------------
 
 pub fn eval(action: &str, args: &[String], _cwd: &Option<PathBuf>) -> Result<()> {
+    if action == "capture" {
+        let llm = args.iter().any(|a| a == "--llm");
+        let args: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
+        let ds: Value = serde_json::from_str(&fs::read_to_string(args.first().context("men eval capture <fixture.json> [workdir] [--llm]")?)?)?;
+        let work = PathBuf::from(args.get(1).cloned().unwrap_or_else(|| format!("/Volumes/WORK/MEN/bench/capture-{}", now_ms())));
+        println!("{}", serde_json::to_string_pretty(&capture_run(&ds, &work, llm)?)?);
+        return Ok(());
+    }
+    if action == "real" {
+        // F8.3: questions made from your own memories, asked against a copy of your store. The report
+        // stays on disk (it quotes your data): never commit it.
+        let n: usize = args.iter().find(|a| !a.starts_with("--")).and_then(|x| x.parse().ok()).unwrap_or(150);
+        let lexical = args.iter().any(|a| a == "--lexical");
+        let v = real_eval(n, lexical)?;
+        let out = PathBuf::from(format!("/Volumes/WORK/MEN/bench/eval-real-{}.json", now_ms()));
+        fs::write(&out, serde_json::to_string_pretty(&v)?)?;
+        let mut summary = v.clone();
+        summary.as_object_mut().map(|o| o.remove("misses"));
+        println!("{}", serde_json::to_string_pretty(&json!({"summary": summary, "report": out}))?);
+        return Ok(());
+    }
     if action != "run" {
-        bail!("men eval run <dataset.json> [workdir]");
+        bail!("men eval run <dataset.json> [workdir] | men eval capture <fixture.json> [workdir] [--llm] | men eval real [n] [--lexical]");
     }
     let lexical = args.iter().any(|a| a == "--lexical");
     let args: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
@@ -515,6 +594,10 @@ fn eval_run(ds: &Value, work: &Path, lexical: bool) -> Result<Value> {
         let at = base - m["days_ago"].as_i64().unwrap_or(0) * day;
         let cwd = if m["worktree"] == "other" { &other } else { &repo };
         let mut a: Vec<String> = vec!["remember".into(), m["kind"].as_str().unwrap().into(), m["text"].as_str().unwrap().into()];
+        if let Some(sc) = m["scope"].as_str() {
+            a.push("--scope".into());
+            a.push(sc.into());
+        }
         if let Some(r) = m["rationale"].as_str() {
             a.push("--rationale".into());
             a.push(r.into());
@@ -586,7 +669,13 @@ fn eval_run(ds: &Value, work: &Path, lexical: bool) -> Result<Value> {
         let kind = q["kind"].as_str().unwrap_or("other").to_string();
         let as_of = q["as_of_days_ago"].as_i64().map(|d| base - d * day + day / 2);
         let t = Instant::now();
-        let v = crate::recall::recall(&st, &id, &crate::recall::RecallArgs { query, kind: q["type"].as_str(), scope: "project", as_of, budget: 1200, cursor: 0, limit: 5, lexical_only: !semantic })?;
+        // a period named in the question narrows the results exactly as men_recall does
+        let period = crate::recall::period_in_query(query, now_ms());
+        let ra = crate::recall::RecallArgs { query, kind: q["type"].as_str(), scope: "project", as_of, budget: 1200, cursor: 0, limit: 5, lexical_only: !semantic };
+        let v = match period {
+            Some((a, b)) => crate::recall::recall_in_period(&st, &id, &ra, a, b)?,
+            None => crate::recall::recall(&st, &id, &ra)?,
+        };
         lat.push(t.elapsed().as_secs_f64() * 1000.0);
         let res = v["results"].as_array().cloned().unwrap_or_default();
         let hay = |r: &Value| format!("{} {} {} {}", r["title"].as_str().unwrap_or(""), r["snippet"].as_str().unwrap_or(""), r["path"].as_str().unwrap_or(""), r["id"].as_str().unwrap_or(""));
@@ -756,4 +845,181 @@ fn bench_queries(corpus: &Path, home: &Path, _reps: usize) -> Result<Value> {
     }
     Ok(json!({"mode": "reuse", "exact_symbol_lookup_in_process_ms": stats(exact), "first_result_accuracy": format!("{first_hit}/{n}"),
         "lexical_recall_top10_in_process_ms": stats(lex), "last_ms_per_query": per_q, "hook_post_tool_use_write_ms": stats(hook)}))
+}
+
+/// F8.2 automatic memory: replay a session's user messages through the real hooks, then count how many
+/// known facts ended up in memory by themselves (deterministic extraction; with `--llm` also after the
+/// conversation consolidation) and check that no secret was stored anywhere in the database.
+fn capture_run(ds: &Value, work: &Path, llm: bool) -> Result<Value> {
+    if work.exists() {
+        fs::remove_dir_all(work)?;
+    }
+    let home = work.join("home");
+    let repo = work.join("repo");
+    fs::create_dir_all(&repo)?;
+    fs::write(repo.join("README.md"), "# export\n")?;
+    for a in [&["init", "-q", "-b", "main"][..], &["add", "."], &["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "init"]] {
+        Command::new("git").args(a).current_dir(&repo).output()?;
+    }
+    sh(&home, &repo, &["init"], "", None)?;
+    let sid = "capture";
+    sh(&home, &repo, &["hook", "SessionStart"], &json!({"session_id": sid, "hook_event_name": "SessionStart", "cwd": repo, "source": "startup"}).to_string(), None)?;
+    for (i, p) in ds["prompts"].as_array().cloned().unwrap_or_default().iter().enumerate() {
+        let inp = json!({"session_id": sid, "hook_event_name": "UserPromptSubmit", "cwd": repo, "prompt": p, "prompt_id": format!("p{i}")});
+        sh(&home, &repo, &["hook", "UserPromptSubmit"], &inp.to_string(), None)?;
+    }
+    let st = crate::store::Store::open_at(&home, 5000)?;
+    let stored = |st: &crate::store::Store| -> Vec<(String, String, String)> {
+        st.conn
+            .prepare("SELECT title||' '||body||' '||COALESCE(rationale,''), origin, kind FROM memories WHERE tombstoned=0 AND status IN ('active','proposed')")
+            .and_then(|mut q| q.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get(2)?))).map(|r| r.flatten().collect()))
+            .unwrap_or_default()
+    };
+    let facts = ds["facts"].as_array().cloned().unwrap_or_default();
+    let score = |mems: &[(String, String, String)]| -> (usize, Vec<Value>) {
+        let mut hit = 0;
+        let mut rows = vec![];
+        for f in &facts {
+            let t = f["text"].as_str().unwrap_or("");
+            let by = mems.iter().find(|m| m.0.to_lowercase().contains(&t.to_lowercase())).map(|m| format!("{} ({})", m.1, m.2));
+            if by.is_some() {
+                hit += 1;
+            }
+            rows.push(json!({"fact": t, "form": f["form"], "captured_by": by}));
+        }
+        (hit, rows)
+    };
+    let det = stored(&st);
+    let (det_hit, det_rows) = score(&det);
+    let mut out = json!({"fixture_version": ds["version"], "prompts": ds["prompts"].as_array().map(|a| a.len()), "facts": facts.len(),
+        "deterministic": {"captured": format!("{det_hit}/{}", facts.len()), "share": (det_hit as f64 / facts.len().max(1) as f64 * 100.0).round(), "memories": det.len(), "rows": det_rows}});
+    drop(st);
+    if llm {
+        let t = Instant::now();
+        let (_, o, _) = run_timed(&home, &repo, &["consolidate", "--session", sid, "--final", "--json"], "")?;
+        let st = crate::store::Store::open_at(&home, 5000)?;
+        let all = stored(&st);
+        let (hit, rows) = score(&all);
+        out["with_llm"] = json!({"captured": format!("{hit}/{}", facts.len()), "share": (hit as f64 / facts.len().max(1) as f64 * 100.0).round(), "memories": all.len(),
+            "seconds": t.elapsed().as_secs(), "consolidate": serde_json::from_str::<Value>(&o).unwrap_or(json!(o.trim())), "rows": rows});
+    }
+    // secrets: search every text column of every table
+    let st = crate::store::Store::open_at(&home, 5000)?;
+    let mut leaks = vec![];
+    let tables: Vec<String> = st.conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_data' AND name NOT LIKE '%_idx' AND name NOT LIKE '%_docsize' AND name NOT LIKE '%_config' AND name NOT LIKE '%_content'")?.query_map([], |r| r.get(0))?.flatten().collect();
+    for sec in ds["secrets"].as_array().cloned().unwrap_or_default() {
+        let sec = sec.as_str().unwrap_or("");
+        for t in &tables {
+            let cols: Vec<String> = st.conn.prepare(&format!("SELECT name FROM pragma_table_info('{t}')"))?.query_map([], |r| r.get(0))?.flatten().collect();
+            for c in cols {
+                let n: i64 = st.conn.query_row(&format!("SELECT COUNT(*) FROM \"{t}\" WHERE CAST(\"{c}\" AS TEXT) LIKE '%'||?||'%'"), [sec], |r| r.get(0)).unwrap_or(0);
+                if n > 0 {
+                    leaks.push(json!({"secret": format!("{}…", &sec[..6.min(sec.len())]), "table": t, "column": c, "rows": n}));
+                }
+            }
+        }
+        // the object store (file snapshots) and the spool
+        for dir in ["objects", "spool"] {
+            for e in walkdir_files(&home.join(dir)) {
+                if fs::read(&e).map(|b| String::from_utf8_lossy(&b).contains(sec)).unwrap_or(false) {
+                    leaks.push(json!({"secret": format!("{}…", &sec[..6.min(sec.len())]), "file": e.strip_prefix(&home).unwrap_or(&e).display().to_string()}));
+                }
+            }
+        }
+    }
+    out["secrets_stored"] = json!(leaks);
+    Ok(out)
+}
+
+fn walkdir_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let Ok(rd) = fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walkdir_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Questions from real memories: the 3–5 most specific words of a memory's title, in a different order and
+/// without the filler, must find that memory (or its current version) in the top 5 of its project.
+fn real_eval(n: usize, lexical: bool) -> Result<Value> {
+    let live = crate::store::Store::open(5000)?;
+    let work = PathBuf::from(format!("/Volumes/WORK/MEN/bench/eval-real-home-{}", now_ms()));
+    fs::create_dir_all(&work)?;
+    {
+        let mut dst = rusqlite::Connection::open(work.join("men.db"))?;
+        let b = rusqlite::backup::Backup::new(&live.conn, &mut dst)?;
+        b.run_to_completion(1000, std::time::Duration::from_millis(0), None)?;
+    }
+    drop(live); // the copy finds the installation's model through the home pointer
+    let mut st = crate::store::Store::open_at(&work, 5000)?;
+    let semantic = !lexical && crate::embed::installed(&work);
+    if semantic {
+        crate::embed::set_mode(crate::embed::Mode::Local);
+    }
+    // a spread sample: newest first within each kind
+    let mut q = st.conn.prepare(
+        "SELECT m.id, m.key, m.title, m.kind, m.project_id, (SELECT w.id FROM worktrees w WHERE w.project_id=m.project_id ORDER BY w.last_seen DESC LIMIT 1)
+         FROM memories m WHERE m.status='active' AND m.tombstoned=0 AND m.project_id IS NOT NULL AND length(m.title) >= 25
+         ORDER BY (abs(random()) % 1000) LIMIT ?",
+    )?;
+    let rows: Vec<(String, String, String, String, String, Option<String>)> =
+        q.query_map([n as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.flatten().collect();
+    drop(q);
+    let stop: std::collections::HashSet<&str> = ["the", "and", "for", "with", "from", "that", "this", "when", "into", "koji", "koja", "koje", "kada", "nije", "jeste", "samo", "preko", "posle", "zbog", "treba", "mora", "nema", "will", "must", "should", "uses", "used", "have", "has", "was", "were", "are", "its"].into_iter().collect();
+    let (mut at1, mut at5, mut asked) = (0, 0, 0);
+    let mut lat = vec![];
+    let mut misses = vec![];
+    let mut per_kind: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+    for (mid, key, title, kind, _proj, wt) in rows {
+        let Some(wt) = wt else { continue };
+        let Some(id) = crate::ident::ident_for_worktree(&st, &wt) else { continue };
+        let mut words: Vec<String> = title
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '-'))
+            .map(|w| w.trim_matches(|c: char| c == '.' || c == '-').to_string())
+            .filter(|w| w.chars().count() >= 4 && !stop.contains(w.to_lowercase().as_str()))
+            .collect();
+        words.dedup();
+        if words.len() < 3 {
+            continue;
+        }
+        // the most specific words (longest), shuffled out of their original order
+        words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
+        words.truncate(4);
+        words.reverse();
+        let query = words.join(" ");
+        asked += 1;
+        let t = Instant::now();
+        let v = crate::recall::recall(&st, &id, &crate::recall::RecallArgs { query: &query, kind: Some("memory"), scope: "project", as_of: None, budget: 1500, cursor: 0, limit: 5, lexical_only: !semantic })?;
+        lat.push(t.elapsed().as_secs_f64() * 1000.0);
+        let res = v["results"].as_array().cloned().unwrap_or_default();
+        let pos = res.iter().position(|r| {
+            let rid = r["id"].as_str().unwrap_or("");
+            rid == mid || rid.split(".v").next() == Some(key.as_str())
+        });
+        let e = per_kind.entry(kind.clone()).or_default();
+        e.0 += 1;
+        match pos {
+            Some(p) => {
+                at5 += 1;
+                e.1 += 1;
+                if p == 0 {
+                    at1 += 1;
+                }
+            }
+            None => misses.push(json!({"query": query, "expected": trunc(&title, 120), "got": res.iter().take(2).map(|r| trunc(r["title"].as_str().unwrap_or(""), 80)).collect::<Vec<_>>()})),
+        }
+    }
+    let _ = &mut st;
+    drop(st);
+    let _ = fs::remove_dir_all(&work);
+    Ok(json!({"private": "built from your own memories — keep on this disk, never commit", "mode": if semantic { "hybrid" } else { "lexical" }, "asked": asked,
+        "recall_at_1": format!("{at1}/{asked}"), "recall_at_5": format!("{at5}/{asked}"),
+        "per_kind_at5": per_kind.iter().map(|(k, (n, h))| (k.clone(), json!(format!("{h}/{n}")))).collect::<serde_json::Map<_, _>>(),
+        "latency_ms": stats(lat), "misses": misses}))
 }

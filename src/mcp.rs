@@ -41,6 +41,8 @@ pub fn tool_defs() -> Vec<Value> {
                 "type": {"type": "string", "enum": ["all", "code", "symbol", "memory", "event"]},
                 "scope": {"type": "string", "enum": ["worktree", "project", "shared"]},
                 "as_of": {"type": "string", "description": "ISO date/time or 'yesterday', 'last tuesday', '3d'"},
+                "when": {"type": "string", "description": "only events/memories from this period: 'last week', 'in November', 'last 3 days', 'Dec 10' (a period named in the query is applied automatically)"},
+                "mode": {"type": "string", "enum": ["hybrid", "lexical"], "description": "hybrid (default): words + meaning; lexical: words only"},
                 "budget": {"type": "integer", "minimum": 100, "maximum": 8000},
                 "cursor": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
@@ -91,6 +93,12 @@ pub fn tool_defs() -> Vec<Value> {
             "description": "Changes to code, decisions and test status between two checkpoints/snapshots (C-…, S-…, 'last', 'now').",
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["from"], "properties": {
                 "from": {"type": "string"}, "to": {"type": "string"}}}}),
+        json!({"name": "men_forget_request", "title": "MEN: ask the user to forget something",
+            "description": "Propose a permanent deletion (a wrong or sensitive memory, a leaked secret, a file path that should never have been recorded). Nothing is deleted now: the user approves or rejects it in MEN (it shows up as 'Claude asks to forget'). Use when the user asks to forget something or you notice sensitive data in memory.",
+            "inputSchema": {"type": "object", "additionalProperties": false, "required": ["what", "target", "reason"], "properties": {
+                "what": {"type": "string", "enum": ["memory", "text", "path"], "description": "memory: a memory id or key (D-…, F-…); text: every occurrence of this exact text; path: a file path in this project"},
+                "target": {"type": "string", "minLength": 2},
+                "reason": {"type": "string", "minLength": 3, "description": "one sentence for the user"}}}}),
     ]
 }
 
@@ -265,20 +273,25 @@ pub fn call_tool(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Value> {
             };
             let scope = s(args, "scope").unwrap_or("project".into());
             let kind = s(args, "type");
-            recall::recall(
-                &st,
-                &id,
-                &recall::RecallArgs {
-                    query: &q,
-                    kind: kind.as_deref(),
-                    scope: &scope,
-                    as_of,
-                    budget: args.get("budget").and_then(|x| x.as_u64()).unwrap_or(1200) as usize,
-                    cursor: args.get("cursor").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
-                    limit: args.get("limit").and_then(|x| x.as_u64()).unwrap_or(10) as usize,
-                    lexical_only: false,
-                },
-            )?
+            let range = match s(args, "when") {
+                Some(w) => Some(crate::context::range_of(&w, now_ms()).ok_or_else(|| anyhow!("INVALID_ARGUMENT: when '{w}'"))?),
+                None => recall::period_in_query(&q, now_ms()),
+            };
+            let ra = recall::RecallArgs {
+                query: &q,
+                kind: kind.as_deref(),
+                scope: &scope,
+                as_of,
+                budget: args.get("budget").and_then(|x| x.as_u64()).unwrap_or(1200) as usize,
+                cursor: args.get("cursor").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                limit: args.get("limit").and_then(|x| x.as_u64()).unwrap_or(10) as usize,
+                lexical_only: s(args, "mode").as_deref() == Some("lexical"),
+            };
+            let v = match range {
+                Some((a, b)) => recall::recall_in_period(&st, &id, &ra, a, b)?,
+                None => recall::recall(&st, &id, &ra)?,
+            };
+            v
         }
         "men_read" => read(&st, &id, &s(args, "id").unwrap_or_default(), args.get("max_bytes").and_then(|x| x.as_u64()).unwrap_or(20000) as usize, args.get("offset").and_then(|x| x.as_u64()).unwrap_or(0) as usize)?,
         "men_remember" => {
@@ -346,17 +359,21 @@ pub fn call_tool(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Value> {
             }
             v
         }
-        "men_entity" => match s(args, "name").filter(|n| !n.trim().is_empty()) {
-            Some(n) => match crate::entities::card(&st, &n)? {
-                Some(c) => c,
-                None => {
-                    // not a known name: closest entities by text
-                    let l = crate::entities::list(&st, None, Some(&n), 8)?;
-                    json!({"found": false, "name": n, "candidates": l})
-                }
-            },
-            None => json!({"entities": crate::entities::list(&st, s(args, "type").as_deref(), s(args, "query").as_deref(), args.get("limit").and_then(|x| x.as_u64()).unwrap_or(40) as usize)?}),
-        },
+        "men_entity" => {
+            // catch up on names recorded since the last scan (incremental, a no-op when nothing is new)
+            let _ = crate::entities::scan(&mut st, 2000);
+            match s(args, "name").filter(|n| !n.trim().is_empty()) {
+                Some(n) => match crate::entities::card(&st, &n)? {
+                    Some(c) => c,
+                    None => {
+                        // not a known name: closest entities by text
+                        let l = crate::entities::list(&st, None, Some(&n), 8)?;
+                        json!({"found": false, "name": n, "candidates": l})
+                    }
+                },
+                None => json!({"entities": crate::entities::list(&st, s(args, "type").as_deref(), s(args, "query").as_deref(), args.get("limit").and_then(|x| x.as_u64()).unwrap_or(40) as usize)?}),
+            }
+        }
         "men_profile" => {
             let lim = args.get("limit").and_then(|x| x.as_u64()).unwrap_or(60) as usize;
             json!({"personal": crate::context::profile(&st, lim)?, "project_brief": crate::context::brief(&st, &id.project_id, 30)?,
@@ -371,6 +388,37 @@ pub fn call_tool(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Value> {
             };
             let proj = if args.get("all_projects").and_then(|x| x.as_bool()).unwrap_or(false) { None } else { Some(id.project_id.as_str()) };
             crate::context::timeline(&st, proj, a, b, s(args, "text").as_deref(), args.get("limit").and_then(|x| x.as_u64()).unwrap_or(300) as usize)?
+        }
+        "men_forget_request" => {
+            let what = s(args, "what").unwrap_or_default();
+            let mut target = s(args, "target").unwrap_or_default();
+            let mut label = target.clone();
+            if what == "memory" {
+                let m: Option<(String, String)> = st
+                    .conn
+                    .query_row(
+                        "SELECT id, title FROM memories WHERE (id=?1 OR key=?1) AND (project_id=?2 OR project_id IS NULL) AND tombstoned=0 ORDER BY version DESC LIMIT 1",
+                        params![target, id.project_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let (mid, title) = m.ok_or_else(|| anyhow!("NOT_FOUND: no memory {target} in this project"))?;
+                target = mid;
+                label = trunc(&title, 120);
+            }
+            if what == "text" {
+                // the request itself must not become one more copy of a secret
+                label = format!("{}… ({} characters)", target.chars().take(4).collect::<String>(), target.chars().count());
+            }
+            let mut ev = NewEvent::new("forget_request", "mcp:men_forget_request", "model", crate::util::new_id("fr"));
+            ev.project_id = Some(id.project_id.clone());
+            ev.worktree_id = Some(id.worktree_id.clone());
+            ev.session_id = ctx.session.clone();
+            ev.summary = format!("Claude asks to forget {what}: {label}");
+            ev.payload = json!({"what": what, "target": target, "label": label, "reason": s(args, "reason").unwrap_or_default()});
+            let home = st.home.clone();
+            append_or_spool(&home, Some(&mut st), &mut ev);
+            json!({"status": "pending", "request": ev.id, "note": "Nothing was deleted. The user approves or rejects this in MEN (web UI → 'Claude asks to forget', or `men forget …` in their terminal)."})
         }
         "men_changes" => handoff::changes(&st, &id, &s(args, "from").unwrap_or("last".into()), &s(args, "to").unwrap_or("now".into()))?,
         _ => bail!("UNKNOWN_TOOL: {name}"),

@@ -1,0 +1,10 @@
+examples/live_global.sh — 2026-12-14, claude -p --model haiku, global integration (hooks + user MCP), clean environment
+project-a: personal preference "Always answer the user in Serbian (Latin script), briefly"
+project-b: fact "Marko Petrović (marko@flashworks-demo.com) maintains the CAN driver and approves changes to can_filter.c"
+project-c (new repo, never seen by MEN), asked in English: "What is Marko's e-mail and what does he maintain? Answer in one sentence."
+answer: Marko Petrović je na e-mail adresi marko@flashworks-demo.com i održava CAN drajver i odobrava izmene, prema zapisu u MEN memoriji (…)
+entity from project-b: OK · personal preference (Serbian) from project-a: OK
+
+Earlier runs on the way there failed and were fixed:
+ - entities were recognized only at the resident maintenance tick → now also in every drain and before men_entity;
+ - people were found only by their full name → a unique first name (Serbian cases included: Marka, Markov, Marku) now matches.

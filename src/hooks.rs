@@ -425,6 +425,7 @@ fn session_start(c: &mut Ctx) -> Result<(String, i32)> {
 }
 
 fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
+    crate::util::mark("user_prompt: begin (store open, ident resolved)");
     let id = c.id.clone().unwrap();
     let prompt = json_str(&c.inp, "prompt").unwrap_or_default();
     let sid = json_str(&c.inp, "session_id").unwrap_or_default();
@@ -490,8 +491,12 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
         } else {
             None
         };
+        let already = bound.is_some();
         match bound.or(related) {
-            Some(t) => {
+            // already bound to this session: the event append below refreshes the task (no extra commit)
+            Some(t) if already => Some(t),
+            // the binding commits without its own fsync: the prompt event's FULL commit right below makes it durable
+            Some(t) => st.relaxed(|st| {
                 if !sid.is_empty() {
                     let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     tx.execute(
@@ -501,9 +506,9 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
                     knowledge::bind_session_task(&tx, &sid, &t)?;
                     tx.commit()?;
                 }
-                Some(t)
-            }
-            None => {
+                Ok(Some(t))
+            })?,
+            None => st.relaxed(|st| {
                 let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 // a concurrent delivery of the same prompt (hook registered twice) may have created and
                 // bound a task since `bound` was read: join it instead of creating a second one
@@ -520,15 +525,17 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
                     knowledge::bind_session_task(&tx, &sid, &t)?;
                 }
                 tx.commit()?;
-                Some(t)
-            }
+                Ok(Some(t))
+            })?,
         }
     };
+    crate::util::mark("user_prompt: task bound");
     let mut ev = base_event("user_prompt", "hook:UserPromptSubmit", "user", idem, &id, &c.inp);
     ev.task_id = task_id.clone();
     ev.summary = trunc(&prompt, 4000);
     ev.payload = json!({"chars": prompt.len(), "continue": cont});
     let d = append_or_spool(&home, Some(st), &mut ev);
+    crate::util::mark("user_prompt: event appended");
     // A task named after a trivial first prompt ("does it work?") takes the first substantive request as its title.
     if let (Some(t), false) = (&task_id, crate::cmdclass::is_trivial_prompt(&prompt)) {
         let cur: Option<String> = st.conn.query_row("SELECT title FROM tasks WHERE id=?", [t], |r| r.get(0)).ok();
@@ -570,9 +577,51 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
         )?;
         extra.push_str(&format!("{SENTINEL} Recorded user rule {} (active).\n", r.key));
     }
+    // Deterministic extraction from the user's own words (F3): "remember that…", "always/never…" (a rule
+    // proposal), "my e-mail is…", "reply in English". Not while a Bash command runs (see above).
+    crate::util::mark("user_prompt: event appended, task and rules");
+    if !rule_cmd && !bash_running {
+        let mut noted = vec![];
+        for s in crate::extract::statements(&prompt) {
+            let rule = s.kind == "instruction";
+            let r = knowledge::remember(
+                st,
+                &id,
+                knowledge::RememberArgs {
+                    kind: s.kind.into(),
+                    title: crate::policy::redact(&s.text, "memory").0,
+                    scope: s.scope.into(),
+                    caller: if rule { "model".into() } else { "user".into() },
+                    idem_key: Some(format!("stmt:{}", &sha256_hex(s.text.to_lowercase().as_bytes())[..16])),
+                    sources: vec![ev.id.clone()],
+                    session_id: Some(sid.clone()),
+                    task_id: task_id.clone(),
+                    origin: Some("auto:rule".into()),
+                    ..Default::default()
+                },
+            );
+            if let Ok(r) = r {
+                if r.durability.contains("duplicate") {
+                    continue;
+                }
+                let _ = st.conn.execute("UPDATE memories SET reviewed=0 WHERE id=?", [&r.id]);
+                noted.push(if rule {
+                    format!("proposed rule {} “{}” (the user confirms with `men confirm {}`)", r.key, s.text, r.key)
+                } else {
+                    format!("{} {} “{}”", if s.scope == "personal" { "personal" } else { "project" }, s.kind, s.text)
+                });
+            }
+        }
+        if !noted.is_empty() {
+            extra.push_str(&format!("{SENTINEL} MEN already recorded from this message (no need for men_remember): {}\n", noted.join("; ")));
+        }
+    }
     // Delta package: rules/decisions relevant to the prompt that were not delivered in this context epoch.
-    if extra.is_empty() {
-        extra = delta(st, &id, &sid, &prompt)?;
+    crate::util::mark("user_prompt: statements extracted");
+    if extra.is_empty() || extra.contains("MEN already recorded") {
+        let d = delta(st, &id, &sid, &prompt)?;
+        crate::util::mark("user_prompt: delta recall");
+        extra.push_str(&d);
     }
     let mut out = String::new();
     if let Some(m) = report(&d) {
@@ -597,8 +646,12 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str) -> Result<Stri
         id,
         &crate::recall::RecallArgs { query: prompt, kind: Some("memory"), scope: "project", as_of: None, budget: 900, cursor: 0, limit: 8, lexical_only: false },
     )?;
+    crate::util::mark("delta: recall done");
     let mut lines = vec![];
     let mut used = 0;
+    // deliveries are written once, in one commit (each autocommit write would be its own fsync)
+    let mut delivered: Vec<(String, String)> = vec![];
+    let mut touched: Vec<String> = vec![];
     // people / servers / devices named in the prompt: a short card each
     let mut cards = vec![];
     for eid in crate::entities::named_in(st, prompt, 3).unwrap_or_default() {
@@ -618,10 +671,7 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str) -> Result<Stri
         }
         used += t;
         cards.push(line);
-        st.conn.execute(
-            "INSERT OR REPLACE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)",
-            rusqlite::params![sid, epoch, format!("ent:{eid}"), ver, crate::util::now_iso()],
-        )?;
+        delivered.push((format!("ent:{eid}"), ver));
     }
     for h in r["results"].as_array().cloned().unwrap_or_default() {
         let score = h["score"].as_f64().unwrap_or(0.0);
@@ -645,12 +695,25 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str) -> Result<Stri
         }
         used += t;
         lines.push(line);
-        st.conn.execute(
-            "INSERT OR REPLACE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)",
-            rusqlite::params![sid, epoch, format!("mem:{key}"), mid, crate::util::now_iso()],
-        )?;
-        // used knowledge gains importance (see maintain::importance_sql)
-        let _ = st.conn.execute("UPDATE memories SET access_count=access_count+1, last_access_ms=? WHERE id=?", rusqlite::params![crate::util::now_ms(), mid]);
+        delivered.push((format!("mem:{key}"), mid.clone()));
+        touched.push(mid);
+    }
+    crate::util::mark("delta: entities and lines");
+    if !delivered.is_empty() {
+        // losing these on power loss only means an item is delivered once more: no fsync of its own
+        st.relaxed(|st| {
+            let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now = crate::util::now_iso();
+            for (item, ver) in &delivered {
+                tx.execute("INSERT OR REPLACE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)", rusqlite::params![sid, epoch, item, ver, now])?;
+            }
+            // used knowledge gains importance (see maintain::importance_sql)
+            for mid in &touched {
+                tx.execute("UPDATE memories SET access_count=access_count+1, last_access_ms=? WHERE id=?", rusqlite::params![crate::util::now_ms(), mid])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
     }
     if lines.is_empty() && cards.is_empty() {
         return Ok(String::new());
@@ -847,6 +910,26 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
             d = d2;
         }
     }
+    // A commit is a good source of facts: its message becomes its own event (and part of the timeline).
+    if tool == "Bash" && kind == "tool_ok" && cmd.as_deref().map(is_git_commit).unwrap_or(false) {
+        if let Some((hash, subject, body)) = last_commit(&id.loc.root) {
+            let mut ce = base_event("commit", &format!("hook:{}", c.event), "tool", format!("commit:{hash}"), &id, &c.inp);
+            let msg = crate::policy::redact(&format!("{subject}\n{body}"), "commit").0;
+            ce.summary = format!("commit {}: {}", &hash[..hash.len().min(8)], one_line(&msg, 400));
+            ce.payload = json!({"hash": hash, "subject": one_line(&crate::policy::redact(&subject, "commit").0, 300), "body": trunc(msg.trim(), 4000), "tool_use_id": tuid});
+            let _ = append_or_spool(&home, c.st.as_mut(), &mut ce);
+        }
+    }
+    // Releases and deploys mark the project's timeline ("when did we ship 1.1.6", "what went to production")
+    if tool == "Bash" && kind == "tool_ok" {
+        if let Some((what, label)) = cmd.as_deref().and_then(release_or_deploy) {
+            let mut re = base_event(what, &format!("hook:{}", c.event), "tool", format!("{what}:{}", tuid), &id, &c.inp);
+            let cmd_clean = crate::policy::redact(cmd.as_deref().unwrap_or(""), "command").0;
+            re.summary = format!("{what}: {label} — {}", one_line(&cmd_clean, 300));
+            re.payload = json!({"label": label, "command": trunc(&cmd_clean, 2000), "tool_use_id": tuid});
+            let _ = append_or_spool(&home, c.st.as_mut(), &mut re);
+        }
+    }
     if tool == "Bash" {
         // Unknown set of files may have changed: background reconciliation scan attributes with uncertainty.
         spawn_background(&["drain", "--scan", "--cwd", &id.loc.root.to_string_lossy(), "--budget-ms", "15000", "--session", &sid, "--tool-use-id", &tuid]);
@@ -855,6 +938,90 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
         return Ok((json!({"systemMessage": m}).to_string(), 0));
     }
     Ok((String::new(), 0))
+}
+
+/// ("release", what) for tagging/publishing a version, ("deploy", where) for shipping to an environment.
+fn release_or_deploy(cmd: &str) -> Option<(&'static str, String)> {
+    use regex::Regex;
+    static R: std::sync::OnceLock<Vec<(Regex, &'static str)>> = std::sync::OnceLock::new();
+    let rs = R.get_or_init(|| {
+        [
+            (r"\bgit\s+(?:-C\s+\S+\s+)?tag\s+(?:-[as]\s+)?(v?\d+\.\d+[\w.\-]*)", "release"),
+            (r"\bgh\s+release\s+create\s+(\S+)", "release"),
+            (r"\b(npm|pnpm|yarn)\s+publish\b()", "release"),
+            (r"\bcargo\s+publish\b()", "release"),
+            (r"\btwine\s+upload\b()", "release"),
+            (r"\bdocker\s+(?:image\s+)?push\s+(\S+)", "release"),
+            (r"\b(?:fly|flyctl)\s+deploy\b()", "deploy"),
+            (r"\bvercel\b[^|;&]*--prod\b()", "deploy"),
+            (r"\bnetlify\s+deploy\b[^|;&]*--prod\b()", "deploy"),
+            (r"\bfirebase\s+deploy\b()", "deploy"),
+            (r"\bkubectl\s+(?:apply|rollout\s+restart)\b()", "deploy"),
+            (r"\bhelm\s+(?:upgrade|install)\s+(\S+)", "deploy"),
+            (r"\bterraform\s+apply\b()", "deploy"),
+            (r"\bansible-playbook\s+(\S+)", "deploy"),
+            (r"\beas\s+submit\b()", "release"),
+            (r"\bfastlane\s+(\S+)", "release"),
+            (r"\bssh\s+(?:-\S+\s+)*(\S+)\s+['\x22]?[^|]*\b(?:systemctl\s+(?:restart|reload)|docker\s+compose\s+up|docker-compose\s+up)", "deploy"),
+        ]
+        .into_iter()
+        .map(|(p, k)| (Regex::new(p).unwrap(), k))
+        .collect()
+    });
+    for (re, k) in rs {
+        if let Some(c) = re.captures(cmd) {
+            let label = c.get(1).map(|m| m.as_str().trim_matches(['\'', '"']).to_string()).filter(|s| !s.is_empty() && !matches!(s.as_str(), "npm" | "pnpm" | "yarn"));
+            let label = label.unwrap_or_else(|| cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+            return Some((k, label));
+        }
+    }
+    None
+}
+
+/// `git commit …` (also `git -C x commit`, chained after `&&`), but not a dry run.
+fn is_git_commit(cmd: &str) -> bool {
+    cmd.split(|ch| ch == '&' || ch == ';' || ch == '|' || ch == '\n').any(|part| {
+        let w: Vec<&str> = part.split_whitespace().collect();
+        let Some(g) = w.iter().position(|x| *x == "git") else { return false };
+        // git must be the command itself (after env assignments / sudo), not an argument of echo etc.
+        if !w[..g].iter().all(|x| x.contains('=') || *x == "sudo" || *x == "command") {
+            return false;
+        }
+        let rest = &w[g + 1..];
+        let mut i = 0;
+        while i < rest.len() && rest[i].starts_with('-') {
+            i += if rest[i] == "-C" || rest[i] == "-c" { 2 } else { 1 };
+        }
+        rest.get(i) == Some(&"commit") && !rest.iter().any(|x| *x == "--dry-run")
+    })
+}
+
+fn last_commit(root: &std::path::Path) -> Option<(String, String, String)> {
+    let o = std::process::Command::new("git").arg("-C").arg(root).args(["log", "-1", "--format=%H%x00%s%x00%b"]).output().ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&o.stdout).to_string();
+    let mut it = s.splitn(3, '\0');
+    Some((it.next()?.trim().to_string(), it.next().unwrap_or("").trim().to_string(), it.next().unwrap_or("").trim().to_string()))
+}
+
+#[cfg(test)]
+mod commit_tests {
+    #[test]
+    fn recognizes_git_commit() {
+        assert!(super::is_git_commit("git commit -m 'x'"));
+        assert!(super::is_git_commit("git add -A && git -C repo commit -qm fix"));
+        assert!(super::is_git_commit("git -c user.name=a commit --amend"));
+        assert!(!super::is_git_commit("git commit --dry-run"));
+        assert!(!super::is_git_commit("git log --grep commit"));
+        assert!(!super::is_git_commit("echo git commit is next"));
+        assert_eq!(super::release_or_deploy("git tag -a v1.1.6 -m 'x' && git push --tags").map(|x| (x.0, x.1)), Some(("release", "v1.1.6".to_string())));
+        assert_eq!(super::release_or_deploy("ssh deploy@203.0.113.50 'cd /srv/shop && docker compose up -d'").map(|x| x.0), Some("deploy"));
+        assert_eq!(super::release_or_deploy("fly deploy --remote-only").map(|x| x.0), Some("deploy"));
+        assert!(super::release_or_deploy("git tag --list").is_none());
+        assert!(super::release_or_deploy("vercel dev").is_none());
+    }
 }
 
 fn tail(s: &str, n: usize) -> String {
@@ -910,6 +1077,21 @@ fn stop(c: &mut Ctx) -> Result<(String, i32)> {
         knowledge::CheckpointArgs { task: Some(task), done, open, auto: true, session: Some(sid.clone()), idem_key: Some(format!("auto:{sid}:{bucket}")), ..Default::default() },
     )?;
     spawn_background(&["drain", "--cwd", &id.loc.root.to_string_lossy(), "--budget-ms", "10000", "--export"]);
+    // Gentle reminder (F3.4), only when nothing else will distill this session (consolidation off or
+    // over its daily limit): significant work, nothing remembered, not reminded yet → ask once.
+    if !sid.is_empty() && !(crate::consolidate::enabled(st) && crate::consolidate::calls_today(st) < crate::consolidate::daily_limit(st)) {
+        let work: i64 = st
+            .conn
+            .query_row("SELECT COUNT(*) FROM events WHERE session_id=? AND kind IN ('tool_ok','tool_fail','file_observed')", [&sid], |r| r.get(0))
+            .unwrap_or(0);
+        let remembered: i64 = st.conn.query_row("SELECT COUNT(*) FROM memories WHERE session_id=?", [&sid], |r| r.get(0)).unwrap_or(0);
+        let key = format!("reminded:{sid}");
+        if work >= 8 && remembered == 0 && st.meta_get(&key)?.is_none() {
+            st.meta_set(&key, "1")?;
+            let reason = "MEN: this session changed things but recorded no decisions. If a decision, a cause of a failure or a procedure came up, save it with men_remember (one sentence each, with the rationale). If there is nothing worth keeping, just stop.";
+            return Ok((json!({"decision": "block", "reason": reason}).to_string(), 0));
+        }
+    }
     Ok((String::new(), 0))
 }
 

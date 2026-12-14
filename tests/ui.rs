@@ -111,6 +111,37 @@ fn ui_api_and_action_token() {
         assert!(body.contains("\"moved\":12"), "{body}");
         let (_, home2) = http(port, "GET", "/api/home", &[]);
         assert!(!home2.contains("global_scope"), "the card disappears after the move");
+
+        // merge a duplicate into the entry that stays
+        e.men(&r, &["remember", "fact", "The staging database resets every Sunday night"]);
+        e.men(&r, &["remember", "fact", "Staging database is reset each Sunday night"]);
+        let key_of = |t: &str| -> String { e.db().query_row("SELECT key FROM memories WHERE title=?", [t], |r| r.get(0)).unwrap() };
+        let (keep, dupe) = (key_of("The staging database resets every Sunday night"), key_of("Staging database is reset each Sunday night"));
+        let (c, sim) = http(port, "GET", &format!("/api/memory/similar?key={dupe}"), &[]);
+        assert_eq!(c, 200);
+        assert!(sim.contains(&keep), "the twin is offered as a merge target: {sim}");
+        assert_eq!(http(port, "POST", &format!("/api/memory/merge?key={dupe}&into={keep}"), &[]).0, 403);
+        let (c, body) = http(port, "POST", &format!("/api/memory/merge?key={dupe}&into={keep}"), &[("X-MEN-Token", &token)]);
+        assert_eq!(c, 200, "{body}");
+        let st: String = e.db().query_row("SELECT status FROM memories WHERE key=? ORDER BY version DESC LIMIT 1", [&dupe], |r| r.get(0)).unwrap();
+        assert_eq!(st, "superseded");
+
+        // Claude may only ask to forget; the user approves in the UI
+        let mid: String = e.db().query_row("SELECT id FROM memories WHERE key=? ORDER BY version DESC LIMIT 1", [&keep], |r| r.get(0)).unwrap();
+        let fr = e.tool(&r, "men_forget_request", serde_json::json!({"what": "memory", "target": keep, "reason": "outdated"}));
+        assert_eq!(fr["structuredContent"]["status"], "pending", "{fr}");
+        let (_, home3) = http(port, "GET", "/api/home", &[]);
+        let h3: serde_json::Value = serde_json::from_str(&home3).unwrap();
+        let req = h3["attention"].as_array().unwrap().iter().find(|a| a["type"] == "forget_request").cloned().expect("forget request card");
+        let rid = req["request_id"].as_str().unwrap().to_string();
+        assert_eq!(http(port, "POST", &format!("/api/forget_request?id={rid}&action=approve"), &[]).0, 403);
+        let (c, body) = http(port, "POST", &format!("/api/forget_request?id={rid}&action=approve"), &[("X-MEN-Token", &token)]);
+        assert_eq!(c, 200, "{body}");
+        let gone: i64 = e.db().query_row("SELECT tombstoned FROM memories WHERE id=?", [&mid], |r| r.get(0)).unwrap();
+        assert_eq!(gone, 1, "approved forget is carried out");
+        let (_, home4) = http(port, "GET", "/api/home", &[]);
+        let h4: serde_json::Value = serde_json::from_str(&home4).unwrap();
+        assert!(!h4["attention"].as_array().unwrap().iter().any(|a| a["type"] == "forget_request"), "the card disappears once answered");
     });
     let _ = child.kill();
     let _ = child.wait();
@@ -118,8 +149,8 @@ fn ui_api_and_action_token() {
         .db()
         .query_row(
             "SELECT (SELECT COUNT(*) FROM memories WHERE scope='global' AND kind<>'instruction'),
-                    (SELECT COUNT(*) FROM memories WHERE scope='project' AND kind='fact' AND project_id IS NOT NULL),
-                    (SELECT COUNT(*) FROM fts_mem WHERE kind='memory:fact' AND project IS NOT NULL)",
+                    (SELECT COUNT(*) FROM memories WHERE scope='project' AND kind='fact' AND project_id IS NOT NULL AND title LIKE 'global fact%'),
+                    (SELECT COUNT(*) FROM fts_mem f JOIN memories m ON m.id=f.ref WHERE f.kind='memory:fact' AND f.project IS NOT NULL AND m.title LIKE 'global fact%')",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )

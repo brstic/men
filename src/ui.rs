@@ -2,7 +2,7 @@
 //! Reads are plain GETs. The few actions (confirm rule, close task, backup, export, handoff) are
 //! POSTs that require the per-process token embedded in the page, so another site or a stray
 //! `curl` cannot trigger them.
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -198,11 +198,29 @@ fn home(st: &Store) -> Value {
     if backup.is_none() && last_seq > 0 {
         attention.push(json!({"type": "backup", "title": "No backups yet", "detail": "If this disk is lost, the memory goes with it."}));
     } else if let Some(b) = &backup {
-        if now - b["created_ms"].as_i64().unwrap_or(0) > 7 * day && not_covered > 0 {
-            attention.push(json!({"type": "backup", "title": "Last backup is more than 7 days old", "detail": if not_covered == 1 { "1 event not backed up".to_string() } else { format!("{not_covered} events not backed up") }}));
+        // the automatic backup runs daily: red only when it is more than 48 h late, or when it failed
+        let age_h = (now - b["created_ms"].as_i64().unwrap_or(0)) / 3_600_000;
+        if age_h > 48 && not_covered > 0 {
+            attention.push(json!({"type": "backup", "title": format!("Last backup is {} days old", age_h / 24), "detail": if not_covered == 1 { "1 event not backed up".to_string() } else { format!("{not_covered} events not backed up") }}));
+        }
+        let bh: Option<String> = c.query_row("SELECT v FROM health WHERE k='auto_backup'", [], |r| r.get(0)).ok();
+        if let Some(h) = bh.filter(|h| h.starts_with("error") || h.starts_with("destination unavailable")) {
+            attention.push(json!({"type": "backup", "title": "The automatic backup failed", "detail": h}));
         }
     }
-    let unreviewed = one(c, "SELECT COUNT(*) FROM memories WHERE origin='auto:llm' AND reviewed=0 AND status='active' AND tombstoned=0 AND created_ms>=?", &[&(now - 7 * day)]);
+    let unreviewed = one(c, "SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active' AND tombstoned=0 AND created_ms>=?", &[&(now - 7 * day)]);
+    // deletions Claude asked for (men_forget_request): only the user carries them out
+    for r in q(
+        c,
+        "SELECT e.id, e.project_id, e.observed_ms AS at, e.payload, p.name AS project FROM events e LEFT JOIN projects p ON p.id=e.project_id
+         WHERE e.kind='forget_request' AND e.tombstoned=0 AND e.observed_ms>=? AND NOT EXISTS (SELECT 1 FROM meta WHERE k='fr:'||e.id) ORDER BY e.seq DESC LIMIT 5",
+        &[&(now - 30 * day)],
+    ) {
+        let pl: Value = serde_json::from_str(r["payload"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+        attention.push(json!({"type": "forget_request", "request_id": r["id"], "project_id": r["project_id"], "project": r["project"], "at": r["at"],
+            "title": format!("Forget {} “{}”?", pl["what"].as_str().unwrap_or(""), pl["label"].as_str().or(pl["target"].as_str()).unwrap_or("")),
+            "detail": pl["reason"].as_str().unwrap_or("")}));
+    }
     if unreviewed > 0 {
         attention.push(json!({"type": "review", "n": unreviewed, "title": if unreviewed == 1 { "1 new entry from conversations".to_string() } else { format!("{unreviewed} new entries from conversations") },
             "detail": "MEN extracted these on its own after sessions. Review them: confirm, edit or dismiss."}));
@@ -914,6 +932,7 @@ fn route(method: &str, path: &str, query: &str, token_ok: bool) -> (u16, &'stati
         ("GET", "/api/kb") => js(kb(&st, &p)),
         ("GET", "/api/brain") => js(brain(&st)),
         ("GET", "/api/remote") => js(crate::remote::status(&st)),
+        ("POST", "/api/forget_request") => js(forget_request(&mut st, &g("id"), &g("action")).unwrap_or_else(|e| err(format!("{e:#}")))),
         ("POST", "/api/remote/sync") => js(crate::remote::sync(&mut st).unwrap_or_else(|e| json!({"error": format!("{e:#}")}))),
         ("GET", "/api/entity") => js(crate::entities::card(&st, &g("id")).ok().flatten().unwrap_or_else(|| err("unknown entity"))),
         ("GET", "/api/entities") if p.contains_key("ask") => js(json!({"items": crate::entities::search(&st, &g("ask"), 4).unwrap_or_default()})),
@@ -940,6 +959,8 @@ fn route(method: &str, path: &str, query: &str, token_ok: bool) -> (u16, &'stati
             let n = st.conn.execute("UPDATE memories SET status='retracted', superseded_ms=?, reviewed=1 WHERE key=? AND status IN ('active','proposed','conflict')", rusqlite::params![now_ms(), g("key")]).unwrap_or(0);
             js(json!({"ok": n > 0}))
         }
+        ("GET", "/api/memory/similar") => js(similar(&st, &g("key")).unwrap_or_else(|e| err(format!("{e:#}")))),
+        ("POST", "/api/memory/merge") => js(merge(&mut st, &g("key"), &g("into")).unwrap_or_else(|e| err(format!("{e:#}")))),
         ("POST", "/api/memory/edit") => js(memory_edit(&mut st, &p).unwrap_or_else(|e| err(format!("{e:#}")))),
         ("POST", "/api/memory/add") => js(memory_add(&mut st, &p).unwrap_or_else(|e| err(format!("{e:#}")))),
         ("POST", "/api/entity/update") => js(entity_update(&st, &p).unwrap_or_else(|e| err(format!("{e:#}")))),
@@ -1178,6 +1199,90 @@ pub fn serve(port: u16, open: bool) -> Result<()> {
     }
     let _ = iso(0);
     Ok(())
+}
+
+/// Entries that say (nearly) the same as `key`: candidates to merge it into (meaning first, words as fallback).
+fn similar(st: &Store, key: &str) -> Result<Value> {
+    let (mid, title, body, rationale, project): (String, String, String, Option<String>, Option<String>) = st.conn.query_row(
+        "SELECT id, title, body, rationale, project_id FROM memories WHERE key=? AND tombstoned=0 ORDER BY version DESC LIMIT 1",
+        [key],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let mut cands: Vec<(String, f32)> = vec![];
+    let text = crate::embed::memory_text(&title, &body, rationale.as_deref());
+    if let Some(v) = crate::embed::query_vec(&st.home, &text, crate::embed::mode()) {
+        let projects: Vec<String> = project.iter().cloned().collect();
+        cands = crate::embed::nearest(st, &v, &projects, &["memory"], 12)?.into_iter().filter(|(r, _, c)| r != &mid && *c >= 0.55).map(|(r, _, c)| (r, c)).collect();
+    }
+    if cands.is_empty() {
+        // words: the three longest words of the title
+        let mut w: Vec<&str> = title.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4).collect();
+        w.sort_by_key(|x| std::cmp::Reverse(x.len()));
+        let qs = w.iter().take(3).map(|x| format!("\"{x}\"")).collect::<Vec<_>>().join(" OR ");
+        if !qs.is_empty() {
+            let mut s = st.conn.prepare("SELECT ref FROM fts_mem WHERE fts_mem MATCH ? AND kind LIKE 'memory:%' LIMIT 12")?;
+            cands = s.query_map([qs], |r| r.get::<_, String>(0))?.flatten().filter(|r| r != &mid).map(|r| (r, 0.0)).collect();
+        }
+    }
+    let mut out = vec![];
+    for (r, c) in cands {
+        let row = q(&st.conn, "SELECT m.id, m.key, m.kind, m.title, m.scope, m.project_id, p.name AS project, m.created_ms FROM memories m LEFT JOIN projects p ON p.id=m.project_id WHERE m.id=? AND m.status='active' AND m.tombstoned=0", &[&r]);
+        if let Some(mut x) = row.into_iter().next() {
+            if x["key"] != key {
+                x["similarity"] = json!(c);
+                out.push(x);
+            }
+        }
+        if out.len() >= 5 {
+            break;
+        }
+    }
+    Ok(json!({"key": key, "candidates": out}))
+}
+
+/// Merge `key` into `into`: the duplicate leaves recall (history keeps it, linked as duplicate_of).
+fn merge(st: &mut Store, key: &str, into: &str) -> Result<Value> {
+    if key == into || into.is_empty() {
+        bail!("pick another entry to merge into");
+    }
+    let target: String = st.conn.query_row("SELECT id FROM memories WHERE key=? AND status='active' AND tombstoned=0 ORDER BY version DESC LIMIT 1", [into], |r| r.get(0))?;
+    let ids: Vec<String> = st.conn.prepare("SELECT id FROM memories WHERE key=? AND status IN ('active','proposed','conflict')")?.query_map([key], |r| r.get(0))?.flatten().collect();
+    if ids.is_empty() {
+        bail!("nothing to merge");
+    }
+    let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for i in &ids {
+        tx.execute("DELETE FROM fts_mem WHERE ref=?", [i])?;
+        tx.execute("DELETE FROM vectors WHERE ref=?", [i])?;
+        tx.execute("INSERT OR IGNORE INTO links(from_id,rel,to_kind,to_id,created_at) VALUES(?,'duplicate_of','memory',?,?)", rusqlite::params![i, target, crate::util::now_iso()])?;
+    }
+    tx.execute("UPDATE memories SET status='superseded', superseded_ms=?, reviewed=1 WHERE key=? AND status IN ('active','proposed','conflict')", rusqlite::params![now_ms(), key])?;
+    // the one that stays was confirmed by the user's choice
+    tx.execute("UPDATE memories SET reviewed=1, access_count=access_count+1 WHERE id=?", [&target])?;
+    tx.commit()?;
+    Ok(json!({"ok": true, "merged": ids.len(), "into": into}))
+}
+
+/// The user's answer to a deletion Claude asked for: `approve` forgets for good, `dismiss` keeps it.
+fn forget_request(st: &mut Store, id: &str, action: &str) -> Result<Value> {
+    let (payload, project): (String, Option<String>) =
+        st.conn.query_row("SELECT payload, project_id FROM events WHERE id=? AND kind='forget_request'", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let p: Value = serde_json::from_str(&payload)?;
+    let (what, target) = (p["what"].as_str().unwrap_or(""), p["target"].as_str().unwrap_or(""));
+    match action {
+        "approve" => {
+            crate::backup::apply_forget_target(st, what, target, project.as_deref(), "user_forget (requested by Claude, approved in the UI)")?;
+            st.meta_set(&format!("fr:{id}"), "approved")?;
+            Ok(json!({"ok": true, "forgotten": target}))
+        }
+        "dismiss" => {
+            st.meta_set(&format!("fr:{id}"), "dismissed")?;
+            // a rejected text request must not keep a copy of the text
+            st.conn.execute("UPDATE events SET payload=json_set(payload,'$.target','') WHERE id=? AND json_extract(payload,'$.what')='text'", [id])?;
+            Ok(json!({"ok": true}))
+        }
+        _ => bail!("action must be approve or dismiss"),
+    }
 }
 
 // ---- entry points for the MEN Hub server (remote.rs) ----
