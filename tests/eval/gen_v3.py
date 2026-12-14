@@ -206,5 +206,27 @@ for query, expect in [
 ]:
     q("heldout3", query, expect)
 
+# held-out v4 (written 2026-12-14 after the fixes prompted by held-out v3 — "who" answer type, -ovi/-evi plurals,
+# synonyms through the English pivot; written before the first run, never edited)
+for query, expect in [
+    ("ko odobrava izmene CAN filtera", "Marko"),
+    ("koliko bajtova ide u jedan blok preko USB-a", "4096"),
+    ("where is the payment webhook signature checked", "PaymentGateway.php"),
+    ("zašto je DMA izbačen iz USB prijema", "2 Mbaud"),
+    ("u kom fajlu se pravi licencni ključ", "LicenseService.php"),
+    ("koja je vremenska zona", "Europe/Belgrade"),
+    ("gde se resetuje watchdog", "watchdog.c"),
+    ("how are prices stored", "centima"),
+    ("kada se osvežava token pre isteka", "60 sekundi"),
+    ("which editor do I use", "Neovim"),
+    ("gde su testovi za potpisivanje", "test_signing.py"),
+    ("zašto upload puca na 87 posto", "watchdog"),
+    ("kako se zove server za build prodavnice", "203.0.113.50"),
+    ("gde se čuva lista želja", "WishlistStore.ts"),
+    ("what is the baud rate of the serial port", "115200"),
+    ("ko dobija mesečni izvoz faktura", "Jelena"),
+]:
+    q("heldout4", query, expect)
+
 json.dump(d, open(os.path.join(here, "dataset-v3.json"), "w"), ensure_ascii=False, indent=1)
 print(len(Q), "questions,", len(M), "memories")

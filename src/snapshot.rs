@@ -397,6 +397,12 @@ pub struct ScanResult {
     pub millis: i64,
 }
 
+/// The project's configuration alone (no glob/rule compilation: cheap enough for every hook).
+pub fn config_for(st: &Store, id: &Ident) -> Result<crate::policy::ProjectConfig> {
+    let cfg_json: String = st.conn.query_row("SELECT config FROM projects WHERE id=?", [&id.project_id], |r| r.get(0))?;
+    Ok(crate::policy::ProjectConfig::load(&cfg_json, &id.loc.root))
+}
+
 pub fn policy_for(st: &Store, id: &Ident) -> Result<(Policy, crate::policy::ProjectConfig)> {
     let cfg_json: String = st.conn.query_row("SELECT config FROM projects WHERE id=?", [&id.project_id], |r| r.get(0))?;
     let cfg = crate::policy::ProjectConfig::load(&cfg_json, &id.loc.root);

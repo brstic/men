@@ -49,9 +49,15 @@ Automatic backup (opt-in): in the web interface **System → Backup → Enable**
 The background `men drain` (which the hooks start themselves) makes an incremental backup to the same destination when the last one is older than 24 h and there are
 new events; if the destination is unavailable (e.g. the disk is not attached), it tries again next time and shows this in the interface.
 
+A second destination (optional; another disk, an iCloud Drive folder, a mounted StorageBox): **System → Backup →
+Second destination → Add**, or `men settings set auto_backup_dest2 /path` (`""` removes it). It is backed up on the same
+schedule, tracked separately; because such a disk is often detached, it turns red only on an error or when nothing has
+reached it for 7 days.
+
 Rotation of the database snapshots in an automatic-backup destination: the newest one, the newest per day for 7 days and the
 newest per week for 4 weeks are kept (objects are content-addressed and shared, so they are not rotated). The web interface and
 `men status` turn red only when the last backup is more than **48 h** late, or when the automatic backup failed.
+A manual `men backup <dir>` keeps the newest 3 database copies in that directory.
 
 Before every schema migration MEN copies the database to `<store>/backups/pre-migration/men-v<old>-to-v<new>-<ms>.db`
 (the newest 3 are kept; `MEN_NO_PREMIGRATION_COPY=1` turns it off, e.g. for tests).

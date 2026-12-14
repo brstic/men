@@ -312,7 +312,7 @@ pub enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// Global settings: get | set llm_consolidation on|off | set llm_daily_limit N | set auto_backup_hours N
+    /// Global settings: get | set llm_consolidation on|off | set llm_daily_limit N | set auto_backup_hours N | set auto_backup_dest2 <path> (a second backup destination; "" turns it off)
     Settings { action: String, args: Vec<String> },
     /// Benchmark: gen <dir> --files N | run <dir>
     Bench { action: String, args: Vec<String> },
@@ -960,7 +960,7 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Settings { action, args } => {
             let st = Store::open(5000)?;
-            const KEYS: &[&str] = &["llm_consolidation", "llm_daily_limit", "auto_backup_hours", "auto_backup_dest"];
+            const KEYS: &[&str] = &["llm_consolidation", "llm_daily_limit", "auto_backup_hours", "auto_backup_dest", "auto_backup_dest2"];
             match action.as_str() {
                 "get" => {
                     let mut o = serde_json::Map::new();

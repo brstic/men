@@ -23,7 +23,7 @@
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-0f80cc?style=flat-square&logo=sqlite&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
   <img alt="Offline" src="https://img.shields.io/badge/works-offline-34c759?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-64%20passing-34c759?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-65%20passing-34c759?style=flat-square">
   <img alt="Recall" src="https://img.shields.io/badge/recall%405-98%25-34c759?style=flat-square">
 </p>
 
@@ -203,14 +203,14 @@ Claude Code integration: [docs/INTEGRATION.md](docs/INTEGRATION.md)
 
 | | |
 |---|---|
-| Recall@5 on 199 labelled questions (eval v3: code, decisions, Serbian ↔ English, personal, people, time windows, changed facts) | **193 / 199** (plain full-text search: 129) |
-| … of which questions written *after* the system was tuned and never used to tune it | **13 / 16** (plain full-text search: 9) |
+| Recall@5 on 215 labelled questions (eval v3: code, decisions, Serbian ↔ English, personal, people, time windows, changed facts) | **211 / 215** |
+| … questions written before their first run and never used to tune anything (three fresh sets) | **42 / 48** (plain full-text search: 30) |
 | Questions with no answer that correctly return nothing | **26 / 26** |
 | An outdated fact ranked above the current one | **0 / 15** |
 | Facts kept from a conversation by themselves | **12 / 19** without any LLM · **18–19 / 19** with the optional haiku pass (two runs) |
 | Secrets stored after being typed into the chat | **0** |
 | Search latency p95 | **3.3 ms** |
-| Prompt hook, whole process with a durable write, p50 / p95 | **21 / 32 ms** on a small store · **29 / 33 ms** on a 367 MB store (external SSD) |
+| Prompt hook, whole process with a durable write, p50 / p95 | **21 / 32 ms** on a small store · **25 / 29 ms** on a 367 MB store (external SSD) |
 | A new repo knows your preferences and the people from your other projects | ✅ live check with `claude -p` |
 
 All of it is reproducible: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -257,7 +257,7 @@ profile · timeline · settings · vectors · remote · server · ui` — every 
 ## Development
 
 ```sh
-cargo test --release                       # 64 tests: unit, acceptance, authority, scenarios, memory, hub, UI
+cargo test --release                       # 65 tests: unit, acceptance, authority, scenarios, memory, hub, UI
 men eval run tests/eval/dataset-v3.json    # retrieval quality on 193 labelled questions
 men eval capture tests/eval/capture-v1.json --llm   # what MEN keeps from a conversation by itself
 men bench hooks <store> <repo>             # whole-hook latency, with and without search by meaning

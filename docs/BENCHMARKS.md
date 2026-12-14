@@ -290,3 +290,41 @@ WAL is ~170 KB). With an unmeasured `men drain` between iterations, as in real u
 About half of it is the durable write itself (`F_FULLFSYNC` on this external USB SSD: 13–17 ms).
 
 **Linux.** The whole test suite (64 tests) passes on Debian bookworm (arm64, `rust:1-bookworm` in Docker).
+
+### Held-out v4 and a backup rotation bug (2026-12-14, later)
+
+Held-out v3's misses led to three more general rules: "who" questions prefer facts that name a person or carry an
+e-mail address; Serbian plurals in -ovi/-evi match the base word (logovi → log); Serbian synonyms meet through the
+English word they share (najveći ↔ maksimalni). Held-out v4 (16 questions) was then written and run once:
+
+| Set (first run, never edited) | Hybrid R@5 | Words only | Plain FTS |
+|---|---|---|---|
+| held-out v2 | 13/16 | 14/16 | 9/16 |
+| held-out v3 | 13/16 | 12/16 | 9/16 |
+| held-out v4 | **16/16** | 16/16 | 12/16 (an easier set) |
+| **all fresh sets together** | **42/48 (88 %)** | 42/48 | 30/48 |
+
+The original 167 questions are unchanged (165/167, R@1 144, MRR 0.913, negatives 26/26); eval v2 108/108. Eval v3 now has
+241 questions: R@5 211/215, R@1 179/215, MRR 0.894.
+
+Found while adding the optional second backup destination (plan F0.3): every backup, automatic ones included, kept only
+the newest 3 database copies, so the "7 daily + 4 weekly" rotation never had more than 3 to rotate. Automatic backups now
+leave the copies to the rotation (test `automatic_backup_keeps_rotation_and_writes_a_second_destination`).
+
+### The prompt hook on the big store, again (2026-12-14, later)
+
+Profiling the steady-state prompt hook (`MEN_TIMING=1`) showed ~10 ms that were not search at all: regular expressions
+compiled anew in every hook process (the answer-type checks, the personal-question check, the six statement patterns
+run on every prompt even when no clause could match) and a full policy (glob sets) built only to read one budget; and
+a memory-only search counting term frequencies in the much larger code index. Now: plain word checks first, regexes only
+when a clause can match, configuration without the policy, code frequencies only when code is searched.
+
+| run (load avg 4.5–7.8) | prompt p50 / p95, words only | with the resident encoder |
+|---|---|---|
+| 1 | 25.0 / 29.2 ms | 26.3 / 29.6 ms |
+| 2 | 24.9 / 28.6 ms | 26.3 / 29.3 ms |
+| 3 | 24.9 / 29.0 ms | 26.1 / 29.5 ms |
+
+The durable write is ~16 ms of it. Search quality is unchanged (eval v3 211/215, v2 108/108); your own data through the
+hook's memory-only path: 187/200 (was 186). x86-64 Linux: the full suite (64 tests at `98be8d5`) passes on Debian under
+emulation, as it does on arm64.

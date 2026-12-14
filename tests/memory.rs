@@ -158,3 +158,43 @@ fn statements_commits_forget_requests_time_filter_and_revalidation() {
     let start = e.hook_ctx(&r, "SessionStart", json!({"session_id": "s2", "source": "startup"}));
     assert!(start.contains("FAILED"), "procedure revalidated against the last ssh run: {start}");
 }
+
+#[test]
+fn automatic_backup_keeps_rotation_and_writes_a_second_destination() {
+    let e = Env::new("bk2");
+    let r = e.base.join("repo");
+    git_repo(&r, &[("app.py", "x=1\n")]);
+    e.men(&r, &["init"]);
+    e.session(&r, "s1", "dodaj proveru ulaza");
+    let (d1, d2) = (e.base.join("bk-main"), e.base.join("bk-second"));
+    // five older snapshots on five different days in the main destination
+    let snaps = d1.join("men-backup").join("db");
+    fs::create_dir_all(&snaps).unwrap();
+    let now = std::time::SystemTime::now();
+    for i in 1..=5u64 {
+        let f = snaps.join(format!("B-old{i}.db"));
+        fs::write(&f, b"x").unwrap();
+        let t = now - std::time::Duration::from_secs(i * 86_400);
+        fs::File::options().write(true).open(&f).unwrap().set_modified(t).unwrap();
+    }
+    let o = e.run(&r, &["settings", "set", "auto_backup_dest", d1.to_str().unwrap()], "", &[]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let o = e.run(&r, &["settings", "set", "auto_backup_dest2", d2.to_str().unwrap()], "", &[]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let o = e.run(&r, &["drain", "--budget-ms", "20000"], "", &[]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let n_main = fs::read_dir(&snaps).unwrap().filter(|x| x.as_ref().unwrap().path().extension().map(|e| e == "db").unwrap_or(false)).count();
+    assert_eq!(n_main, 6, "an automatic backup keeps 7 daily copies (5 old + the new one), not only 3");
+    assert!(d2.join("men-backup").join("manifest.json").exists(), "the second destination got a backup too");
+    let db = rusqlite::Connection::open(e.home.join("men.db")).unwrap();
+    let dests: i64 = db.query_row("SELECT COUNT(DISTINCT dest) FROM backups WHERE ok=1", [], |r| r.get(0)).unwrap();
+    assert_eq!(dests, 2);
+    // a manual backup still keeps only the newest 3
+    let m = e.base.join("bk-manual");
+    for _ in 0..4 {
+        e.session(&r, "s2", "još jedna izmena");
+        let o = e.run(&r, &["backup", m.to_str().unwrap()], "", &[]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    }
+    assert_eq!(fs::read_dir(m.join("men-backup").join("db")).unwrap().count(), 3);
+}

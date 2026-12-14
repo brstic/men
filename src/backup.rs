@@ -56,6 +56,12 @@ pub fn tombstone_ledger(st: &Store) -> Result<Vec<Value>> {
 }
 
 pub fn backup(st: &mut Store, dest: &Path) -> Result<Value> {
+    backup_keep(st, dest, true)
+}
+
+/// `keep_last_3`: a manual backup keeps the newest 3 database copies; an automatic one leaves the
+/// copies to `prune_db_snapshots` (7 daily + 4 weekly).
+fn backup_keep(st: &mut Store, dest: &Path, keep_last_3: bool) -> Result<Value> {
     let t0 = now_ms();
     // a backup inside the store it backs up protects nothing and can corrupt later backups
     {
@@ -109,7 +115,7 @@ pub fn backup(st: &mut Store, dest: &Path) -> Result<Value> {
     // keep last 3 DB copies
     let mut dbs: Vec<PathBuf> = fs::read_dir(root.join("db"))?.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "db").unwrap_or(false)).collect();
     dbs.sort();
-    while dbs.len() > 3 {
+    while keep_last_3 && dbs.len() > 3 {
         let _ = fs::remove_file(dbs.remove(0));
     }
     st.conn.execute(
@@ -345,31 +351,43 @@ pub fn apply_forget_target(st: &mut Store, kind: &str, target: &str, project: Op
     Ok(plan)
 }
 
-/// Automatic backup (opt-in: meta `auto_backup_dest`, `auto_backup_hours`): run from the background
-/// drain when the last successful backup is older than the interval. Single runner via flock.
+/// Automatic backup (opt-in: meta `auto_backup_dest`, `auto_backup_hours`; optional second destination
+/// `auto_backup_dest2`, e.g. another disk or an iCloud Drive folder): run from the background drain when the
+/// last successful backup *to that destination* is older than the interval. Single runner via flock.
 pub fn auto_backup_if_due(st: &mut Store) -> Option<Value> {
-    let dest = st.meta_get("auto_backup_dest").ok().flatten().filter(|d| !d.is_empty())?;
     let hours: i64 = st.meta_get("auto_backup_hours").ok().flatten().and_then(|h| h.parse().ok()).unwrap_or(24).max(1);
-    let last: i64 = st.conn.query_row("SELECT COALESCE(MAX(created_ms),0) FROM backups WHERE ok=1", [], |r| r.get(0)).unwrap_or(0);
-    let last_seq: i64 = st.conn.query_row("SELECT COALESCE(MAX(last_seq),0) FROM backups WHERE ok=1", [], |r| r.get(0)).unwrap_or(0);
+    let _lock = crate::store::FileLock::try_lock(&st.locks_dir().join("backup.lock"), true).ok().flatten()?;
+    let mut first = None;
+    for (key, health) in [("auto_backup_dest", "auto_backup"), ("auto_backup_dest2", "auto_backup2")] {
+        let Some(dest) = st.meta_get(key).ok().flatten().filter(|d| !d.is_empty()) else { continue };
+        if let Some(v) = backup_one_if_due(st, &dest, health, hours) {
+            first.get_or_insert(v);
+        }
+    }
+    first
+}
+
+fn backup_one_if_due(st: &mut Store, dest: &str, health: &str, hours: i64) -> Option<Value> {
+    let path = Path::new(dest);
+    let canon = path.to_string_lossy().to_string();
+    let last: i64 = st.conn.query_row("SELECT COALESCE(MAX(created_ms),0) FROM backups WHERE ok=1 AND dest=?", [&canon], |r| r.get(0)).unwrap_or(0);
+    let last_seq: i64 = st.conn.query_row("SELECT COALESCE(MAX(last_seq),0) FROM backups WHERE ok=1 AND dest=?", [&canon], |r| r.get(0)).unwrap_or(0);
     let cur_seq: i64 = st.conn.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0)).unwrap_or(0);
     if now_ms() - last < hours * 3_600_000 || cur_seq == last_seq {
         return None;
     }
-    let _lock = crate::store::FileLock::try_lock(&st.locks_dir().join("backup.lock"), true).ok().flatten()?;
-    let path = Path::new(&dest);
     if !path.parent().map(|p| p.exists()).unwrap_or(false) && !path.exists() {
-        crate::store::set_health(&st.conn, "auto_backup", &format!("destination unavailable: {dest}"));
+        crate::store::set_health(&st.conn, health, &format!("destination unavailable: {dest}"));
         return None; // e.g. external disk not mounted: try again next time
     }
-    match backup(st, path) {
+    match backup_keep(st, path, false) {
         Ok(v) => {
             let pruned = prune_db_snapshots(&path.join("men-backup").join("db"), now_ms()).unwrap_or(0);
-            crate::store::set_health(&st.conn, "auto_backup", &if pruned > 0 { format!("ok (rotated out {pruned} old snapshots)") } else { "ok".into() });
+            crate::store::set_health(&st.conn, health, &if pruned > 0 { format!("ok (rotated out {pruned} old snapshots)") } else { "ok".into() });
             Some(v)
         }
         Err(e) => {
-            crate::store::set_health(&st.conn, "auto_backup", &format!("error: {e:#}"));
+            crate::store::set_health(&st.conn, health, &format!("error: {e:#}"));
             None
         }
     }

@@ -207,6 +207,16 @@ fn home(st: &Store) -> Value {
         if let Some(h) = bh.filter(|h| h.starts_with("error") || h.starts_with("destination unavailable")) {
             attention.push(json!({"type": "backup", "title": "The automatic backup failed", "detail": h}));
         }
+        // the optional second destination (a disk that is often detached): an error, or nothing there for 7 days
+        if let Some(d2) = c.query_row("SELECT v FROM meta WHERE k='auto_backup_dest2'", [], |r| r.get::<_, String>(0)).ok().filter(|d| !d.is_empty()) {
+            let h2: Option<String> = c.query_row("SELECT v FROM health WHERE k='auto_backup2'", [], |r| r.get(0)).ok();
+            let last2 = one(c, "SELECT COALESCE(MAX(created_ms),0) FROM backups WHERE ok=1 AND dest=?", &[&d2]);
+            if h2.as_deref().map(|h| h.starts_with("error")).unwrap_or(false) {
+                attention.push(json!({"type": "backup", "title": "The second backup failed", "detail": h2}));
+            } else if now - last2 > 7 * day && not_covered > 0 {
+                attention.push(json!({"type": "backup", "title": "Nothing saved to the second destination for 7 days", "detail": format!("{d2} — {}", h2.unwrap_or_default())}));
+            }
+        }
     }
     let unreviewed = one(c, "SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active' AND tombstoned=0 AND created_ms>=?", &[&(now - 7 * day)]);
     // deletions Claude asked for (men_forget_request): only the user carries them out
@@ -462,7 +472,9 @@ fn system(st: &Store) -> Value {
             "degraded": std::fs::read_to_string(st.home.join("DEGRADED")).ok(),
             "scans_running": q(c, "SELECT w.root, s.updated_at FROM scan_state s JOIN worktrees w ON w.id=s.worktree_id WHERE s.status='running'", &[])},
         "backups": q(c, "SELECT id, dest, created_ms, last_seq, objects, bytes, ok FROM backups ORDER BY created_ms DESC LIMIT 8", &[]),
-        "auto_backup": {"dest": st.meta_get("auto_backup_dest").ok().flatten().filter(|d| !d.is_empty()), "hours": st.meta_get("auto_backup_hours").ok().flatten().and_then(|h| h.parse::<i64>().ok()).unwrap_or(24),
+        "auto_backup": {"dest": st.meta_get("auto_backup_dest").ok().flatten().filter(|d| !d.is_empty()),
+            "dest2": st.meta_get("auto_backup_dest2").ok().flatten().filter(|d| !d.is_empty()),
+            "state2": q(c, "SELECT v, at FROM health WHERE k='auto_backup2'", &[]).into_iter().next(), "hours": st.meta_get("auto_backup_hours").ok().flatten().and_then(|h| h.parse::<i64>().ok()).unwrap_or(24),
             "state": q(c, "SELECT v, at FROM health WHERE k='auto_backup'", &[]).into_iter().next()},
         "counts": {"events": last_seq, "objects": one(c, "SELECT COUNT(*) FROM objects", &[]), "versions": one(c, "SELECT COUNT(*) FROM file_states", &[]),
             "snapshots": one(c, "SELECT COUNT(*) FROM snapshots", &[]), "symbols": one(c, "SELECT COUNT(*) FROM symbols", &[]), "tombstones": one(c, "SELECT COUNT(*) FROM tombstones", &[])},
@@ -1001,6 +1013,15 @@ fn route(method: &str, path: &str, query: &str, token_ok: bool) -> (u16, &'stati
             })
         }
         ("POST", "/api/backup/auto") => {
+            // second destination: dest2=<path> sets it, dest2="" (with second=1) removes it
+            if g("second") == "1" {
+                let d = p.get("dest2").cloned().unwrap_or_default();
+                if !d.is_empty() && !std::path::Path::new(&d).is_absolute() {
+                    return js(err("the second destination must be an absolute path"));
+                }
+                let _ = st.meta_set("auto_backup_dest2", &d);
+                return js(json!({"ok": true, "dest2": if d.is_empty() { Value::Null } else { json!(d) }}));
+            }
             // enable (dest given, or the last backup's destination) / disable (off=1)
             if g("off") == "1" {
                 let _ = st.meta_set("auto_backup_dest", "");

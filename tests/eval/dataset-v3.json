@@ -2215,6 +2215,86 @@
    "kind": "heldout3",
    "query": "gde se parsiraju hex fajlovi",
    "expect": "HexParser.cpp"
+  },
+  {
+   "kind": "heldout4",
+   "query": "ko odobrava izmene CAN filtera",
+   "expect": "Marko"
+  },
+  {
+   "kind": "heldout4",
+   "query": "koliko bajtova ide u jedan blok preko USB-a",
+   "expect": "4096"
+  },
+  {
+   "kind": "heldout4",
+   "query": "where is the payment webhook signature checked",
+   "expect": "PaymentGateway.php"
+  },
+  {
+   "kind": "heldout4",
+   "query": "zašto je DMA izbačen iz USB prijema",
+   "expect": "2 Mbaud"
+  },
+  {
+   "kind": "heldout4",
+   "query": "u kom fajlu se pravi licencni ključ",
+   "expect": "LicenseService.php"
+  },
+  {
+   "kind": "heldout4",
+   "query": "koja je vremenska zona",
+   "expect": "Europe/Belgrade"
+  },
+  {
+   "kind": "heldout4",
+   "query": "gde se resetuje watchdog",
+   "expect": "watchdog.c"
+  },
+  {
+   "kind": "heldout4",
+   "query": "how are prices stored",
+   "expect": "centima"
+  },
+  {
+   "kind": "heldout4",
+   "query": "kada se osvežava token pre isteka",
+   "expect": "60 sekundi"
+  },
+  {
+   "kind": "heldout4",
+   "query": "which editor do I use",
+   "expect": "Neovim"
+  },
+  {
+   "kind": "heldout4",
+   "query": "gde su testovi za potpisivanje",
+   "expect": "test_signing.py"
+  },
+  {
+   "kind": "heldout4",
+   "query": "zašto upload puca na 87 posto",
+   "expect": "watchdog"
+  },
+  {
+   "kind": "heldout4",
+   "query": "kako se zove server za build prodavnice",
+   "expect": "203.0.113.50"
+  },
+  {
+   "kind": "heldout4",
+   "query": "gde se čuva lista želja",
+   "expect": "WishlistStore.ts"
+  },
+  {
+   "kind": "heldout4",
+   "query": "what is the baud rate of the serial port",
+   "expect": "115200"
+  },
+  {
+   "kind": "heldout4",
+   "query": "ko dobija mesečni izvoz faktura",
+   "expect": "Jelena"
   }
  ],
  "handoff_expect": {

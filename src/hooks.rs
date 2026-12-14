@@ -349,7 +349,7 @@ fn auto_init(st: &Store, home: &std::path::Path, cwd: &std::path::Path) -> Optio
         return None;
     }
     let out = ident::init(st, cwd, None, None).ok()?;
-    if let Ok((_, cfg)) = snapshot::policy_for(st, &out.ident) {
+    if let Ok(cfg) = snapshot::config_for(st, &out.ident) {
         let _ = crate::integrate::git_exclude(root, &cfg.export_dir, true);
     }
     ident::resolve(st, cwd).ok().flatten()
@@ -404,7 +404,7 @@ fn session_start(c: &mut Ctx) -> Result<(String, i32)> {
         return Ok((msg.map(|m| json!({"systemMessage": m}).to_string()).unwrap_or_default(), 0));
     };
     let mut id2 = id.clone();
-    let cfg = snapshot::policy_for(st, &id)?.1;
+    let cfg = snapshot::config_for(st, &id)?;
     let h = handoff::resume(st, &mut id2, ResumeOpts { task: None, session: Some(&sid), prompt: None, budget_tokens: cfg.resume_budget, record_delivery: true, bind: !matches!(source.as_str(), "startup" | "clear") })?;
     spawn_background(&["drain", "--scan", "--cwd", &id.loc.root.to_string_lossy(), "--budget-ms", "20000"]);
     let mut ctx = h.text.clone();
@@ -462,7 +462,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
     let mut extra = String::new();
     let task_id = if cont {
         let mut id2 = id.clone();
-        let cfg = snapshot::policy_for(st, &id)?.1;
+        let cfg = snapshot::config_for(st, &id)?;
         let h = handoff::resume(st, &mut id2, ResumeOpts { task: None, session: Some(&sid), prompt: Some(&prompt), budget_tokens: cfg.resume_budget, record_delivery: true, bind: true })?;
         extra = h.text.clone();
         h.task_id
@@ -637,7 +637,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
 /// Small relevant context delta (budget ~250 tokens). Same evidence is re-sent only if changed
 /// or after a context reset (epoch bump on compact/clear/resume).
 pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str) -> Result<String> {
-    let cfg = snapshot::policy_for(st, id)?.1;
+    let cfg = snapshot::config_for(st, id)?;
     let budget = cfg.delta_budget;
     let epoch: i64 = st.conn.query_row("SELECT context_epoch FROM sessions WHERE id=?", [sid], |r| r.get(0)).unwrap_or(0);
     // hybrid when the resident encoder answers (a few ms), lexical otherwise; personal and global
@@ -771,7 +771,7 @@ fn pre_tool(c: &mut Ctx) -> Result<(String, i32)> {
     }
     // Strict mode preflight (only at this supported boundary, only for mutations).
     if let Some(st) = c.st.as_ref() {
-        let cfg = snapshot::policy_for(st, &id)?.1;
+        let cfg = snapshot::config_for(st, &id)?;
         if cfg.strict && (MUTATING_TOOLS.contains(&tool.as_str()) || tool == "Bash") {
             let fresh: i64 = st
                 .conn

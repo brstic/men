@@ -43,12 +43,6 @@ fn first_upper(s: &str) -> String {
 
 /// Statements found in one prompt (at most 4).
 pub fn statements(prompt: &str) -> Vec<Stmt> {
-    let remember = re(&REMEMBER, r"(?i)^(?:please\s+|molim te\s+|hey\s+)?(?:remember|note down|keep in mind|zapamti|upamti|zabeleži|zabelezi|imaj na umu)\s*(?:that|da|:|,)?\s+(.+)$");
-    let rule = re(&RULE, r"(?i)^(?:from now on|always|never|don't ever|do not ever|don't touch|do not touch|never touch|ne diraj|ne menjaj|nemoj da diraš|nemoj da diras|od sada(?: pa nadalje)?|uvek|nikad|nikada)\b[,:]?\s+(.+)$");
-    let my = re(&MY, r"(?i)^(?:my|moj|moja|moje)\s+([\p{L} -]+?)\s+(?:is|are|je|su)\s+(.+)$");
-    let reply = re(&REPLY, r"(?i)^(?:please\s+)?(?:(?:always\s+)?(?:reply|answer|respond|write|talk)(?: to me)?\s+(?:in|on)\s+(english|serbian|srpski|engleski|german|french|spanish|[a-z]+ish)\b.*|odgovaraj(?: mi)?(?: uvek)?\s+(?:na\s+)?(srpskom|engleskom|kratko|ukratko|detaljno)\b.*)$");
-    let name = re(&NAME, r"(?i)^(?:my name is|call me|zovem se|ja sam)\s+([\p{Lu}][\p{L}'-]+(?:\s+[\p{Lu}][\p{L}'-]+)?)\s*$");
-    let prefer = re(&PREFER, r"(?i)^(?:i (?:always )?prefer|i like|i hate|i don't like|više volim|vise volim|volim|ne volim|preferiram)\s+(.+)$");
     let mut out = vec![];
     // sentences end at . ! ? followed by a space or the end ("ana.kovac@x.com" and "v1.2" stay whole); a
     // clause after a comma may carry its own statement ("I work from Belgrade, so my timezone is …")
@@ -71,6 +65,26 @@ pub fn statements(prompt: &str) -> Vec<Stmt> {
             clauses.push(rest.trim().to_string());
         }
     }
+    // every pattern starts with one of these words: skip compiling the regexes (a few ms in a
+    // short-lived hook process) when no clause starts with one
+    const LEADS: &[&str] = &[
+        "please", "molim", "hey", "remember", "note", "keep", "zapamti", "upamti", "zabele", "imaj", "from", "always", "never", "don't", "do not",
+        "ne diraj", "ne menjaj", "nemoj", "od sada", "uvek", "nikad", "my", "moj", "reply", "answer", "respond", "write", "talk", "odgovaraj",
+        "call me", "zovem", "ja sam", "i ", "više", "vise", "volim", "ne volim", "preferiram",
+    ];
+    let starts = |c: &str| {
+        let l = c.trim_start_matches(['-', '*', '•', ' ']).to_lowercase();
+        LEADS.iter().any(|w| l.starts_with(w))
+    };
+    if !clauses.iter().any(|c| starts(c)) {
+        return out;
+    }
+    let remember = re(&REMEMBER, r"(?i)^(?:please\s+|molim te\s+|hey\s+)?(?:remember|note down|keep in mind|zapamti|upamti|zabeleži|zabelezi|imaj na umu)\s*(?:that|da|:|,)?\s+(.+)$");
+    let rule = re(&RULE, r"(?i)^(?:from now on|always|never|don't ever|do not ever|don't touch|do not touch|never touch|ne diraj|ne menjaj|nemoj da diraš|nemoj da diras|od sada(?: pa nadalje)?|uvek|nikad|nikada)\b[,:]?\s+(.+)$");
+    let my = re(&MY, r"(?i)^(?:my|moj|moja|moje)\s+([\p{L} -]+?)\s+(?:is|are|je|su)\s+(.+)$");
+    let reply = re(&REPLY, r"(?i)^(?:please\s+)?(?:(?:always\s+)?(?:reply|answer|respond|write|talk)(?: to me)?\s+(?:in|on)\s+(english|serbian|srpski|engleski|german|french|spanish|[a-z]+ish)\b.*|odgovaraj(?: mi)?(?: uvek)?\s+(?:na\s+)?(srpskom|engleskom|kratko|ukratko|detaljno)\b.*)$");
+    let name = re(&NAME, r"(?i)^(?:my name is|call me|zovem se|ja sam)\s+([\p{Lu}][\p{L}'-]+(?:\s+[\p{Lu}][\p{L}'-]+)?)\s*$");
+    let prefer = re(&PREFER, r"(?i)^(?:i (?:always )?prefer|i like|i hate|i don't like|više volim|vise volim|volim|ne volim|preferiram)\s+(.+)$");
     for raw in clauses.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()) {
         if out.len() >= 4 || raw.contains('`') && raw.len() > 200 {
             break;

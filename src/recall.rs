@@ -421,6 +421,10 @@ pub fn terms(q: &str) -> Terms {
             if let Some(base) = st.strip_suffix("ic").filter(|b| b.len() >= 4 && st.len() < f.len()) {
                 g.prefix.push(base.to_string());
             }
+            // short nouns take -ov-/-ev- in the plural (logovi → log, fajlovi → fajl, testovi → test)
+            if let Some(base) = st.strip_suffix("ov").or_else(|| st.strip_suffix("ev")).filter(|b| b.len() >= 3 && st.len() < f.len()) {
+                g.prefix.push(base.to_string());
+            }
             if st.chars().count() >= 3 {
                 g.prefix.push(st);
             }
@@ -443,6 +447,16 @@ pub fn terms(q: &str) -> Terms {
                     for e in *ex {
                         if !g.exact.iter().any(|x| x == e) {
                             g.exact.push(e.to_string());
+                        }
+                    }
+                    // Serbian synonyms meet through the English pivot (najveći ↔ maksimalni, both "maximum"):
+                    // another stem whose expansion shares the entry's first (defining) English word
+                    if let Some(head) = ex.first() {
+                        for (l2, ex2) in LEXICON {
+                            let f2 = fold(l2);
+                            if f2 != fs && !l2.contains(' ') && f2.len() >= 4 && ex2.first() == Some(head) && !g.prefix.contains(&f2) {
+                                g.prefix.push(f2);
+                            }
                         }
                     }
                 } else if fs.len() >= 3 && ex.iter().any(|e| forms.iter().any(|x| x == e)) && !g.prefix.contains(&fs) {
@@ -600,7 +614,8 @@ fn group_match_expr(g: &Group, with_prefix: bool) -> String {
 /// Concept weights from (bounded) document frequency: rare concepts weigh more; a name that occurs
 /// nowhere in the corpus weighs a lot (the query is about something we have no evidence for), while an
 /// unknown ordinary word (untranslated filler) weighs little.
-fn weigh_groups(st: &Store, proj: &str, groups: &mut [Group]) {
+/// `with_code`: count code occurrences too (skipped for a memory-only search, e.g. from a hook).
+fn weigh_groups(st: &Store, proj: &str, groups: &mut [Group], with_code: bool) {
     if groups.len() < 2 {
         return;
     }
@@ -620,7 +635,7 @@ fn weigh_groups(st: &Store, proj: &str, groups: &mut [Group]) {
                 .query_row("SELECT count(*) FROM (SELECT rowid FROM fts_mem WHERE fts_mem MATCH ?1 AND (project=?2 OR project IS NULL) LIMIT 30)", params![m, proj], |r| r.get::<_, i64>(0))
                 .unwrap_or(0);
         }
-        let c = group_match_expr(g, false);
+        let c = if with_code { group_match_expr(g, false) } else { String::new() };
         if !c.is_empty() {
             df += st.conn.query_row("SELECT count(*) FROM (SELECT rowid FROM fts_code WHERE fts_code MATCH ?1 LIMIT 30)", params![c], |r| r.get::<_, i64>(0)).unwrap_or(0);
         }
@@ -775,14 +790,18 @@ fn projects_in_scope(st: &Store, id: &Ident, scope: &str) -> Vec<String> {
 
 pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
     let t0 = now_ms();
+    crate::util::mark("recall: start");
     let it = intent(a.query);
     let mut tm = terms(a.query);
+    crate::util::mark("recall: terms");
     let as_of = a.as_of.or_else(|| {
         let l = fold(a.query);
         if ["proslog", "prosle", "last ", "juce", "yesterday", "pre nedelju"].iter().any(|w| l.contains(w)) { crate::util::parse_when(a.query) } else { None }
     });
     let projects = projects_in_scope(st, id, a.scope);
-    weigh_groups(st, &projects[0], &mut tm.groups);
+    crate::util::mark("recall: projects");
+    let memory_only = matches!(a.kind, Some("memory") | Some("event") | Some("decision"));
+    weigh_groups(st, &projects[0], &mut tm.groups, !memory_only);
     let want = |k: &str| a.kind.is_none() || a.kind == Some("all") || a.kind == Some(k) || (k == "symbol" && a.kind == Some("code"));
     let mut hits: Vec<Hit> = vec![];
     let all_terms: Vec<String> = tm.raw.iter().chain(tm.expanded.iter()).cloned().collect();
@@ -799,6 +818,7 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
     // one query vector for both passes (with the resident encoder each call is a socket round trip)
     let mut qvec: Option<Option<Vec<f32>>> = None;
     let mut qv_of = |q: &str| -> Option<Vec<f32>> { qvec.get_or_insert_with(|| crate::embed::query_vec(&st.home, q, crate::embed::mode())).clone() };
+    crate::util::mark("recall: parsed");
     if !a.lexical_only && (want("memory") || want("event")) {
         semantic_state = "unavailable";
         if let Some(qv) = qv_of(a.query) {
@@ -810,6 +830,7 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
             }
         }
     }
+    crate::util::mark("recall: semantic neighbours");
     // semantic code: symbols of the current code whose name/doc/body is close in meaning
     let mut sem_syms: Vec<(String, f32)> = vec![];
     if !a.lexical_only && as_of.is_none() && (want("symbol") || want("code")) {
@@ -1141,6 +1162,7 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
                 });
             }
         }
+        crate::util::mark("recall: code sources");
         // ---- memories & events ----
         // Inflection-tolerant: Serbian stems go in as prefix queries; hex constants and quoted strings as phrases.
         let mem_q: Vec<String> = tm.groups.iter().map(|g| group_match_expr(g, true)).filter(|e| !e.is_empty()).collect();
@@ -1353,13 +1375,20 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
             }
         }
     }
+    crate::util::mark("recall: memories and events");
     // Intent- and coverage-aware re-ranking over all sources.
     let side_intent = matches!(it, Intent::Why | Intent::Tried | Intent::May);
     // a question about the user themself ("my editor", "what laptop does the user have", "koji je moj mejl")
+    let qwords: Vec<String> = fold(a.query).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.to_string()).collect();
+    let qjoined = format!(" {} ", qwords.join(" "));
     let personal_intent = {
-        static P: OnceLock<Regex> = OnceLock::new();
-        P.get_or_init(|| Regex::new(r"(?i)(?:^|\W)(?:i|i'm|my|me|mine|myself|the user|user's|moj|moja|moje|mog|mom|mene|meni|mi|ja|korisnik\w*)(?:\W|$)|\b\w{3,}(?:im|am)\b\s*\??$").unwrap())
-            .is_match(a.query)
+        const P: &[&str] = &["i", "my", "me", "mine", "myself", "moj", "moja", "moje", "mog", "mom", "mene", "meni", "mi", "ja"];
+        qwords.iter().any(|w| P.contains(&w.as_str()) || w.starts_with("korisnik"))
+            || qjoined.contains(" the user ")
+            || qjoined.contains(" user s ")
+            || qjoined.contains(" i m ")
+            // a Serbian first-person verb at the end ("… na kom laptopu radim")
+            || qwords.last().map(|w| w.len() >= 5 && (w.ends_with("im") || w.ends_with("am"))).unwrap_or(false)
     };
     let personal_ids: std::collections::HashSet<String> = if personal_intent {
         let ids: Vec<&str> = hits.iter().filter(|h| h.kind.starts_with("memory")).map(|h| h.id.as_str()).collect();
@@ -1375,16 +1404,23 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
     };
     // "When / how long …?": the expected answer is a time span or a date; candidates that contain one
     // are preferred (answer-type matching).
-    let asks_time = {
-        static Q: OnceLock<Regex> = OnceLock::new();
-        Q.get_or_init(|| Regex::new(r"(?i)(?:^|\W)(?:kada|kad|when|how long|koliko dugo|do kada|until when|od kada|since when)(?:\W|$)").unwrap()).is_match(a.query)
-    };
+    // (plain word checks: hooks are short-lived processes and every regex compiles anew in each one)
+    let asks_time = ["kada", "kad", "when"].iter().any(|w| qwords.iter().any(|x| x == w))
+        || [" how long ", " koliko dugo ", " until when ", " since when "].iter().any(|p| qjoined.contains(p));
     static SPAN: OnceLock<Regex> = OnceLock::new();
-    let span = SPAN.get_or_init(|| {
+    let span = || SPAN.get_or_init(|| {
         Regex::new(r"(?i)\b\d+\s*(?:s|ms|sec\w*|sekund\w*|min\w*|h|sat\w*|hours?|dan\w*|days?|nedelj\w*|weeks?|mesec\w*|meseci|months?|godin\w*|years?)\b|\b(?:19|20)\d\d-\d\d-\d\d\b|strtotime|expires?_?(?:at|in)?|ttl\b").unwrap()
     });
+    // "Who …?": the answer names a person or an organisation (an e-mail address, "Name Surname")
+    let asks_who = qwords.first().map(|w| ["ko", "koga", "kome", "who", "whom", "whose"].contains(&w.as_str())).unwrap_or(false)
+        || [" sa kim ", " s kim ", " kod koga "].iter().any(|p| qjoined.starts_with(p));
+    static WHO: OnceLock<Regex> = OnceLock::new();
+    let who = || WHO.get_or_init(|| Regex::new(r"[\w.+-]+@[\w-]+\.[\w.]+|\b\p{Lu}\p{Ll}+ \p{Lu}\p{Ll}+(?:ić|ic|ović|ević)\b").unwrap());
     for h in hits.iter_mut() {
-        if asks_time && span.is_match(&h.text) {
+        if asks_time && span().is_match(&h.text) {
+            h.score += 1.5;
+        }
+        if asks_who && h.kind.starts_with("memory") && who().is_match(&h.text) {
             h.score += 1.5;
         }
         let hay = Hay::new(&h.text);

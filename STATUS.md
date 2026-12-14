@@ -10,8 +10,8 @@ Every item of `docs/PLAN-2026-12.md` was checked against the code. What was miss
 
 | Plan | State | Where / evidence |
 |---|---|---|
-| F0.2 rotation 7 daily + 4 weekly | ✅ new | `backup::prune_db_snapshots`, unit test `rotation_tests` |
-| F0.3 second destination | — | your decision: only `/Volumes/WORK` |
+| F0.2 rotation 7 daily + 4 weekly | ✅ new | `backup::prune_db_snapshots`, unit test `rotation_tests`; a bug that cut every backup to 3 copies fixed (test in `tests/memory.rs`) |
+| F0.3 second destination | ✅ new (off) | `auto_backup_dest2` / System → Backup → Second destination; off, as you chose only `/Volumes/WORK` |
 | F0.4 red only after 48 h / on failure | ✅ new | UI attention, `men status` "LATE (> 48 h)" |
 | F0.5 copy before a schema migration | ✅ new | `store::migrate` → `backups/pre-migration/` (newest 3) |
 | F1.4 commit messages as events | ✅ new | `hooks::is_git_commit` + event `commit`, test in `tests/memory.rs` |
@@ -26,7 +26,7 @@ Every item of `docs/PLAN-2026-12.md` was checked against the code. What was miss
 | F8.2 automatic memory test | ✅ new | `men eval capture`: 12/19 deterministic, 18–19/19 with haiku, 0 secrets |
 | F8.3 eval on your data | ✅ new | `men eval real`: R@5 180/200 — report only in `bench/`, never committed |
 | F8.4 live `claude -p` | ✅ new | `examples/live_global.sh`: new repo knows your preference (A) and a person (B) |
-| F8.5 hook latency with semantics | ✅ measured | p95 32 ms (small store); 31–37 ms on the 367 MB store (3 runs, load 6–8) |
+| F8.5 hook latency with semantics | ✅ measured | p95 32 ms (small store); 28.6–29.6 ms on the 367 MB store (6 measurements, load 4.5–7.8) |
 | F2, F4, F5.1–5.2, F6.1, F7 (rest), F9 | ✅ earlier | sections below (2026-12-13) |
 
 Bugs found by the new measurements and fixed: a password written in prose reached the journal (`prose_secret` rule);
@@ -34,7 +34,7 @@ haiku citing whole lines made every record of a consolidation fail the citation 
 their full name (now a unique first name, Serbian cases included); entities waited for the maintenance tick (now in
 every drain and before `men_entity`); two extra fsyncs per prompt (WAL checkpoint on exit, re-binding a bound task)
 and one per delivered item; `nearest()` read all 87k vectors to use 6k; sentence splitting broke e-mail addresses.
-Tests: 64 (unit 22, acceptance 10, authority 7, global 1, memory 3, realworld 9, remote 1, scenarios 8, ui 3), all passing.
+Tests: 65 (unit 22, acceptance 10, authority 7, global 1, memory 4, realworld 9, remote 1, scenarios 8, ui 3), all passing.
 
 Afterwards (same day): fresh held-out sets v2/v3 (13/16 each on first run); the intent of a question follows the word it
 starts with; diminutives; "where" questions follow a fact to the file it names; "when/how long" prefers time spans;
@@ -211,7 +211,7 @@ Hooks and MCP are not affected (Claude Code starts them, and it has access).
 
 ```sh
 cd /Volumes/WORK/MEN/engine
-cargo test --release                                   # 64 tests
+cargo test --release                                   # 65 tests
 ./examples/vertical_slice.sh                           # phase 1 (protocol-faithful hook payloads)
 ./target/release/men eval run tests/eval/dataset-v3.json   # 193 questions (also v2, v1; --lexical)
 ./target/release/men eval capture tests/eval/capture-v1.json --llm   # automatic memory (one haiku call)
@@ -265,15 +265,15 @@ importance; 10 MCP tools with JSON Schema and error codes; integration (project 
 backup (automatic, rotated)/restore/verify/forget with a tombstone ledger; MEN Hub (sync, MCP over HTTP, UI login);
 the "Brain" web UI with a review queue; benchmarks and four evaluations.
 
-**Measured** (docs/BENCHMARKS.md, docs/results/): eval v3 R@5 193/199 (FTS 129), R@1 163/199, MRR 0.882, negatives
-26/26, outdated-above-current 0/15, fresh held-out 13/16 (twice), p95 3.3 ms; eval v2 R@5 108/108; automatic memory 12/19
-deterministic, 18–19/19 with haiku, 0 secrets; your data R@5 186/200; prompt hook p95 32 ms (small store) / 31–37 ms
+**Measured** (docs/BENCHMARKS.md, docs/results/): eval v3 R@5 211/215, R@1 179/215, MRR 0.894, negatives
+26/26, outdated-above-current 0/15, fresh held-out 42/48 over three sets, p95 3.3 ms; eval v2 R@5 108/108; automatic memory 12/19
+deterministic, 18–19/19 with haiku, 0 secrets; your data R@5 187/200; prompt hook p95 32 ms (small store) / 29 ms
 (367 MB store); 100k files (2026-11-30): hook p95 19.8 ms, scan 1,763 files/s.
 
 **Verified live:** `examples/live_claude.sh` (handoff with no memory-tool call, refused self-confirmation of a rule),
 `examples/live_global.sh` (a new repo knows your preference and a person from another project), LLM consolidation on a
 copy of your store, the hub in a Linux Docker container (sync of 188 records, `/mcp` recall), the full test suite on
-Debian (Docker, arm64): 64/64.
+Debian (Docker, arm64 and x86-64): 64/64.
 
 **Unverified:** the hub on a real server over the internet (TLS via Caddy, firewall, several machines for days);
 interactive MCP approval; live
@@ -281,24 +281,23 @@ compaction (fixture only); live `PermissionDenied`; MCP 2026-07-28 `server/disco
 
 ## Limitations (honestly)
 
-- **Hook latency on a big store:** p95 of the prompt hook on the 367 MB store is 31–34 ms with words only and 33–37 ms
-  with the resident encoder (three runs, load average 6–8, external USB SSD). Half of it is the durable write; the plan's
-  ≤ 35 ms holds on a warm store, not always on a cold one under load.
+- **Hook latency:** p95 of the prompt hook on the 367 MB store is 28.6–29.6 ms (under the plan's 35 ms); more than half
+  of it is the durable write (`F_FULLFSYNC` on an external USB SSD), so a slower disk or heavy I/O moves it directly.
 - Search by meaning needs the resident encoder (`men ui`); without it hooks fall back to words (150 ms deadline).
-- **Unseen questions:** on question sets written before their first run, R@5 is 13/16 (81 %) — twice (held-out v2 before
-  its fixes, held-out v3). The plan's 13/14 (93 %) is reached only on the original set, which has since been seen.
+- **Unseen questions:** three sets written before their first run: 13/16, 13/16, 16/16 — 42/48 (88 %) together, below
+  the plan's 13/14 (93 %). The latest set alone (16/16) meets it, but it was easier (plain FTS 12/16 vs 9/16).
 - Symbol references are **syntactic** (tree-sitter identifiers); no LSP confirmation.
 - Attribution of changes made from Bash/an editor is **probabilistic** (tool window + mtime); on overlap → `uncertain`.
 - Deduplication of UserPromptSubmit without `prompt_id` is approximate (hash of the raw stdin).
 - The MCP server does not receive `session_id`; it infers it only when it is unique.
 - Deterministic extraction is precise but narrow (sentence-initial forms); narrative facts need the LLM pass.
-- Linux: the full test suite passes on Debian bookworm (arm64, Docker); x86-64 Linux and long-running use are untested.
+- Linux: the full test suite passes on Debian bookworm, arm64 and x86-64 (Docker; x86-64 emulated); long-running use is untested.
 - Disk: the trigram index is the largest part of the store (see BENCHMARKS); it can be turned off (`trigram: false`).
 - The transcript adapter targets an undocumented format; it reports "unsupported" instead of guessing.
 
 ## Next steps (proposal)
 
-1. Run the hub on a real server for a week with two machines (needs a server and your go-ahead); CI on x86-64 Linux.
+1. Run the hub on a real server for a week with two machines (needs a server and your go-ahead).
 2. Hook latency on big stores: keep the store open in the resident process and let hooks hand events to it over the
    socket (one durable write there, the hook returns after the ACK).
 3. LSP-based confirmation of semantic references.
