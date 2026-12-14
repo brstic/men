@@ -275,7 +275,8 @@ deterministic, 18–19/19 with haiku, 0 secrets; your data R@5 187/200; prompt h
 copy of your store, the hub in a Linux Docker container (sync of 188 records, `/mcp` recall), the full test suite on
 Debian (Docker, arm64 and x86-64): 64/64.
 
-**Unverified:** the hub on a real server over the internet (TLS via Caddy, firewall, several machines for days);
+**Unverified:** the hub on a real server over the internet (TLS via Caddy, firewall, several machines for days) —
+your decision on 2026-12-14: skipped for now;
 interactive MCP approval; live
 compaction (fixture only); live `PermissionDenied`; MCP 2026-07-28 `server/discover` against a live client.
 
