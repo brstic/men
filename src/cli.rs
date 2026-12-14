@@ -53,6 +53,9 @@ pub enum Cmd {
         /// Only initialize: do not connect this folder to Claude Code (hooks, MCP, CLAUDE.md block)
         #[arg(long)]
         no_integrate: bool,
+        /// Record the folder even if it looks like a folder of projects (home, Desktop, ~/Projects…)
+        #[arg(long)]
+        force: bool,
     },
     /// Add MCP, hooks and the CLAUDE.md block (shows a diff); initializes the folder first if needed
     Integrate {
@@ -194,7 +197,7 @@ pub enum Cmd {
         #[arg(long)]
         path: Option<String>,
     },
-    /// Forget permanently: memory|event|path|text <target>  (without --yes: preview of the consequences only)
+    /// Forget permanently: memory|event|path|text|project <target>  (without --yes: preview of the consequences only)
     Forget {
         kind: String,
         target: String,
@@ -401,6 +404,228 @@ fn exe() -> String {
     std::env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok()).map(|p| p.to_string_lossy().to_string()).unwrap_or("men".into())
 }
 
+/// A folder that holds projects rather than being one: home, Desktop/Documents/Downloads, the filesystem
+/// root, or a folder with several project folders directly inside. `None` = fine to record as one project.
+pub fn broad_folder(d: &Path) -> Option<String> {
+    let d = fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+    if ident::locate(&d).map(|l| l.git_dir.is_some()).unwrap_or(false) {
+        return None; // inside a git repo: the repo is the project
+    }
+    let home = std::env::var("HOME").ok().map(PathBuf::from).and_then(|h| fs::canonicalize(h).ok());
+    if d.parent().is_none() {
+        return Some("the root of the disk".into());
+    }
+    if let Some(h) = &home {
+        if &d == h {
+            return Some("your home folder".into());
+        }
+        if d.parent() == Some(h.as_path()) {
+            let n = d.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            if ["Desktop", "Documents", "Downloads", "Library", "Pictures", "Movies", "Music", "Applications"].contains(&n.as_str()) {
+                return Some(format!("your {n} folder"));
+            }
+        }
+    }
+    let projects = project_subfolders(&d, 4);
+    if projects.len() >= 3 {
+        return Some(format!("a folder of projects ({}, …)", projects.join(", ")));
+    }
+    None
+}
+
+/// Up to `max`+1 direct subfolders that look like projects of their own.
+fn project_subfolders(d: &Path, max: usize) -> Vec<String> {
+    const MARKS: &[&str] = &[".git", ".men-id", "package.json", "Cargo.toml", "pyproject.toml", "go.mod", "CMakeLists.txt", "Makefile", "pom.xml", "build.gradle", "composer.json", "Gemfile", "requirements.txt"];
+    let mut out = vec![];
+    if let Ok(rd) = fs::read_dir(d) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() && MARKS.iter().any(|m| p.join(m).exists()) {
+                out.push(e.file_name().to_string_lossy().to_string());
+                if out.len() > max {
+                    break;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `men init` on a terminal: steps, a progress bar, questions instead of surprises, readable errors.
+fn init_interactive(d: &Path, name: Option<&str>, link: Option<&str>, no_scan: bool, no_integrate: bool, force: bool) -> Result<i32> {
+    use crate::tty;
+    let folder = d.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| d.display().to_string());
+    tty::title("MEN", &format!("init · {}", d.display()));
+    let mut st = match Store::open(30_000) {
+        Ok(s) => s,
+        Err(e) => {
+            tty::fail("Memory store", &tty::friendly(&e));
+            return Ok(1);
+        }
+    };
+    let existing = ident::resolve(&st, d)?;
+    if existing.is_none() && !force {
+        if let Some(why) = broad_folder(d) {
+            tty::warn("Careful", &format!("{} is {why}.", tty::bold(&folder)));
+            tty::note("MEN works best per project: run `men init` inside the project folder you mean.");
+            println!();
+            if !tty::confirm(&format!("Record the whole {} folder as ONE project anyway?", tty::bold(&folder))) {
+                println!();
+                tty::note("Nothing was changed.");
+                println!();
+                return Ok(0);
+            }
+            println!();
+        }
+    }
+    let out = match ident::init(&st, d, name, link) {
+        Ok(o) => o,
+        Err(e) => {
+            tty::fail("Project", &tty::friendly(&e));
+            return Ok(1);
+        }
+    };
+    let mut id = out.ident.clone();
+    ident::refresh_head(&mut id);
+    let pname: String = st.conn.query_row("SELECT name FROM projects WHERE id=?", [&id.project_id], |r| r.get(0)).unwrap_or_default();
+    let canon_d = fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+    if out.created {
+        tty::ok("Project", &format!("{} {}", tty::bold(&pname), tty::dim(&format!("· new · {}", if id.loc.git_dir.is_some() { format!("git, {}", id.loc.branch.as_deref().unwrap_or("detached")) } else { "folder without git".into() }))));
+    } else if id.loc.root != canon_d {
+        tty::ok("Project", &format!("{} {}", tty::bold(&pname), tty::dim("· already set up")));
+        tty::note(&format!("this folder is part of it — the project starts at {}", id.loc.root.display()));
+    } else {
+        tty::ok("Project", &format!("{} {}", tty::bold(&pname), tty::dim("· already set up — checking for changes")));
+    }
+    for (p, r) in &out.clone_hint {
+        tty::note(&format!("same history as project {p} ({r}); if this is a clone of it: men init --link {p}"));
+    }
+    let cfg = snapshot::policy_for(&st, &id)?.1;
+    integrate::git_exclude(&id.loc.root, &cfg.export_dir, true)?;
+    if !no_integrate {
+        if integrate::status(&id.loc.root)["global"] == true {
+            tty::ok("Claude Code", &format!("connected {}", tty::dim("· global, every folder")));
+        } else {
+            let r = integrate::plan(&id.loc.root, &exe(), true, false).and_then(|p| {
+                let bdir = st.home.join("integrations").join(&id.worktree_id).join(now_ms().to_string());
+                p.apply(&bdir)
+            });
+            match r {
+                Ok(n) if n > 0 => {
+                    tty::ok("Claude Code", &format!("connected {}", tty::dim("· hooks, MCP, CLAUDE.md block")));
+                    tty::note("on first start Claude Code asks you to approve the MCP server 'men'");
+                }
+                Ok(_) => tty::ok("Claude Code", &format!("connected {}", tty::dim("· already"))),
+                Err(e) => tty::fail("Claude Code", &tty::friendly(&e)),
+            }
+        }
+    }
+    if !no_scan {
+        let step = tty::Step::start("Reading files", "looking around…", Some(snapshot::scan_progress));
+        match snapshot::scan(&mut st, &id, "init", None, None) {
+            Ok(sc) if sc.skipped_locked => step.ok(&tty::dim("another scan of this folder is running; it finishes in the background")),
+            Ok(sc) => {
+                let get = |k: &str| sc.by_status.get(k).copied().unwrap_or(0) as usize;
+                let kept = get("captured") + get("redacted");
+                let mut extra = vec![];
+                if get("redacted") > 0 {
+                    extra.push(format!("{} with secrets removed", tty::thousands(get("redacted"))));
+                }
+                if get("excluded") + get("metadata_only") > 0 {
+                    extra.push(format!("{} skipped (ignored, binary or large)", tty::thousands(get("excluded") + get("metadata_only"))));
+                }
+                let what = if sc.changed == 0 { "nothing changed".to_string() } else { format!("{} files remembered", tty::thousands(kept)) };
+                step.ok(&format!("{what} {}", tty::dim(&format!("· {}{}", tty::secs(sc.millis), if extra.is_empty() { String::new() } else { format!(" · {}", extra.join(" · ")) }))));
+            }
+            Err(e) => {
+                step.fail(&tty::friendly(&e));
+                return Ok(1);
+            }
+        }
+        let step = tty::Step::start("Indexing", "making it searchable…", None);
+        match indexer::drain(&mut st, 120_000) {
+            Ok(_) => {
+                let ms = step.elapsed_ms();
+                step.ok(&format!("searchable {}", tty::dim(&format!("· {}", tty::secs(ms)))));
+            }
+            Err(e) => step.fail(&tty::friendly(&e)),
+        }
+    }
+    println!();
+    println!("  {} {}", tty::green("Ready."), "Open Claude Code here and work as usual — MEN remembers.");
+    tty::note(&format!("see it: http://127.0.0.1:7777 · undo: men forget project \"{pname}\""));
+    println!();
+    Ok(0)
+}
+
+/// `men forget project <name|id>`: preview, then (with --yes, or a typed confirmation on a terminal) remove it.
+fn forget_project_cmd(target: &str, yes: bool, j: bool) -> Result<i32> {
+    use crate::tty;
+    let mut st = Store::open(30_000)?;
+    let p = backup::project_plan(&st, target)?;
+    let size = if p.bytes >= 1 << 20 { format!("{:.1} MB", p.bytes as f64 / 1048576.0) } else { format!("{} KB", p.bytes / 1024) };
+    let tty_mode = !j && tty::interactive();
+    if tty_mode {
+        tty::title("MEN", &format!("forget project · {}", p.name));
+        for r in &p.roots {
+            tty::note(&r.display().to_string());
+        }
+        println!();
+        println!("  {}  {} files · {} events · {} entries of knowledge · {} stored", tty::red("●"), tty::thousands(p.files as usize), tty::thousands(p.events as usize), tty::thousands(p.memories as usize), size);
+        println!("     {}", tty::dim("removed for good; your files on disk are not touched; personal knowledge stays"));
+        println!();
+    } else if !j {
+        println!("Forget project {} ({}): {} files, {} events, {} knowledge entries, {size} stored; folders: {}", p.name, p.id, p.files, p.events, p.memories, p.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", "));
+    }
+    let go = if yes {
+        true
+    } else if tty_mode {
+        if agent_shell() {
+            false
+        } else {
+            let t = tty::ask(&format!("Type {} to confirm:", tty::bold(&p.name)));
+            t == p.name
+        }
+    } else {
+        false
+    };
+    if !go {
+        if tty_mode {
+            println!();
+            tty::note("Nothing was changed.");
+            println!();
+        } else if !j {
+            println!("Preview only. Repeat with --yes to execute.");
+        } else {
+            println!("{}", json!({"preview": true, "project": p.id, "name": p.name, "files": p.files, "events": p.events, "memories": p.memories, "bytes": p.bytes}));
+        }
+        return Ok(0);
+    }
+    if agent_shell() {
+        return refuse_agent(j, "permanent deletion of a project (men forget project … --yes)");
+    }
+    if tty_mode {
+        let step = tty::Step::start("Forgetting", "removing records, indexes and stored files…", None);
+        match backup::forget_project(&mut st, &p) {
+            Ok(()) => step.ok(&format!("{} is gone", tty::bold(&p.name))),
+            Err(e) => {
+                step.fail(&tty::friendly(&e));
+                return Ok(1);
+            }
+        }
+        println!();
+    } else {
+        backup::forget_project(&mut st, &p)?;
+        if j {
+            println!("{}", json!({"ok": true, "forgotten": p.id, "name": p.name}));
+        } else {
+            println!("project {} forgotten", p.name);
+        }
+    }
+    Ok(0)
+}
+
 fn integrate_global(install: bool, dry_run: bool, no_auto_init: bool, vectors: bool, ui: bool) -> Result<i32> {
     let st = Store::open(5000)?;
     let claude_dir = PathBuf::from(std::env::var("HOME").context("HOME is not set")?).join(".claude");
@@ -459,7 +684,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             let d = std::env::var("CLAUDE_PROJECT_DIR").map(PathBuf::from).unwrap_or_else(|_| cwd(&cli.cwd));
             mcp::serve(&d)?;
         }
-        Cmd::Init { home, name, link, no_scan, no_integrate } => {
+        Cmd::Init { home, name, link, no_scan, no_integrate, force } => {
             if let Some(h) = &home {
                 fs::create_dir_all(h)?;
                 let h = fs::canonicalize(h)?;
@@ -468,9 +693,18 @@ pub fn run(cli: Cli) -> Result<i32> {
                 fs::write(&pf, format!("{}\n", h.display()))?;
                 unsafe { std::env::set_var("MEN_HOME", &h) };
             }
-            let mut st = Store::open(5000)?;
+            if !j && crate::tty::interactive() {
+                return init_interactive(&cwd(&cli.cwd), name.as_deref(), link.as_deref(), no_scan, no_integrate, force);
+            }
+            // an interactive session waits for a busy store instead of failing after 5 s
+            let mut st = Store::open(30_000)?;
             let inst = st.installation_id()?;
             let d = cwd(&cli.cwd);
+            if !force && ident::resolve(&st, &d)?.is_none() {
+                if let Some(why) = broad_folder(&d) {
+                    bail!("{} is {why} — not one project. Run `men init` inside one of them, or `men init --force` to record the whole folder as one project.", d.display());
+                }
+            }
             let out = ident::init(&st, &d, name.as_deref(), link.as_deref())?;
             let mut id = out.ident.clone();
             ident::refresh_head(&mut id);
@@ -778,6 +1012,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             let v = serde_json::to_value(&d)?;
             print(j, &v, || format!("reindex: {} objects, {} symbols, {} events\n", d.objects, d.symbols, d.events));
         }
+        Cmd::Forget { kind, target, yes, exclude: _ } if kind == "project" => return forget_project_cmd(&target, yes, j),
         Cmd::Forget { kind, target, yes, exclude } => {
             let (mut st, id) = open_id(&cli.cwd)?;
             let target = if kind == "path" { snapshot::rel_path(&id, &target).unwrap_or(target) } else { target };

@@ -85,6 +85,12 @@ Restore works only into an **empty** installation and verifies the hash of every
 
 ## Deletion (`men forget`)
 
+A whole project: `men forget project <name|id>` — shows what goes (files, events, knowledge, stored bytes), then on a
+terminal asks you to type the project's name (or `--yes` in scripts; refused from Claude's own shell). Records,
+indexes, stored file contents and the `.men-id` marker go; your files on disk and personal/global knowledge stay.
+`men init` refuses a folder that holds projects (home, Desktop/Documents/Downloads, the disk root, or a folder with
+several project folders inside) unless you confirm on the terminal or pass `--force`.
+
 ```sh
 men forget memory D-…        # preview of the consequences
 men forget path secrets.txt --yes --exclude

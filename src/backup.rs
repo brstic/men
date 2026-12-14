@@ -446,3 +446,109 @@ mod rotation_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// What `men forget project` removes: counts for the preview.
+pub struct ProjectPlan {
+    pub id: String,
+    pub name: String,
+    pub roots: Vec<PathBuf>,
+    pub files: i64,
+    pub events: i64,
+    pub memories: i64,
+    pub bytes: u64,
+}
+
+/// Find a project by id or name.
+pub fn project_plan(st: &Store, target: &str) -> Result<ProjectPlan> {
+    let rows: Vec<(String, String)> = st
+        .conn
+        .prepare("SELECT id, name FROM projects WHERE id=?1 OR name=?1")?
+        .query_map([target], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let (id, name) = match rows.len() {
+        0 => anyhow::bail!("no project named '{target}' (men status --all lists them)"),
+        1 => rows[0].clone(),
+        _ => anyhow::bail!("several projects are named '{target}': use the id ({})", rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(", ")),
+    };
+    let roots: Vec<PathBuf> = st.conn.prepare("SELECT root FROM worktrees WHERE project_id=?")?.query_map([&id], |r| r.get::<_, String>(0))?.flatten().map(PathBuf::from).collect();
+    let one = |sql: &str| st.conn.query_row(sql, [&id], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    let files = one("SELECT COUNT(*) FROM current_files c JOIN worktrees w ON w.id=c.worktree_id WHERE w.project_id=? AND c.status NOT IN ('deleted','excluded')");
+    let events = one("SELECT COUNT(*) FROM events WHERE project_id=?");
+    let memories = one("SELECT COUNT(*) FROM memories WHERE project_id=? AND tombstoned=0 AND status='active'");
+    let bytes = dir_bytes(&st.home.join("objects").join(&id));
+    Ok(ProjectPlan { id, name, roots, files, events, memories, bytes })
+}
+
+fn dir_bytes(p: &Path) -> u64 {
+    let mut n = 0;
+    if let Ok(rd) = fs::read_dir(p) {
+        for e in rd.flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => n += dir_bytes(&e.path()),
+                Ok(m) => n += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    n
+}
+
+/// Remove a whole project: its records, indexes, stored file contents and the `.men-id` marker in its
+/// folders. Personal and global knowledge (not tied to the project) stays. A tombstone prevents a
+/// restore or a hub sync from bringing it back silently.
+pub fn forget_project(st: &mut Store, plan: &ProjectPlan) -> Result<()> {
+    let pid = plan.id.as_str();
+    let _ = st.conn.execute_batch("PRAGMA secure_delete=ON;");
+    let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let wt = "(SELECT id FROM worktrees WHERE project_id=?1)";
+    for sql in [
+        "INSERT INTO tombstones(id,target_kind,target,created_at,reason,project_id) VALUES(?2,'project',?1,?3,'user_forget_project',?1)",
+    ] {
+        tx.execute(sql, params![pid, new_id("X"), now_iso()])?;
+    }
+    let stmts: Vec<String> = vec![
+        "DELETE FROM fts_code WHERE rowid IN (SELECT oid FROM object_index WHERE scope=?1)".into(),
+        "DELETE FROM fts_tri WHERE rowid IN (SELECT oid FROM object_index WHERE scope=?1)".into(),
+        "DELETE FROM fts_sym WHERE rowid IN (SELECT id FROM symbols WHERE scope=?1)".into(),
+        "DELETE FROM symbols WHERE scope=?1".into(),
+        "DELETE FROM object_index WHERE scope=?1".into(),
+        "DELETE FROM index_queue WHERE scope=?1".into(),
+        "DELETE FROM objects WHERE scope=?1".into(),
+        "DELETE FROM fts_mem WHERE project=?1".into(),
+        "DELETE FROM vectors WHERE project=?1".into(),
+        "DELETE FROM links WHERE from_id IN (SELECT id FROM memories WHERE project_id=?1) OR to_id IN (SELECT id FROM memories WHERE project_id=?1)".into(),
+        "DELETE FROM links WHERE from_id IN (SELECT id FROM events WHERE project_id=?1)".into(),
+        "DELETE FROM entity_mentions WHERE project_id=?1".into(),
+        "DELETE FROM entities WHERE project_id=?1".into(),
+        "DELETE FROM memories WHERE project_id=?1".into(),
+        "DELETE FROM task_versions WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?1)".into(),
+        "DELETE FROM tasks WHERE project_id=?1".into(),
+        "DELETE FROM consolidation WHERE project_id=?1".into(),
+        "DELETE FROM export_pages WHERE project_id=?1".into(),
+        "DELETE FROM notes_state WHERE project_id=?1".into(),
+        format!("DELETE FROM checkpoints WHERE worktree_id IN {wt}"),
+        format!("DELETE FROM tool_calls WHERE worktree_id IN {wt}"),
+        format!("DELETE FROM current_files WHERE worktree_id IN {wt}"),
+        format!("DELETE FROM file_states WHERE worktree_id IN {wt}"),
+        format!("DELETE FROM scan_state WHERE worktree_id IN {wt}"),
+        format!("DELETE FROM snapshots WHERE worktree_id IN {wt}"),
+        "DELETE FROM sessions WHERE project_id=?1".into(),
+        "DELETE FROM events WHERE project_id=?1".into(),
+        "DELETE FROM worktrees WHERE project_id=?1".into(),
+        "DELETE FROM checkouts WHERE project_id=?1".into(),
+        "DELETE FROM projects WHERE id=?1".into(),
+    ];
+    for s in &stmts {
+        tx.execute(s, [pid]).with_context(|| s.clone())?;
+    }
+    tx.commit()?;
+    let _ = st.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let _ = fs::remove_dir_all(st.home.join("objects").join(pid));
+    for r in &plan.roots {
+        let m = r.join(".men-id");
+        if fs::read_to_string(&m).map(|s| s.contains("MEN identity")).unwrap_or(false) {
+            let _ = fs::remove_file(m);
+        }
+    }
+    Ok(())
+}

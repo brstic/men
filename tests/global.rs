@@ -142,3 +142,52 @@ fn one_command_per_folder_init_connects_and_integrate_initializes() {
     assert!(o.stdout.contains("global integration covers"), "{}", o.stdout);
     assert!(!d.join(".mcp.json").exists());
 }
+
+#[test]
+fn init_refuses_a_folder_of_projects_and_forget_project_removes_one_completely() {
+    let e = Env::new("broad");
+    let fake_home = e.base.join("user");
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    let h = fake_home.to_string_lossy().to_string();
+    let env: &[(&str, &str)] = &[("HOME", &h), ("PATH", "/usr/bin:/bin")];
+    // a folder that holds projects is not one project
+    let all = e.base.join("Projects");
+    for p in ["alpha", "beta", "gamma"] {
+        fs::create_dir_all(all.join(p)).unwrap();
+        fs::write(all.join(p).join("package.json"), "{}").unwrap();
+    }
+    let o = e.run(&all, &["init"], "", env);
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("folder of projects") && o.stderr.contains("--force"), "{}", o.stderr);
+    assert!(!all.join(".men-id").exists(), "nothing recorded");
+    let o = e.run(&fake_home, &["init"], "", env);
+    assert!(o.code != 0 && o.stderr.contains("home folder"), "{}", o.stderr);
+    // one of them is fine
+    let a = all.join("alpha");
+    fs::write(a.join("index.js"), "function hello(){ return 'zdravo' }\n").unwrap();
+    let o = e.run(&a, &["init", "--no-integrate"], "", env);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    e.run(&a, &["remember", "decision", "Alpha koristi Express"], "", env);
+    e.run(&a, &["remember", "preference", "--scope", "personal", "Volim kratke odgovore"], "", env);
+    assert!(e.run(&a, &["search", "zdravo"], "", env).stdout.contains("index.js"));
+    assert!(e.run(&a, &["search", "Express"], "", env).stdout.contains("Alpha koristi"));
+    // preview changes nothing; the agent shell cannot execute it
+    let o = e.run(&a, &["forget", "project", "alpha"], "", env);
+    assert!(o.stdout.contains("Preview only") && o.stdout.contains("alpha"), "{}", o.stdout);
+    let o = e.run(&a, &["forget", "project", "alpha", "--yes"], "", &[env[0], env[1], ("CLAUDECODE", "1")]);
+    assert_eq!(o.code, 3, "{}{}", o.stdout, o.stderr);
+    assert!(a.join(".men-id").exists());
+    let o = e.run(&a, &["forget", "project", "alpha", "--yes"], "", env);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(!a.join(".men-id").exists(), "the folder marker is gone");
+    assert!(a.join("index.js").exists(), "the user's files are untouched");
+    let db = rusqlite::Connection::open(e.home.join("men.db")).unwrap();
+    let n = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT COUNT(*) FROM projects"), 0);
+    assert_eq!(n("SELECT COUNT(*) FROM file_states") + n("SELECT COUNT(*) FROM events") + n("SELECT COUNT(*) FROM objects") + n("SELECT COUNT(*) FROM fts_code"), 0);
+    assert_eq!(n("SELECT COUNT(*) FROM memories WHERE scope='personal' AND title LIKE 'Volim kratke%'"), 1, "personal knowledge stays");
+    assert_eq!(n("SELECT COUNT(*) FROM memories WHERE title LIKE 'Alpha koristi%'"), 0);
+    // the folder can be set up again from scratch
+    let o = e.run(&a, &["init", "--no-integrate"], "", env);
+    assert!(o.code == 0 && o.stdout.contains("MEN initialized"), "{}", o.stdout);
+}

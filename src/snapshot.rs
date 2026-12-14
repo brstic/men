@@ -412,6 +412,14 @@ pub fn policy_for(st: &Store, id: &Ident) -> Result<(Policy, crate::policy::Proj
 /// Reconciliation scan: walk, stat-compare with `current_files`, hash only changed files.
 /// Single owner per worktree (flock). Resumable: a crashed scan leaves `scan_state=running`
 /// and the next scan continues the same snapshot; already-processed files compare equal.
+/// Files the running scan has to read / has read (for a progress bar in `men init`).
+pub static SCAN_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static SCAN_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn scan_progress() -> (usize, usize) {
+    (SCAN_DONE.load(std::sync::atomic::Ordering::Relaxed), SCAN_TOTAL.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pause_after: Option<usize>) -> Result<ScanResult> {
     let t0 = now_ms();
     let lockp = st.locks_dir().join(format!("scan-{}.lock", id.worktree_id));
@@ -546,6 +554,8 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
     if let Some(n) = pause_after {
         todo.truncate(n);
     }
+    SCAN_TOTAL.store(todo.len(), std::sync::atomic::Ordering::Relaxed);
+    SCAN_DONE.store(0, std::sync::atomic::Ordering::Relaxed);
     // Leave CPU for concurrent hooks: half the cores, small batches (short write-lock hold).
     let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2).clamp(1, 4);
     for chunk in todo.chunks(192) {
@@ -576,6 +586,7 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
         }
         let last = chunk.last().map(|s| s.as_str());
         flush(st, &mut batch, last)?;
+        SCAN_DONE.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
     }
     if paused {
         drop(guard);
