@@ -343,6 +343,11 @@ impl<'a> Walker<'a> {
                     self.excluded_dirs.push((rel, "nested_repository".into()));
                     continue;
                 }
+                // a folder set up as its own MEN project is that project's, not this one's
+                if p.join(".men-id").is_file() && p != self.root {
+                    self.excluded_dirs.push((rel, "nested_project".into()));
+                    continue;
+                }
                 match self.policy.classify(&rel) {
                     Class::Exclude(r) => {
                         if rel != ".git" {
@@ -360,6 +365,9 @@ impl<'a> Walker<'a> {
             } else {
                 if self.ignored(&p, false) {
                     continue; // gitignored file: counted in stats as gitignore (not individually listed)
+                }
+                if rel == ".men-id" {
+                    continue; // MEN's own marker is not the project's content
                 }
                 self.files.push(rel);
             }

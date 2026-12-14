@@ -201,12 +201,22 @@ pub struct InitOutcome {
 /// A new checkout of an already-known repository joins the existing project only via `link_to`.
 pub fn init(st: &Store, cwd: &Path, project_name: Option<&str>, link_to: Option<&str>) -> Result<InitOutcome> {
     if let Some(id) = resolve(st, cwd)? {
-        return Ok(InitOutcome { ident: id, created: false, clone_hint: vec![] });
+        // A folder without git inside another folder-project: `men init` here means THIS folder. (Inside a
+        // git repo the repo is the project, as with git itself.)
+        let here = canon(cwd);
+        if id.loc.git_dir.is_some() || id.loc.root == here {
+            return Ok(InitOutcome { ident: id, created: false, clone_hint: vec![] });
+        }
+        return init_at(st, Location { root: here, git_dir: None, common_dir: None, head: None, branch: None }, project_name, link_to);
     }
     let loc = match locate(cwd) {
         Some(l) => l,
         None => Location { root: canon(cwd), git_dir: None, common_dir: None, head: None, branch: None },
     };
+    init_at(st, loc, project_name, link_to)
+}
+
+fn init_at(st: &Store, loc: Location, project_name: Option<&str>, link_to: Option<&str>) -> Result<InitOutcome> {
     let now = now_iso();
     let (c_existing, _w_existing) = read_ids(&loc);
     // Checkout: another worktree of the same clone may already have registered it.

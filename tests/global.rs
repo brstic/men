@@ -191,3 +191,26 @@ fn init_refuses_a_folder_of_projects_and_forget_project_removes_one_completely()
     let o = e.run(&a, &["init", "--no-integrate"], "", env);
     assert!(o.code == 0 && o.stdout.contains("MEN initialized"), "{}", o.stdout);
 }
+
+#[test]
+fn init_in_a_subfolder_of_a_folder_project_makes_that_folder_its_own_project() {
+    let e = Env::new("nested");
+    let parent = e.base.join("work");
+    fs::create_dir_all(parent.join("notes")).unwrap();
+    fs::write(parent.join("notes/a.txt"), "parent file\n").unwrap();
+    assert_eq!(e.run(&parent, &["init", "--no-integrate", "--force"], "", &[]).code, 0);
+    let child = parent.join("support");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("ticket.txt"), "child file\n").unwrap();
+    let o = e.run(&child, &["init", "--no-integrate"], "", &[]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("MEN initialized") && o.stdout.contains("support"), "{}", o.stdout);
+    assert!(o.stdout.contains("\"captured\": 1") && !o.stdout.contains("parent file"), "only its own files are read: {}", o.stdout);
+    assert!(child.join(".men-id").is_file());
+    let db = rusqlite::Connection::open(e.home.join("men.db")).unwrap();
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    // the parent's next scan leaves the child out
+    let s = e.men_json(&parent, &["snapshot"]);
+    let cur: i64 = db.query_row("SELECT COUNT(*) FROM current_files c JOIN worktrees w ON w.id=c.worktree_id WHERE w.root=? AND c.path LIKE 'support/%' AND c.status NOT IN ('deleted','excluded')", [parent.canonicalize().unwrap().to_string_lossy()], |r| r.get(0)).unwrap();
+    assert_eq!(cur, 0, "{s}");
+}

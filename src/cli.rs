@@ -498,6 +498,13 @@ fn init_interactive(d: &Path, name: Option<&str>, link: Option<&str>, no_scan: b
     } else {
         tty::ok("Project", &format!("{} {}", tty::bold(&pname), tty::dim("· already set up — checking for changes")));
     }
+    if let Some(parent) = existing.as_ref().filter(|x| x.project_id != id.project_id) {
+        let pn: String = st.conn.query_row("SELECT name FROM projects WHERE id=?", [&parent.project_id], |r| r.get(0)).unwrap_or_default();
+        tty::note(&format!("{} above is a separate project; this folder is now its own and is left out of it", parent.loc.root.display()));
+        if broad_folder(&parent.loc.root).is_some() {
+            tty::warn("Note", &format!("{} looks like a folder of projects — if recording it was a mistake: {}", tty::bold(&pn), tty::bold(&format!("men forget project \"{pn}\""))));
+        }
+    }
     for (p, r) in &out.clone_hint {
         tty::note(&format!("same history as project {p} ({r}); if this is a clone of it: men init --link {p}"));
     }
