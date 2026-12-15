@@ -87,10 +87,12 @@ only MEN's own entries.
 | 🙋 **You** | preferences and personal facts, valid in every project |
 | 👥 **People & things** | colleagues, contacts, companies, servers (`ssh` hosts, IPs), sites, devices — with a card Claude gets the moment you mention one |
 | 🗓️ **Time** | *"what did we do last week"*, *"in November"*, *"the last 3 days"* — a day-by-day timeline with commits, releases and deploys |
+| 🔐 **Secrets** | passwords, API keys, tokens, `.env` values and key files it sees — kept in an encrypted vault (key in the macOS Keychain), so *"what's the staging DB password?"* has an answer; everywhere else only a reference `V-…` is stored |
 | ✍️ **What you say** | *"remember that…"*, *"my e-mail is…"*, *"always / never / don't touch…"*, *"reply in Serbian"* — kept the moment you say it, no LLM needed (rules stay proposals until you confirm) |
 
-Claude reaches it through ten MCP tools — `men_resume`, `men_recall`, `men_read`, `men_remember`, `men_checkpoint`,
-`men_changes`, `men_entity`, `men_profile`, `men_timeline`, `men_forget_request` — and gets the essentials automatically
+Claude reaches it through thirteen MCP tools — `men_resume`, `men_recall`, `men_read`, `men_remember`, `men_checkpoint`,
+`men_changes`, `men_entity`, `men_profile`, `men_timeline`, `men_forget_request`, `men_vault_find`, `men_vault_get`,
+`men_vault_save` — and gets the essentials automatically
 at session start and whenever you name something MEN knows. Claude can *ask* to forget something; only you can make
 it happen. Details: [docs/MCP.md](docs/MCP.md).
 
@@ -242,13 +244,15 @@ men history src/x.py                             # every version, with coverage 
 men timeline "last week"                         # what happened, day by day
 men entity "Austin"                              # a person/server/site card (a first name is enough)
 men rule add 'Always run the tests with `make check`'
+men vault find "staging database"                # names, projects, where seen — never values
+men vault get V-3fa1c2d4e5 --copy                # the value, to the clipboard
 men forget path secrets/dump.sql                 # preview; --yes to execute
 men backup /Volumes/Backup/men && men verify
 ```
 
 `init · integrate · status · doctor · search · show · history · diff · checkpoint · snapshot · export · backup ·
 restore · verify · reindex · forget · resume · changes · remember · rule · task · config · consolidate · entity ·
-profile · timeline · settings · vectors · remote · server · ui` — every command takes `--json`.
+profile · timeline · vault · settings · vectors · remote · server · ui` — every command takes `--json`.
 
 <br>
 
@@ -258,6 +262,7 @@ profile · timeline · settings · vectors · remote · server · ui` — every 
 |---|---|
 | The store (database, objects, spool, model) | `MEN_HOME`, else the path in `~/.config/men/home`, else `~/.men` |
 | Human-readable Markdown | `<project>/Memory/` — INDEX, NOW, decisions, instructions, tasks, sessions (git-excluded) |
+| Vault | `<store>/vault.db` (values encrypted, ChaCha20-Poly1305); key in the macOS Keychain, service `men-vault` |
 | Hub connection | `<store>/remote.json` (mode 0600) |
 
 ## Development

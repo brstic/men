@@ -104,11 +104,27 @@ fn backup_keep(st: &mut Store, dest: &Path, keep_last_3: bool) -> Result<Value> 
             }
         }
     }
+    // the vault: values stay encrypted (the key is in the Keychain, not in the backup)
+    let vault_copied = if crate::vault::db_path().exists() {
+        let src = crate::vault::open()?;
+        let tmp = root.join("vault.db.tmp");
+        let _ = fs::remove_file(&tmp);
+        {
+            let mut dst = Connection::open(&tmp)?;
+            let b = rusqlite::backup::Backup::new(&src, &mut dst)?;
+            b.run_to_completion(1000, std::time::Duration::from_millis(0), None)?;
+        }
+        fs::File::open(&tmp)?.sync_all()?;
+        fs::rename(&tmp, root.join("vault.db"))?;
+        true
+    } else {
+        false
+    };
     let db_hash = sha256_hex(&fs::read(&db_file)?);
     let ledger = tombstone_ledger(st)?;
     fs::write(root.join("tombstones.json"), serde_json::to_string_pretty(&ledger)?)?;
     let manifest = json!({"backup_id": bid, "created_at": now_iso(), "db": format!("db/{bid}.db"), "db_sha256": db_hash, "last_event_seq": last_seq,
-        "objects_copied": n, "bytes_copied": bytes, "corrupt_objects_skipped": bad, "schema": crate::store::SCHEMA_VERSION});
+        "objects_copied": n, "bytes_copied": bytes, "corrupt_objects_skipped": bad, "schema": crate::store::SCHEMA_VERSION, "vault": vault_copied});
     let tmp = root.join("manifest.json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(&manifest)?)?;
     fs::rename(&tmp, root.join("manifest.json"))?;
@@ -140,6 +156,9 @@ pub fn restore(src: &Path, into: &Path, extra_tombstones: Option<&Path>) -> Resu
         bail!("backup database is corrupt (hash mismatch)");
     }
     fs::write(into.join("men.db"), &data)?;
+    if root.join("vault.db").exists() {
+        fs::copy(root.join("vault.db"), into.join("vault.db"))?;
+    }
     let (n, _bytes, bad) = copy_tree_objects(&root.join("objects"), &into.join("objects"))?;
     let mut st = Store::open_at(into, 5000)?;
     // Apply deletion requests newer than the backup (ledger from backup + optional live ledger).
@@ -273,6 +292,10 @@ pub fn apply_forget_target(st: &mut Store, kind: &str, target: &str, project: Op
     let project = project.unwrap_or("").to_string();
     let plan = forget_plan(st, &project, kind, target)?;
     let home = st.home.clone();
+    if kind == "text" {
+        // a forgotten secret leaves the vault too
+        let _ = crate::vault::remove_value(target);
+    }
     // freed cells/pages are zeroed instead of being left readable in the database file
     let _ = st.conn.execute_batch("PRAGMA secure_delete=ON;");
     let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

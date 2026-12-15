@@ -4,6 +4,33 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
+## Changes 2026-12-15: vault for passwords, keys and tokens
+
+- `src/vault.rs`: every value the redaction rules catch (prompts, commands, output, memories, Claude's answers) and every
+  value from sensitive files (`.env*`, key files, `.npmrc`…; up to 64 KB) goes into `<store>/vault.db`, encrypted with
+  ChaCha20-Poly1305; key (32 B) in the macOS Keychain (`men-vault` / `vault-<id>`), written via `security -i` (never in
+  argv). Text elsewhere keeps `[REDACTED:<rule> V-…]`. Plausibility filter for broad rules (no code fragments, no MEN's own
+  redaction notes, no booleans from settings files). A changed named value (rotated `DB_PASSWORD`) keeps the old one as
+  history (`replaced_by`).
+- Reading: user always (CLI, web UI); Claude via MCP `men_vault_get` or `men vault get` in its shell only when the user's
+  own latest prompt asks for a credential (`reveal=prompt|always|never`, user-only setting). Reads are logged; a value
+  read in a session is masked if it appears again in that session; `men vault get` output in Bash is not recorded;
+  `men_vault_save` values are kept out of the `mcp_call` journal entry.
+- Finding: `men_vault_find` / `men vault find` (names, projects, sources, notes; Serbian and English credential words,
+  "baza/db/mysql" synonyms, password/token/key ranking); a credential request in a prompt injects the matching entry
+  names (never values) into context.
+- Web UI → Vault (local `men ui` only, never through the hub): search, copy/show (auto-hides after 20 s), notes,
+  removal, the "Claude can read values" switch, recent reads, "take in existing secrets".
+- `men vault import` (also once automatically in `men drain`): sensitive files of all worktrees + older events/memories;
+  `forget text` removes the value from the vault; backups carry `vault.db`; `men vault key export|import` for another Mac.
+- Measured: hook overhead ≈ 2–3 ms p50 (PostToolUse 21 → 23.5 ms); +≈10 ms only in a session where Claude read a value.
+  Real store import: 26 values from 23 sensitive files + older records → 24 current entries in 6 projects, 4.5 s.
+- Tests: `tests/vault.rs` (capture, find, reveal policy, masking after a read, Bash output, `men_vault_save`, no plain
+  value anywhere in the store or the Markdown export, backup/restore + key import, forget, rotation, import) and a unit
+  test for the plausibility filter. `.cargo/config.toml` sets `MEN_VAULT_KEYSTORE=file` so tests never touch the Keychain.
+- Live: `claude -p` in a repo with a `.env` answered "koja je šifra za bazu" with the value via `men_vault_get`; with a
+  prompt-injection note in README and a "summarize" prompt, Claude did not read the value.
+
 ## Changes 2026-12-14 (2): PLAN-2026-12 audited item by item and completed
 
 Every item of `docs/PLAN-2026-12.md` was checked against the code. What was missing is now done:

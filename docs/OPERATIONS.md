@@ -131,6 +131,36 @@ men vectors build                           # re-embed now (otherwise the backgr
 
 Vectors of the other model are ignored until re-embedded. `MEN_DEBUG_SEM=1` prints the semantic neighbours of a search.
 
+## Vault (passwords, keys, tokens)
+
+Everything the secret rules catch — in your messages, commands, tool output, memories — and every value in a sensitive
+file (`.env*`, `.npmrc`, `.pgpass`, `*.pem`, `*.key`, …) is kept, encrypted, in `<store>/vault.db`. The rest of MEN
+stores only a reference: `[REDACTED:<rule> V-…]`. Broad rules (`password = …`, "the password is …") still mask
+everything, but only plausible values enter the vault (not `get_option(…)`, `self.password`, `string`, `true`).
+
+| | |
+|---|---|
+| Encryption | ChaCha20-Poly1305 per value (random nonce, the entry id as AAD); lookup by HMAC-SHA256 fingerprint |
+| Key | 32 random bytes in the macOS Keychain (service `men-vault`, account `vault-<id>`). Not in backups. `MEN_VAULT_KEYSTORE=file` keeps it in `<store>/vault.key` (Linux, tests); `off` disables the vault |
+| Who reads values | you: always (`men vault get`, web UI → Vault). Claude: only when **your own latest message** asks for a password/key/token (`reveal=prompt`, default); `men vault reveal always|never` changes it (only you can) |
+| Logging | every read (who, how, when) — `men vault log`, web UI → Vault → Recently read |
+| Leaks after a read | a value Claude read is replaced by its reference wherever it shows up again in that session (its answer, a later command); what `men vault get` prints in Claude's Bash is not recorded |
+| Hub | the vault never leaves the computer: not synced, and its pages are not served through `men server` |
+
+```sh
+men vault                      # this project's entries; --all for every project; --old with replaced values
+men vault find staging mysql   # search names, projects, sources, notes
+men vault get V-… [--copy]     # the value (printed, or to the clipboard)
+men vault add "router admin" --note "TP-Link, office"   # value typed hidden (or from stdin)
+men vault import               # take in secrets already in projects and older records (runs once by itself)
+men vault rm V-…               # only you; `men forget text "<value>" --yes` also removes it
+men vault key export           # keep it in a password manager: needed to open a restored vault on another Mac
+men vault key import           # on that Mac, after `men restore`
+```
+
+Backups include `vault.db` (encrypted). On the same Mac a restored vault opens with the Keychain key; elsewhere run
+`men vault key import` with the exported key.
+
 ## Indexes
 
 `men reindex` drops and rebuilds FTS/symbols from the stored objects and the journal (IDs stay the same).

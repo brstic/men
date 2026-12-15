@@ -874,7 +874,7 @@ fn err(m: impl std::fmt::Display) -> Value {
     json!({"error": m.to_string()})
 }
 
-fn route(method: &str, path: &str, query: &str, token_ok: bool) -> (u16, &'static str, Vec<u8>) {
+fn route(method: &str, path: &str, query: &str, token_ok: bool, local: bool) -> (u16, &'static str, Vec<u8>) {
     let js = |v: Value| (200u16, "application/json; charset=utf-8", serde_json::to_vec(&v).unwrap_or_default());
     if path == "/" || path == "/index.html" {
         return (200, "text/html; charset=utf-8", PAGE.replace("__MEN_TOKEN__", TOKEN.get().map(|s| s.as_str()).unwrap_or("")).into_bytes());
@@ -954,6 +954,31 @@ fn route(method: &str, path: &str, query: &str, token_ok: bool) -> (u16, &'stati
             .unwrap_or_else(|e| err(format!("{e:#}"))),
             None => err("project has no available worktree"),
         }),
+        // ---- vault: only in this computer's own `men ui`, never through a hub ----
+        (_, x) if x.starts_with("/api/vault") && !local => js(err("The vault is only available in the MEN interface on the computer it belongs to.")),
+        ("GET", "/api/vault") => {
+            let q = g("q");
+            let old = g("old") == "1";
+            let entries = if q.trim().is_empty() { crate::vault::list(if pid.is_empty() { None } else { Some(pid.as_str()) }, old, 2000) } else { crate::vault::find(&q, if pid.is_empty() { None } else { Some(pid.as_str()) }, old, 200) };
+            js(json!({"stats": crate::vault::stats(), "entries": entries.unwrap_or_default(), "log": crate::vault::reveals(12).unwrap_or_default()}))
+        }
+        ("POST", "/api/vault/reveal") => js(match crate::vault::reveal(&g("id"), "user", None, "ui") {
+            Ok((m, v)) => json!({"ok": true, "entry": m, "value": v}),
+            Err(e) => err(format!("{e:#}")),
+        }),
+        ("POST", "/api/vault/rm") => js(match crate::vault::remove(&g("id")) {
+            Ok(b) => json!({"ok": b}),
+            Err(e) => err(format!("{e:#}")),
+        }),
+        ("POST", "/api/vault/note") => js(match crate::vault::set_note(&g("id"), &crate::policy::redact(&g("note"), "note").0) {
+            Ok(b) => json!({"ok": b}),
+            Err(e) => err(format!("{e:#}")),
+        }),
+        ("POST", "/api/vault/mode") if ["prompt", "always", "never"].contains(&g("mode").as_str()) => js(match crate::vault::set_setting("reveal", &g("mode")) {
+            Ok(_) => json!({"ok": true}),
+            Err(e) => err(format!("{e:#}")),
+        }),
+        ("POST", "/api/vault/import") => js(crate::vault::backfill(&st, false).unwrap_or_else(|e| err(format!("{e:#}")))),
         // ---- user actions (token-protected) ----
         ("POST", "/api/rule/confirm") => js(match crate::knowledge::confirm_rule(&mut st, &g("key"), "ui") {
             Ok(m) => json!({"ok": true, "key": m.key, "title": m.title}),
@@ -1224,7 +1249,7 @@ fn handle(mut s: TcpStream, port: u16) -> Result<()> {
     if ok_host && method == "GET" && path == "/api/stream" {
         return stream(s);
     }
-    let (code, ctype, body) = if !ok_host { (403, "text/plain", b"forbidden host".to_vec()) } else { route(&method, path, query, token_ok) };
+    let (code, ctype, body) = if !ok_host { (403, "text/plain", b"forbidden host".to_vec()) } else { route(&method, path, query, token_ok, true) };
     let status = match code {
         200 => "OK",
         403 => "Forbidden",
@@ -1380,7 +1405,7 @@ fn forget_request(st: &mut Store, id: &str, action: &str) -> Result<Value> {
 
 pub fn route_pub(method: &str, path: &str, query: &str, token_ok: bool) -> (u16, &'static str, Vec<u8>) {
     let _ = TOKEN.set(format!("{:016x}{:016x}", crate::util::rand_u64(), crate::util::rand_u64()));
-    route(method, path, query, token_ok)
+    route(method, path, query, token_ok, false)
 }
 
 pub fn stream_pub(s: TcpStream) -> Result<()> {

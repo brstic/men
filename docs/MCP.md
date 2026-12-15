@@ -17,6 +17,8 @@ Scope: the project is determined solely by the server's `CLAUDE_PROJECT_DIR`/cwd
 | `INVALID_KIND / INVALID_SCOPE` | isError | unknown memory kind/scope |
 | `NOT_INITIALIZED` | isError | the project is not initialized (`men init`) |
 | `NOT_FOUND` | isError | the ID does not exist or there is no version for the requested point in time |
+| `VAULT_NEEDS_USER_REQUEST` | isError | `men_vault_get`: the user's own latest message does not ask for a credential — nothing revealed |
+| `VAULT_LOCKED` | isError | `men_vault_get`: the user set `men vault reveal never` |
 | `SCOPE_VIOLATION` | isError | the record/path belongs to another project or leaves the root |
 | `UNKNOWN_SOURCE / UNKNOWN_KEY` | isError | the evidence source or memory key does not exist |
 | `CONFLICT` | isError | stale `expected_task_version`; the proposal is still saved durably |
@@ -430,6 +432,86 @@ Changes to code, decisions and test status between two checkpoints/snapshots (C-
     },
     "to": {
       "type": "string"
+    }
+  }
+}
+```
+
+### `men_vault_find` — MEN: find a password, key or token
+
+Search MEN's vault: passwords, API keys, tokens and .env values MEN has seen (in the user's messages, commands, output and sensitive files), encrypted. Returns entry IDs (V-…), names (e.g. DB_PASSWORD, user@host), project, where it was seen and a masked context line — never the values. Call when the user asks for a credential or you need one ("koja je šifra za bazu", "API key for staging"). Then men_vault_get for the value.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "query": {
+      "type": "string",
+      "description": "what it is for: service, host, variable name, project (empty = this project's entries)"
+    },
+    "all_projects": {
+      "type": "boolean",
+      "description": "default: every project, this one ranked first"
+    },
+    "include_old": {
+      "type": "boolean",
+      "description": "also values that were later replaced"
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50
+    }
+  }
+}
+```
+
+### `men_vault_get` — MEN: read a vault value
+
+The value of one vault entry (V-… from men_vault_find or from a [REDACTED:… V-…] reference). Given only when the user's own current message asks for a credential; otherwise returns VAULT_NEEDS_USER_REQUEST — then tell the user the entry ID instead. Every read is logged. Use the value only for what the user asked; do not write it into files, commits or memories unless they ask.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 3
+    }
+  }
+}
+```
+
+### `men_vault_save` — MEN: store a secret in the vault
+
+Store a password/key/token the user gave you so it can be found later (most values are captured automatically; use this when the user explicitly asks you to save one, or for a value no rule recognizes). The value is encrypted; only name/note are searchable.
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "value"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "what it is, e.g. \"staging MySQL root\", \"STRIPE_SECRET_KEY\""
+    },
+    "value": {
+      "type": "string",
+      "minLength": 1
+    },
+    "note": {
+      "type": "string",
+      "description": "where/how it is used (host, account, URL) — searchable, no secrets here"
     }
   }
 }

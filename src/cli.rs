@@ -344,6 +344,15 @@ pub enum Cmd {
     },
     /// Global settings: get | set llm_consolidation on|off | set llm_daily_limit N | set auto_backup_hours N | set auto_backup_dest2 <path> (a second backup destination; "" turns it off)
     Settings { action: String, args: Vec<String> },
+    /// Vault: passwords, keys and tokens MEN has seen, encrypted (key in the macOS Keychain).
+    /// list | find <words…> | get <V-…> [--copy] | add <name> [--note …] (value from stdin) | note <V-…> <text>
+    /// | rm <V-…> | import | log | reveal [prompt|always|never] | key export|import | status
+    Vault {
+        #[arg(default_value = "list")]
+        action: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Benchmark: gen <dir> --files N | run <dir>
     Bench { action: String, args: Vec<String> },
     /// Quality evaluation: run <dataset.json> [workdir] [--lexical]
@@ -363,6 +372,7 @@ pub fn open_id(c: &Option<PathBuf>) -> Result<(Store, Ident)> {
     let d = cwd(c);
     let mut id = ident::resolve(&st, &d)?.ok_or_else(|| anyhow!("NOT_INITIALIZED: {} is not initialized (men init)", d.display()))?;
     ident::refresh_head(&mut id);
+    crate::vault::enter(&st, &id, std::env::var("MEN_SESSION_ID").ok().as_deref(), if agent_shell() { "men CLI (Claude)" } else { "men CLI" });
     Ok((st, id))
 }
 
@@ -456,23 +466,23 @@ fn project_subfolders(d: &Path, max: usize) -> Vec<String> {
 fn init_interactive(d: &Path, name: Option<&str>, link: Option<&str>, no_scan: bool, no_integrate: bool, force: bool) -> Result<i32> {
     use crate::tty;
     let folder = d.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| d.display().to_string());
-    tty::title("MEN", &format!("init · {}", d.display()));
+    crate::tty::title("MEN", &format!("init · {}", d.display()));
     let mut st = match Store::open(30_000) {
         Ok(s) => s,
         Err(e) => {
-            tty::fail("Memory store", &tty::friendly(&e));
+            crate::tty::fail("Memory store", &crate::tty::friendly(&e));
             return Ok(1);
         }
     };
     let existing = ident::resolve(&st, d)?;
     if existing.is_none() && !force {
         if let Some(why) = broad_folder(d) {
-            tty::warn("Careful", &format!("{} is {why}.", tty::bold(&folder)));
-            tty::note("MEN works best per project: run `men init` inside the project folder you mean.");
+            crate::tty::warn("Careful", &format!("{} is {why}.", crate::tty::bold(&folder)));
+            crate::tty::note("MEN works best per project: run `men init` inside the project folder you mean.");
             println!();
-            if !tty::confirm(&format!("Record the whole {} folder as ONE project anyway?", tty::bold(&folder))) {
+            if !crate::tty::confirm(&format!("Record the whole {} folder as ONE project anyway?", crate::tty::bold(&folder))) {
                 println!();
-                tty::note("Nothing was changed.");
+                crate::tty::note("Nothing was changed.");
                 println!();
                 return Ok(0);
             }
@@ -482,7 +492,7 @@ fn init_interactive(d: &Path, name: Option<&str>, link: Option<&str>, no_scan: b
     let out = match ident::init(&st, d, name, link) {
         Ok(o) => o,
         Err(e) => {
-            tty::fail("Project", &tty::friendly(&e));
+            crate::tty::fail("Project", &crate::tty::friendly(&e));
             return Ok(1);
         }
     };
@@ -491,28 +501,28 @@ fn init_interactive(d: &Path, name: Option<&str>, link: Option<&str>, no_scan: b
     let pname: String = st.conn.query_row("SELECT name FROM projects WHERE id=?", [&id.project_id], |r| r.get(0)).unwrap_or_default();
     let canon_d = fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
     if out.created {
-        tty::ok("Project", &format!("{} {}", tty::bold(&pname), tty::dim(&format!("· new · {}", if id.loc.git_dir.is_some() { format!("git, {}", id.loc.branch.as_deref().unwrap_or("detached")) } else { "folder without git".into() }))));
+        crate::tty::ok("Project", &format!("{} {}", crate::tty::bold(&pname), crate::tty::dim(&format!("· new · {}", if id.loc.git_dir.is_some() { format!("git, {}", id.loc.branch.as_deref().unwrap_or("detached")) } else { "folder without git".into() }))));
     } else if id.loc.root != canon_d {
-        tty::ok("Project", &format!("{} {}", tty::bold(&pname), tty::dim("· already set up")));
-        tty::note(&format!("this folder is part of it — the project starts at {}", id.loc.root.display()));
+        crate::tty::ok("Project", &format!("{} {}", crate::tty::bold(&pname), crate::tty::dim("· already set up")));
+        crate::tty::note(&format!("this folder is part of it — the project starts at {}", id.loc.root.display()));
     } else {
-        tty::ok("Project", &format!("{} {}", tty::bold(&pname), tty::dim("· already set up — checking for changes")));
+        crate::tty::ok("Project", &format!("{} {}", crate::tty::bold(&pname), crate::tty::dim("· already set up — checking for changes")));
     }
     if let Some(parent) = existing.as_ref().filter(|x| x.project_id != id.project_id) {
         let pn: String = st.conn.query_row("SELECT name FROM projects WHERE id=?", [&parent.project_id], |r| r.get(0)).unwrap_or_default();
-        tty::note(&format!("{} above is a separate project; this folder is now its own and is left out of it", parent.loc.root.display()));
+        crate::tty::note(&format!("{} above is a separate project; this folder is now its own and is left out of it", parent.loc.root.display()));
         if broad_folder(&parent.loc.root).is_some() {
-            tty::warn("Note", &format!("{} looks like a folder of projects — if recording it was a mistake: {}", tty::bold(&pn), tty::bold(&format!("men forget project \"{pn}\""))));
+            crate::tty::warn("Note", &format!("{} looks like a folder of projects — if recording it was a mistake: {}", crate::tty::bold(&pn), crate::tty::bold(&format!("men forget project \"{pn}\""))));
         }
     }
     for (p, r) in &out.clone_hint {
-        tty::note(&format!("same history as project {p} ({r}); if this is a clone of it: men init --link {p}"));
+        crate::tty::note(&format!("same history as project {p} ({r}); if this is a clone of it: men init --link {p}"));
     }
     let cfg = snapshot::policy_for(&st, &id)?.1;
     integrate::git_exclude(&id.loc.root, &cfg.export_dir, true)?;
     if !no_integrate {
         if integrate::status(&id.loc.root)["global"] == true {
-            tty::ok("Claude Code", &format!("connected {}", tty::dim("· global, every folder")));
+            crate::tty::ok("Claude Code", &format!("connected {}", crate::tty::dim("· global, every folder")));
         } else {
             let r = integrate::plan(&id.loc.root, &exe(), true, false).and_then(|p| {
                 let bdir = st.home.join("integrations").join(&id.worktree_id).join(now_ms().to_string());
@@ -520,48 +530,48 @@ fn init_interactive(d: &Path, name: Option<&str>, link: Option<&str>, no_scan: b
             });
             match r {
                 Ok(n) if n > 0 => {
-                    tty::ok("Claude Code", &format!("connected {}", tty::dim("· hooks, MCP, CLAUDE.md block")));
-                    tty::note("on first start Claude Code asks you to approve the MCP server 'men'");
+                    crate::tty::ok("Claude Code", &format!("connected {}", crate::tty::dim("· hooks, MCP, CLAUDE.md block")));
+                    crate::tty::note("on first start Claude Code asks you to approve the MCP server 'men'");
                 }
-                Ok(_) => tty::ok("Claude Code", &format!("connected {}", tty::dim("· already"))),
-                Err(e) => tty::fail("Claude Code", &tty::friendly(&e)),
+                Ok(_) => crate::tty::ok("Claude Code", &format!("connected {}", crate::tty::dim("· already"))),
+                Err(e) => crate::tty::fail("Claude Code", &crate::tty::friendly(&e)),
             }
         }
     }
     if !no_scan {
-        let step = tty::Step::start("Reading files", "looking around…", Some(snapshot::scan_progress));
+        let step = crate::tty::Step::start("Reading files", "looking around…", Some(snapshot::scan_progress));
         match snapshot::scan(&mut st, &id, "init", None, None) {
-            Ok(sc) if sc.skipped_locked => step.ok(&tty::dim("another scan of this folder is running; it finishes in the background")),
+            Ok(sc) if sc.skipped_locked => step.ok(&crate::tty::dim("another scan of this folder is running; it finishes in the background")),
             Ok(sc) => {
                 let get = |k: &str| sc.by_status.get(k).copied().unwrap_or(0) as usize;
                 let kept = get("captured") + get("redacted");
                 let mut extra = vec![];
                 if get("redacted") > 0 {
-                    extra.push(format!("{} with secrets removed", tty::thousands(get("redacted"))));
+                    extra.push(format!("{} with secrets removed", crate::tty::thousands(get("redacted"))));
                 }
                 if get("excluded") + get("metadata_only") > 0 {
-                    extra.push(format!("{} skipped (ignored, binary or large)", tty::thousands(get("excluded") + get("metadata_only"))));
+                    extra.push(format!("{} skipped (ignored, binary or large)", crate::tty::thousands(get("excluded") + get("metadata_only"))));
                 }
-                let what = if sc.changed == 0 { "nothing changed".to_string() } else { format!("{} files remembered", tty::thousands(kept)) };
-                step.ok(&format!("{what} {}", tty::dim(&format!("· {}{}", tty::secs(sc.millis), if extra.is_empty() { String::new() } else { format!(" · {}", extra.join(" · ")) }))));
+                let what = if sc.changed == 0 { "nothing changed".to_string() } else { format!("{} files remembered", crate::tty::thousands(kept)) };
+                step.ok(&format!("{what} {}", crate::tty::dim(&format!("· {}{}", crate::tty::secs(sc.millis), if extra.is_empty() { String::new() } else { format!(" · {}", extra.join(" · ")) }))));
             }
             Err(e) => {
-                step.fail(&tty::friendly(&e));
+                step.fail(&crate::tty::friendly(&e));
                 return Ok(1);
             }
         }
-        let step = tty::Step::start("Indexing", "making it searchable…", None);
+        let step = crate::tty::Step::start("Indexing", "making it searchable…", None);
         match indexer::drain(&mut st, 120_000) {
             Ok(_) => {
                 let ms = step.elapsed_ms();
-                step.ok(&format!("searchable {}", tty::dim(&format!("· {}", tty::secs(ms)))));
+                step.ok(&format!("searchable {}", crate::tty::dim(&format!("· {}", crate::tty::secs(ms)))));
             }
-            Err(e) => step.fail(&tty::friendly(&e)),
+            Err(e) => step.fail(&crate::tty::friendly(&e)),
         }
     }
     println!();
-    println!("  {} {}", tty::green("Ready."), "Open Claude Code here and work as usual — MEN remembers.");
-    tty::note(&format!("see it: http://127.0.0.1:7777 · undo: men forget project \"{pname}\""));
+    println!("  {} {}", crate::tty::green("Ready."), "Open Claude Code here and work as usual — MEN remembers.");
+    crate::tty::note(&format!("see it: http://127.0.0.1:7777 · undo: men forget project \"{pname}\""));
     println!();
     Ok(0)
 }
@@ -572,15 +582,15 @@ fn forget_project_cmd(target: &str, yes: bool, j: bool) -> Result<i32> {
     let mut st = Store::open(30_000)?;
     let p = backup::project_plan(&st, target)?;
     let size = if p.bytes >= 1 << 20 { format!("{:.1} MB", p.bytes as f64 / 1048576.0) } else { format!("{} KB", p.bytes / 1024) };
-    let tty_mode = !j && tty::interactive();
+    let tty_mode = !j && crate::tty::interactive();
     if tty_mode {
-        tty::title("MEN", &format!("forget project · {}", p.name));
+        crate::tty::title("MEN", &format!("forget project · {}", p.name));
         for r in &p.roots {
-            tty::note(&r.display().to_string());
+            crate::tty::note(&r.display().to_string());
         }
         println!();
-        println!("  {}  {} files · {} events · {} entries of knowledge · {} stored", tty::red("●"), tty::thousands(p.files as usize), tty::thousands(p.events as usize), tty::thousands(p.memories as usize), size);
-        println!("     {}", tty::dim("removed for good; your files on disk are not touched; personal knowledge stays"));
+        println!("  {}  {} files · {} events · {} entries of knowledge · {} stored", crate::tty::red("●"), crate::tty::thousands(p.files as usize), crate::tty::thousands(p.events as usize), crate::tty::thousands(p.memories as usize), size);
+        println!("     {}", crate::tty::dim("removed for good; your files on disk are not touched; personal knowledge stays"));
         println!();
     } else if !j {
         println!("Forget project {} ({}): {} files, {} events, {} knowledge entries, {size} stored; folders: {}", p.name, p.id, p.files, p.events, p.memories, p.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", "));
@@ -591,7 +601,7 @@ fn forget_project_cmd(target: &str, yes: bool, j: bool) -> Result<i32> {
         if agent_shell() {
             false
         } else {
-            let t = tty::ask(&format!("Type {} to confirm:", tty::bold(&p.name)));
+            let t = crate::tty::ask(&format!("Type {} to confirm:", crate::tty::bold(&p.name)));
             t == p.name
         }
     } else {
@@ -600,7 +610,7 @@ fn forget_project_cmd(target: &str, yes: bool, j: bool) -> Result<i32> {
     if !go {
         if tty_mode {
             println!();
-            tty::note("Nothing was changed.");
+            crate::tty::note("Nothing was changed.");
             println!();
         } else if !j {
             println!("Preview only. Repeat with --yes to execute.");
@@ -613,11 +623,11 @@ fn forget_project_cmd(target: &str, yes: bool, j: bool) -> Result<i32> {
         return refuse_agent(j, "permanent deletion of a project (men forget project … --yes)");
     }
     if tty_mode {
-        let step = tty::Step::start("Forgetting", "removing records, indexes and stored files…", None);
+        let step = crate::tty::Step::start("Forgetting", "removing records, indexes and stored files…", None);
         match backup::forget_project(&mut st, &p) {
-            Ok(()) => step.ok(&format!("{} is gone", tty::bold(&p.name))),
+            Ok(()) => step.ok(&format!("{} is gone", crate::tty::bold(&p.name))),
             Err(e) => {
-                step.fail(&tty::friendly(&e));
+                step.fail(&crate::tty::friendly(&e));
                 return Ok(1);
             }
         }
@@ -673,6 +683,228 @@ fn integrate_global(install: bool, dry_run: bool, no_auto_init: bool, vectors: b
         }
     } else {
         println!("Global MEN integration removed; project integrations were not touched.");
+    }
+    Ok(0)
+}
+
+fn read_secret_input(prompt: &str) -> Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut stdin.lock(), &mut s)?;
+        return Ok(s.trim_end_matches(['\n', '\r']).to_string());
+    }
+    eprint!("{prompt}");
+    // no echo while typing
+    let fd = 0;
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    let have = unsafe { libc::tcgetattr(fd, &mut t) } == 0;
+    let old = t;
+    if have {
+        t.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) };
+    }
+    let mut line = String::new();
+    let r = stdin.lock().read_line(&mut line);
+    if have {
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
+    }
+    eprintln!();
+    r?;
+    Ok(line.trim_end_matches(['\n', '\r']).to_string())
+}
+
+fn vault_cmd(c: &Option<PathBuf>, j: bool, action: &str, args: &[String]) -> Result<i32> {
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let j = j || flag("--json");
+    let opt = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
+    let positional: Vec<String> = {
+        let mut v = vec![];
+        let mut skip = false;
+        for a in args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if a == "--note" {
+                skip = true;
+                continue;
+            }
+            if a.starts_with("--") {
+                continue;
+            }
+            v.push(a.clone());
+        }
+        v
+    };
+    // the project of the current directory, when there is one
+    let here = Store::open(5000).ok().and_then(|st| {
+        let id = ident::resolve(&st, &cwd(c)).ok().flatten()?;
+        crate::vault::enter(&st, &id, std::env::var("MEN_SESSION_ID").ok().as_deref(), if agent_shell() { "men vault (Claude)" } else { "men vault" });
+        Some((st, id))
+    });
+    let pid = here.as_ref().map(|(_, id)| id.project_id.clone());
+    let render = |v: &[Value]| -> String {
+        if v.is_empty() {
+            return "Nothing in the vault matches.\n".into();
+        }
+        let mut o = String::new();
+        for e in v {
+            o.push_str(&format!(
+                "{}  {}{}\n      {} · {} · seen {}× · last {}{}\n",
+                crate::tty::bold(e["id"].as_str().unwrap_or("")),
+                e["name"].as_str().unwrap_or(""),
+                if e["current"] == false { crate::tty::dim(" (older value)") } else { String::new() },
+                e["project"].as_str().unwrap_or("no project"),
+                e["source"].as_str().unwrap_or(""),
+                e["seen"],
+                &e["last_seen"].as_str().unwrap_or("")[..10.min(e["last_seen"].as_str().unwrap_or("").len())],
+                e["note"].as_str().map(|n| format!("\n      note: {n}")).or_else(|| e["context"].as_str().map(|x| format!("\n      {}", crate::tty::dim(&crate::util::trunc(x, 110))))).unwrap_or_default()
+            ));
+        }
+        o.push_str(&crate::tty::dim("Value: men vault get <V-…> --copy (to the clipboard) or without --copy (printed).\n"));
+        o
+    };
+    match action {
+        "list" | "ls" => {
+            let all = flag("--all") || pid.is_none();
+            let v = crate::vault::list(if all { None } else { pid.as_deref() }, flag("--old"), 500)?;
+            print(j, &json!({"entries": v}), || {
+                let mut s = render(&v);
+                if !all {
+                    s.push_str(&crate::tty::dim("This project only; --all for every project.\n"));
+                }
+                s
+            });
+        }
+        "find" | "search" => {
+            let q = positional.join(" ");
+            let v = crate::vault::find(&q, pid.as_deref(), flag("--old"), 20)?;
+            print(j, &json!({"entries": v}), || render(&v));
+        }
+        "get" | "show" => {
+            let id = positional.first().ok_or_else(|| anyhow!("usage: men vault get <V-…> [--copy]"))?;
+            let who = if agent_shell() { "model" } else { "user" };
+            if who == "model" {
+                let sess = std::env::var("MEN_SESSION_ID").ok().or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok());
+                let (st, wt) = match &here {
+                    Some((st, id)) => (Some(&st.conn), Some(id.worktree_id.clone())),
+                    None => (None, None),
+                };
+                let ok = match st {
+                    Some(conn) => crate::vault::may_reveal("model", conn, sess.as_deref(), wt.as_deref()),
+                    None => Err("VAULT_NEEDS_USER_REQUEST: not inside a MEN project".into()),
+                };
+                if let Err(e) = ok {
+                    eprintln!("men: {e}");
+                    return Ok(3);
+                }
+            }
+            let (meta, value) = crate::vault::reveal(id, who, std::env::var("MEN_SESSION_ID").ok().as_deref(), if flag("--copy") { "cli copy" } else { "cli" })?;
+            if flag("--copy") {
+                use std::io::Write;
+                let mut ch = std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn().context("pbcopy")?;
+                ch.stdin.take().unwrap().write_all(value.as_bytes())?;
+                ch.wait()?;
+                println!("{} {} copied to the clipboard.", meta["id"].as_str().unwrap_or(""), meta["name"].as_str().unwrap_or(""));
+            } else if j {
+                println!("{}", serde_json::to_string_pretty(&json!({"entry": meta, "value": value}))?);
+            } else {
+                println!("{value}");
+            }
+        }
+        "add" | "put" => {
+            let name = positional.first().ok_or_else(|| anyhow!("usage: men vault add <name> [--note …]  (the value is read from stdin)"))?;
+            let value = read_secret_input(&format!("Value for {name} (not shown): "))?;
+            if value.is_empty() {
+                bail!("empty value, nothing stored");
+            }
+            let ctx = match &here {
+                Some((st, id)) => {
+                    let n: Option<String> = st.conn.query_row("SELECT name FROM projects WHERE id=?", [&id.project_id], |r| r.get(0)).ok();
+                    crate::vault::context_from(id, n, None, if agent_shell() { "added by Claude" } else { "added by the user" })
+                }
+                None => crate::vault::VCtx { source: "added by the user".into(), ..Default::default() },
+            };
+            let id = crate::vault::put(name, &value, opt("--note").as_deref(), ctx)?;
+            print(j, &json!({"id": id}), || format!("Stored as {id} ({name}).\n"));
+        }
+        "note" => {
+            let (id, text) = (positional.first(), positional[1.min(positional.len())..].join(" "));
+            let id = id.ok_or_else(|| anyhow!("usage: men vault note <V-…> <text>"))?;
+            if !crate::vault::set_note(id, &text)? {
+                bail!("no vault entry {id}");
+            }
+            println!("Note saved.");
+        }
+        "rm" | "remove" | "delete" => {
+            if agent_shell() {
+                return refuse_agent(j, "removing a vault entry (men vault rm)");
+            }
+            let id = positional.first().ok_or_else(|| anyhow!("usage: men vault rm <V-…>"))?;
+            if !crate::vault::remove(id)? {
+                bail!("no vault entry {id}");
+            }
+            println!("{id} removed from the vault (text elsewhere in MEN keeps only the reference).");
+        }
+        "import" => {
+            let st = match here {
+                Some((st, _)) => st,
+                None => Store::open(5000)?,
+            };
+            let v = crate::vault::backfill(&st, flag("--files"))?;
+            print(j, &v, || {
+                format!(
+                    "Sensitive files: {} values from {} files. Earlier text (events, memories): {} values.\nVault: {} entries ({} current).\n",
+                    v["file_values"], v["files"], v["text_values"], v["vault"]["entries"], v["vault"]["current"]
+                )
+            });
+        }
+        "log" => {
+            let v = crate::vault::reveals(50)?;
+            print(j, &json!({"reveals": v}), || {
+                if v.is_empty() {
+                    return "No value has been read yet.\n".into();
+                }
+                v.iter()
+                    .map(|r| format!("{}  {} {} · {} ({})\n", &r["at"].as_str().unwrap_or("")[..16.min(r["at"].as_str().unwrap_or("").len())], r["id"].as_str().unwrap_or(""), r["name"].as_str().unwrap_or(""), r["who"].as_str().unwrap_or(""), r["how"].as_str().unwrap_or("")))
+                    .collect()
+            });
+        }
+        "reveal" => match positional.first().map(|s| s.as_str()) {
+            None => println!("reveal = {} (prompt: Claude reads values only when your own message asks for credentials; always; never)", crate::vault::stats()["reveal"].as_str().unwrap_or("prompt")),
+            Some(m @ ("prompt" | "always" | "never")) => {
+                if agent_shell() {
+                    return refuse_agent(j, "changing who may read vault values (men vault reveal)");
+                }
+                crate::vault::set_setting("reveal", m)?;
+                println!("reveal = {m}");
+            }
+            Some(x) => bail!("unknown mode {x}: prompt | always | never"),
+        },
+        "key" => {
+            if agent_shell() {
+                return refuse_agent(j, "exporting/importing the vault key (men vault key)");
+            }
+            match positional.first().map(|s| s.as_str()) {
+                Some("export") => {
+                    println!("{}", crate::vault::export_key()?);
+                    eprintln!("Keep this key somewhere safe (a password manager). With it, `men vault key import` on another computer opens a restored vault.");
+                }
+                Some("import") => {
+                    let k = read_secret_input("Vault key (64 hex characters, not shown): ")?;
+                    crate::vault::import_key(&k)?;
+                    println!("Key imported.");
+                }
+                _ => bail!("usage: men vault key export | import"),
+            }
+        }
+        "status" => {
+            let v = crate::vault::stats();
+            print(j, &v, || format!("Vault: {} entries ({} current) in {} projects · key: {} · Claude reads values: {} · reads in 24 h: {}\n", v["entries"], v["current"], v["projects"], v["keystore"].as_str().unwrap_or(""), v["reveal"].as_str().unwrap_or(""), v["reveals_24h"]));
+        }
+        x => bail!("unknown vault action {x}: list | find | get | add | note | rm | import | log | reveal | key | status"),
     }
     Ok(0)
 }
@@ -1299,6 +1531,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 s
             });
         }
+        Cmd::Vault { action, args } => return vault_cmd(&cli.cwd, j, &action, &args),
         Cmd::Settings { action, args } => {
             let st = Store::open(5000)?;
             const KEYS: &[&str] = &["llm_consolidation", "llm_daily_limit", "auto_backup_hours", "auto_backup_dest", "auto_backup_dest2", "auto_review", "llm_model", "llm_effort", "review_model", "review_effort"];
@@ -1526,6 +1759,9 @@ pub fn doctor(c: &Option<PathBuf>) -> Result<Value> {
         add("scan", stuck.is_empty(), if stuck.is_empty() { "nothing unfinished".into() } else { format!("unfinished (will resume): {stuck:?}") });
         let sp = crate::journal::spool_backlog(&home);
         add("spool", sp == 0, format!("{sp} file(s) awaiting replay"));
+        let vs = crate::vault::stats();
+        let ve = vs["entries"].as_i64().unwrap_or(0);
+        add("vault", ve == 0 || crate::vault::key(false).is_some(), if ve == 0 { format!("empty (key: {})", vs["keystore"].as_str().unwrap_or("")) } else { format!("{ve} entries · key {} · Claude reads: {}", if crate::vault::key(false).is_some() { "available" } else { "NOT available (Keychain locked? men vault key import)" }, vs["reveal"].as_str().unwrap_or("")) });
         add("degraded", !home.join("DEGRADED").exists(), fs::read_to_string(home.join("DEGRADED")).unwrap_or("none".into()));
         if let Ok(Some(id)) = ident::resolve(st, &cwd(c)) {
             let hs = integrate::status(&id.loc.root);
@@ -1572,7 +1808,7 @@ pub fn audit_secrets(st: &Store, project: Option<&str>) -> Result<Value> {
         for (pid, pname, path, obj) in rows {
             let Ok(data) = crate::objects::get(&st.home, &pid, &obj) else { continue };
             let Ok(text) = String::from_utf8(data) else { continue };
-            let reds = crate::policy::redact(&text, "audit").1;
+            let reds = crate::policy::scan(&text);
             if !reds.is_empty() {
                 let e = files.entry((pname, path)).or_default();
                 e.0 += 1;
@@ -1583,7 +1819,7 @@ pub fn audit_secrets(st: &Store, project: Option<&str>) -> Result<Value> {
     let count = |sql: &str| -> Result<i64> {
         let mut s = st.conn.prepare(sql)?;
         let rows: Vec<String> = s.query_map([pfilter], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows.iter().filter(|t| !crate::policy::redact(t, "audit").1.is_empty()).count() as i64)
+        Ok(rows.iter().filter(|t| !crate::policy::scan(t).is_empty()).count() as i64)
     };
     let events = count("SELECT summary || ' ' || payload FROM events WHERE tombstoned=0 AND COALESCE(project_id,'') LIKE ?")?;
     let memories = count("SELECT title || ' ' || body || ' ' || COALESCE(rationale,'') FROM memories WHERE tombstoned=0 AND COALESCE(project_id,'') LIKE ?")?;

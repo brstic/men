@@ -1,0 +1,3 @@
+# Tests must never write vault keys into the real macOS Keychain: the key goes to $MEN_HOME/vault.key.
+[env]
+MEN_VAULT_KEYSTORE = "file"

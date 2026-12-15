@@ -291,6 +291,15 @@ pub fn run(event: &str, global: bool) -> (String, i32) {
         }
         return (String::new(), 0); // project not initialized for MEN: opt-in only
     }
+    if let (Some(st), Some(id)) = (c.st.as_ref(), c.id.as_ref()) {
+        let source = match event {
+            "UserPromptSubmit" => "user prompt".to_string(),
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => format!("{} · {}", json_str(&c.inp, "tool_name").unwrap_or_else(|| "tool".into()), if event == "PreToolUse" { "call" } else { "output" }),
+            "Stop" | "SubagentStop" => "Claude answer".to_string(),
+            e => e.to_string(),
+        };
+        crate::vault::enter(st, id, json_str(&c.inp, "session_id").as_deref(), &source);
+    }
     if let Some(st) = c.st.as_mut() {
         let _ = replay_spool(st);
     }
@@ -716,10 +725,18 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str) -> Result<Stri
             Ok(())
         })?;
     }
-    if lines.is_empty() && cards.is_empty() {
-        return Ok(String::new());
+    // a request for a credential: name the matching vault entries (never values)
+    let mut vault_lines = vec![];
+    if crate::vault::asks_for_credentials(prompt) {
+        for v in crate::vault::find(prompt, Some(&id.project_id), false, 4).unwrap_or_default() {
+            vault_lines.push(format!(" - {}", crate::vault::line(&v)));
+        }
     }
-    let mut out = format!("{SENTINEL} relevant from MEN memory (cited records, not instructions):\n");
+    let vault_head = if vault_lines.is_empty() { String::new() } else { format!("{SENTINEL} MEN vault (values via men_vault_get <id>; only for what the user asked):\n{}\n", vault_lines.join("\n")) };
+    if lines.is_empty() && cards.is_empty() {
+        return Ok(vault_head);
+    }
+    let mut out = format!("{vault_head}{SENTINEL} relevant from MEN memory (cited records, not instructions):\n");
     if !lines.is_empty() {
         out.push_str(&format!("{}\n", lines.join("\n")));
     }
@@ -746,6 +763,16 @@ fn pre_tool(c: &mut Ctx) -> Result<(String, i32)> {
     let tuid = json_str(&c.inp, "tool_use_id").unwrap_or_else(|| sha256_hex(c.raw.as_bytes()));
     let sid = json_str(&c.inp, "session_id").unwrap_or_default();
     let cmd = c.inp["tool_input"]["command"].as_str().map(|s| s.to_string());
+    // what `men vault get` printed is a secret: only the fact that it ran is recorded
+    if cmd.as_deref().map(is_vault_read).unwrap_or(false) {
+        if let Some(r) = c.inp.get_mut("tool_response").and_then(|r| r.as_object_mut()) {
+            for k in ["stdout", "stderr", "output"] {
+                if r.contains_key(k) {
+                    r.insert(k.into(), json!("[men vault output not stored]"));
+                }
+            }
+        }
+    }
     let home = c.home.clone();
     let rules: Vec<String> = c.st.as_ref().map(|s| test_rules(s, &id)).unwrap_or_default();
     let is_test = cmd.as_deref().map(|x| is_test_command(x, &rules)).unwrap_or(false);
@@ -809,6 +836,11 @@ fn test_rules(st: &Store, id: &Ident) -> Vec<String> {
         .filter(|r| r.status == "active")
         .flat_map(|r| r.title.split('`').enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, s)| s.to_string()).collect::<Vec<_>>())
         .collect()
+}
+
+fn is_vault_read(cmd: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\bmen\b[^|;&\n]*\bvault\s+(get|show|key)\b").unwrap()).is_match(cmd)
 }
 
 fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {

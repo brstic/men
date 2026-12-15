@@ -119,6 +119,12 @@ pub fn observe_opts(home: &Path, scope: &str, root: &Path, rel: &str, policy: &P
         Class::MetadataOnly(r) => {
             o.status = "metadata_only".into();
             o.reason = Some(r.into());
+            // contents of sensitive files are not stored as files, but their values go to the vault
+            if r == "sensitive_default" && meta.is_file() && meta.len() <= crate::vault::MAX_FILE && crate::vault::capturing() {
+                if let Ok(d) = fs::read(&abs) {
+                    crate::vault::ingest_file(rel, &d);
+                }
+            }
             return o;
         }
         Class::Include => {}
@@ -435,6 +441,9 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
         return Ok(ScanResult { skipped_locked: true, ..Default::default() });
     };
     let (policy, _cfg) = policy_for(st, id)?;
+    if !crate::vault::capturing() {
+        crate::vault::enter(st, id, session, &format!("file scan ({trigger})"));
+    }
     let wt = id.worktree_id.clone();
     let scope = id.project_id.clone();
     // Resume or start.

@@ -29,6 +29,7 @@ mod symbols;
 mod transcript;
 mod ui;
 mod util;
+mod vault;
 mod worker;
 
 use clap::Parser;

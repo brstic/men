@@ -251,9 +251,28 @@ pub struct Redaction {
 }
 
 /// Redact secrets in text. Returns (clean text, redactions). Values are never echoed.
+/// While a vault context is set (hooks, scans, MCP, CLI) each value goes into the vault and the
+/// placeholder carries its reference: `[REDACTED:<rule> V-…]`.
 pub fn redact(text: &str, field: &str) -> (String, Vec<Redaction>) {
+    redact_opts(text, field, true)
+}
+
+/// What the rules would catch, without storing anything (audits, checks).
+pub fn scan(text: &str) -> Vec<Redaction> {
+    redact_opts(text, "", false).1
+}
+
+fn redact_opts(text: &str, field: &str, capture: bool) -> (String, Vec<Redaction>) {
+    let cap = capture && crate::vault::capturing();
     let mut out = text.to_string();
     let mut reds: Vec<Redaction> = vec![];
+    if cap {
+        let n = crate::vault::mask_known(&mut out);
+        if n > 0 {
+            reds.push(Redaction { rule: "vault".into(), count: n, field: field.into() });
+        }
+    }
+    let mut hits: Vec<(String, crate::vault::Hit)> = vec![];
     for r in rules() {
         let mut count = 0;
         let mut res = String::with_capacity(out.len());
@@ -268,7 +287,16 @@ pub fn redact(text: &str, field: &str) -> (String, Vec<Redaction>) {
                 continue;
             }
             res.push_str(&out[last..m.start()]);
-            res.push_str(&format!("[REDACTED:{}]", r.name));
+            match if cap && crate::vault::plausible_after(r.name, m.as_str(), &out[caps.get(0).unwrap().start()..m.start()]) { crate::vault::reference(m.as_str()) } else { None } {
+                Some(id) => {
+                    let m0 = caps.get(0).unwrap();
+                    let after: String = out[m.end()..].chars().take(80).collect();
+                    let name = crate::vault::name_for(r.name, &out[m0.start()..m.start()], &after);
+                    res.push_str(&format!("[REDACTED:{} {id}]", r.name));
+                    hits.push((id, crate::vault::Hit { rule: r.name.into(), value: m.as_str().to_string(), name, field: field.into() }));
+                }
+                None => res.push_str(&format!("[REDACTED:{}]", r.name)),
+            }
             last = m.end();
             count += 1;
         }
@@ -277,6 +305,9 @@ pub fn redact(text: &str, field: &str) -> (String, Vec<Redaction>) {
             out = res;
             reds.push(Redaction { rule: r.name.into(), count, field: field.into() });
         }
+    }
+    if cap {
+        crate::vault::store_hits(hits, &out);
     }
     (out, reds)
 }

@@ -17,7 +17,7 @@ pub const CLAUDE_BLOCK: &str = r#"## MEN memory (local, persistent)
 - On "continue" ("nastavi") or after a break: read the MEN handoff in your context or call `men_resume`; if it returns options, ask the user.
 - Before a change that relies on an earlier decision: `men_read` its source and code version (`file:path@C-…`) and check it still holds.
 - `men_remember` when the user corrects a request, a decision is made (with the reason and rejected alternatives) or a failure cause is found; facts about the user (habits, devices, accounts, people) with `scope: "personal"`.
-- Who someone is / what a server, site or company is: `men_entity`; the user's profile: `men_profile`; what was done in a period ("last week"): `men_timeline`.
+- Who someone is / what a server, site or company is: `men_entity`; the user's profile: `men_profile`; what was done in a period ("last week"): `men_timeline`; a password/key/token: `men_vault_find`, then `men_vault_get V-…` (a `[REDACTED:… V-…]` is such an entry).
 - When pausing significant work: `men_checkpoint` with a short thread title (`title`) and the next verifiable step (a command to run).
 - Run tests without `| tail` (or with `set -o pipefail`): through a pipe the exit code is lost and MEN records the outcome as unverified.
 - File edits, commands and tests are recorded automatically — do not retell tool calls.

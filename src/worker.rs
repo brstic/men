@@ -109,6 +109,13 @@ pub fn drain(cwd: &Path, o: DrainOpts) -> Result<Value> {
     // people / servers named in new events and memories are recognized right away, not at the next
     // maintenance tick (incremental: a no-op when nothing is new)
     let _ = crate::entities::scan(&mut st, 2000);
+    // once per store: secrets already in projects and in older records go into the vault
+    if crate::vault::key(false).is_some() || std::env::var("MEN_VAULT_KEYSTORE").map(|v| v != "off").unwrap_or(true) {
+        let done: bool = st.conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k='vault_backfill')", [], |r| r.get(0)).unwrap_or(true);
+        if !done && st.conn.execute("INSERT OR IGNORE INTO meta(k,v) VALUES('vault_backfill', ?)", [crate::util::now_iso()]).map(|n| n > 0).unwrap_or(false) {
+            let _ = crate::vault::backfill(&st, false);
+        }
+    }
     crate::store::set_health(&st.conn, "last_drain", &crate::util::now_iso());
     let auto = crate::backup::auto_backup_if_due(&mut st).map(|v| json!({"backup_id": v["backup_id"], "last_event_seq": v["last_event_seq"]}));
     crate::remote::auto_sync_if_due(&mut st);

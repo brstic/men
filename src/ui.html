@@ -262,6 +262,7 @@ details.tech{margin-top:22px}details.tech>summary{font-size:13px;font-weight:500
     <button class="nav" id="nav-home" onclick="go('#/')"></button>
     <button class="nav" id="nav-me" onclick="go('#/me')"></button>
     <button class="nav" id="nav-kb" onclick="go('#/knowledge')"></button>
+    <button class="nav" id="nav-vault" onclick="go('#/vault')"></button>
     <div class="sect">Projects</div>
     <div id="nav-projects"></div>
     <div class="sect"></div>
@@ -287,7 +288,7 @@ const I={
  term:'<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M12.5 15H17"/>',check:'<path d="m5 12.5 4.5 4.5L19 7.5"/>',xmark:'<path d="M6 6l12 12M18 6 6 18"/>',
  pencil:'<path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17z"/>',bulb:'<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.3 1 2.1h5c0-.8.4-1.6 1-2.1A6 6 0 0 0 12 3z"/>',
  flag:'<path d="M5 21V4M5 4h11l-2 4 2 4H5"/>',play:'<path d="M7 5v14l12-7z"/>',doc:'<path d="M7 3h7l5 5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v5h5"/>',
- quest:'<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 1-1 1.7M12 17h.01"/>',shield:'<path d="M12 3 4.5 6v6c0 4.5 3.2 7.6 7.5 9 4.3-1.4 7.5-4.5 7.5-9V6z"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+ quest:'<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 1-1 1.7M12 17h.01"/>',shield:'<path d="M12 3 4.5 6v6c0 4.5 3.2 7.6 7.5 9 4.3-1.4 7.5-4.5 7.5-9V6z"/>',vault:'<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/>',copy:'<rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/>',eye:'<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
  warn:'<path d="M12 4 2.5 20h19z"/><path d="M12 10v4M12 17h.01"/>',copy:'<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
  box:'<path d="M3 7.5 12 3l9 4.5v9L12 21l-9-4.5z"/><path d="M3 7.5 12 12l9-4.5M12 12v9"/>',link:'<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
  refresh:'<path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/>',chev:'<path d="m9 6 6 6-6 6"/>',
@@ -373,7 +374,7 @@ const pname=id=>(HOME?.projects||[]).find(p=>p.id==id)?.name||'';
 let route={v:'home'};
 // ids are interpolated into inline handlers: anything that did not come from MEN's own generator is reduced to id characters
 const sid=x=>String(x??'').replace(/[^\w.:#@-]/g,'');
-function parse(){ const h=location.hash.replace(/^#\/?/,'').split('/'); if(h[0]=='p'&&h[1]) return {v:'project',pid:sid(h[1]),tab:sid(h[2]||'overview'),arg:decodeURIComponent(h.slice(3).join('/'))}; if(h[0]=='system') return {v:'system'}; if(h[0]=='me') return {v:'me'}; if(h[0]=='knowledge') return {v:'kb',arg:sid(h[1]||'')}; return {v:'home'} }
+function parse(){ const h=location.hash.replace(/^#\/?/,'').split('/'); if(h[0]=='p'&&h[1]) return {v:'project',pid:sid(h[1]),tab:sid(h[2]||'overview'),arg:decodeURIComponent(h.slice(3).join('/'))}; if(h[0]=='system') return {v:'system'}; if(h[0]=='me') return {v:'me'}; if(h[0]=='vault') return {v:'vault'}; if(h[0]=='knowledge') return {v:'kb',arg:sid(h[1]||'')}; return {v:'home'} }
 function go(h){ if(location.hash==h) show(); else location.hash=h }
 window.addEventListener('hashchange',show);
 function sidebar(){
@@ -381,6 +382,7 @@ function sidebar(){
   $('#nav-home').classList.toggle('on',route.v=='home');
   $('#nav-me').innerHTML=svg('person')+'Me'+(HOME?.people?`<span class="cnt">${fmt(HOME.people)}</span>`:''); $('#nav-me').classList.toggle('on',route.v=='me');
   const rv=(HOME?.attention||[]).find(a=>a.type=='review'); $('#nav-kb').innerHTML=svg('bulb')+'Knowledge'+(rv?`<span class="cnt badge b-blue">${rv.n}</span>`:''); $('#nav-kb').classList.toggle('on',route.v=='kb');
+  $('#nav-vault').innerHTML=svg('vault')+'Vault'; $('#nav-vault').classList.toggle('on',route.v=='vault');
   $('#nav-system').innerHTML=svg('gear')+'System'; $('#nav-help').innerHTML=svg('quest')+'How it works'; $('#nav-system').classList.toggle('on',route.v=='system');
   const PS=HOME?.projects||[], cut=window._allProj?PS.length:Math.max(6,PS.findIndex(p=>p.id==route.pid)+1);
   $('#nav-projects').innerHTML=PS.slice(0,cut).map(p=>`<button class="nav ${route.v=='project'&&route.pid==p.id?'on':''}" onclick="go('#/p/${p.id}/overview')"><span class="pdot" style="background:${pcol(p.id)}"></span><span class="pname">${esc(p.name)}</span>${p.last_ms&&Date.now()-p.last_ms<180000?'<span class="live"></span>':''}</button>`).join('')+(PS.length>cut||window._allProj&&PS.length>6?`<button class="nav dim small" onclick="window._allProj=!window._allProj;sidebar()" style="padding-left:16px">${window._allProj?'Show less':(PS.length-cut)+' more…'}</button>`:'')||'<div class="small dim" style="padding:6px 12px">no projects yet<br><code>men init</code></div>';
@@ -390,6 +392,7 @@ async function show(){ route=parse(); if(!HOME){ try{ HOME=await api('/api/home'
   if(route.v=='home') return renderHome(true);
   if(route.v=='system') return renderSystem();
   if(route.v=='me') return renderMe();
+  if(route.v=='vault') return renderVault();
   if(route.v=='kb') return renderKB();
   return renderProject(true) }
 // ---------- home ----------
@@ -564,6 +567,59 @@ async function tabTests(){ const r=await api('/api/tests?project='+route.pid); i
       <div class="dots" style="margin-top:12px">${t.runs.slice().reverse().map(x=>`<span class="tdot ${x.outcome}" title="${new Date(x.ended_ms).toLocaleString('en-US')} · ${(L[x.outcome]||[x.outcome])[0]} · ${(x.git_head||'').slice(0,8)}" onclick="openItem('${route.pid}','${sid(x.event_id)}')"></span>`).join('')}<span class="small dim" style="margin-left:6px">${pl(t.runs.length,'run','runs')}</span></div></div>`}).join('')}</div>`
    :'<div class="card empty" style="margin-top:18px"><b>No tests observed yet</b>As soon as Claude runs a test command, the outcome shows up here.</div>' }
 // ---------- system ----------
+// ---------- vault ----------
+let VQ={q:'',old:false,open:{},note:''};
+const VKIND={env:'from a settings file',key_file:'key file',manual:'saved',prose_secret:'from a message',mysql_password_flag:'MySQL command',cli_password_flag:'command',cli_user_password:'command',url_credentials:'URL',authorization_header:'header',bearer_token:'token',assignment_secret:'assignment',assignment_secret_quoted:'assignment',env_token:'token',github_token:'GitHub token',anthropic_key:'Anthropic key',openai_key:'OpenAI key',aws_access_key:'AWS key',slack_token:'Slack token',google_api_key:'Google key',stripe_key:'Stripe key',npm_token:'npm token',jwt:'JWT',private_key_block:'private key'};
+const vIcon=k=>/key|private/.test(k)?['key','orange']:/token|jwt|bearer|header/.test(k)?['shield','purple']:['vault','blue'];
+async function renderVault(){
+  const first=!$('#v-list'); if(first) $('#view').innerHTML=`<header class="top"><h1>Vault</h1><div class="sub">Passwords, keys and tokens MEN has seen — encrypted on this computer. The key is in your Mac’s Keychain.</div></header><div class="empty">Opening…</div>`;
+  const r=await api(`/api/vault?q=${encodeURIComponent(VQ.q)}&old=${VQ.old?1:0}`); if(route.v!='vault') return;
+  if(r.error){ $('#view').innerHTML=`<header class="top"><h1>Vault</h1></header><div class="empty">${esc(r.error)}</div>`; return }
+  const S=r.stats, M=[['prompt','When you ask'],['always','Always'],['never','Never']];
+  if(first||!$('#v-list')){
+    $('#view').innerHTML=`<header class="top"><h1>Vault</h1><div class="sub">Passwords, keys and tokens MEN has seen in your projects — encrypted on this computer, the key in your Mac’s Keychain. Elsewhere in MEN only a reference like <span class="mono small">V-3fa1…</span> is kept.</div></header>
+    <div class="grid g2" style="margin-top:18px">
+      <div class="card"><div class="row" style="align-items:center">${ic('vault','blue')}<div style="flex:1"><b id="v-count"></b><div class="small muted" id="v-sub"></div></div></div></div>
+      <div class="card"><b class="small">Claude can read values</b><div class="seg small" style="margin-top:8px;display:flex" id="v-mode"></div><div class="small muted" style="margin-top:8px" id="v-mode-hint"></div></div>
+    </div>
+    <div class="row" style="margin-top:22px;align-items:center;flex-wrap:wrap"><div class="field" style="flex:1">${svg('search')}<input id="v-q" placeholder="Find: database, staging, stripe, router…" value="${esc(VQ.q)}" autocomplete="off"></div>
+      <label class="small muted row" style="align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="v-old" ${VQ.old?'checked':''}> older values</label></div>
+    <div id="v-list" style="margin-top:14px"></div><div id="v-log"></div>`;
+    $('#v-q').oninput=e=>{VQ.q=e.target.value; clearTimeout(VQ.t); VQ.t=setTimeout(renderVault,180)};
+    $('#v-old').onchange=e=>{VQ.old=e.target.checked; renderVault()};
+  }
+  $('#v-count').textContent=S.current?pl(S.current,'secret','secrets'):'Empty so far';
+  $('#v-sub').textContent=S.entries?`${pl(S.projects,'project','projects')} · ${S.reveals_24h?pl(S.reveals_24h,'read','reads')+' in the last 24 h':'nothing read in the last 24 h'}${S.keystore!='keychain'?' · key: '+S.keystore:''}`:'Filled automatically from .env files, commands and your messages.';
+  $('#v-mode').innerHTML=M.map(([k,l])=>`<button style="flex:1" class="${S.reveal==k?'on':''}" onclick="vaultMode('${k}')">${l}</button>`).join('');
+  $('#v-mode-hint').textContent={prompt:'Only when your own message asks for a password, key or token. A file or web page cannot make Claude read one.',always:'Claude may read any value it needs. Every read is still logged below.',never:'Claude sees names only; you copy values yourself here or with men vault get.'}[S.reveal]||'';
+  const E=r.entries||[];
+  if(!E.length){ $('#v-list').innerHTML=VQ.q?`<div class="empty">Nothing matches “${esc(VQ.q)}”.</div>`:`<div class="card empty" style="padding:36px"><b>Nothing here yet</b><div class="small muted" style="margin:8px auto 14px;max-width:440px">MEN adds a secret whenever it sees one: values in .env and other settings files, passwords in commands, keys in tool output, or a password you mention in a message. Secrets already in your projects can be taken in now.</div><button class="btn pri" onclick="vaultImport(this)">Take in existing secrets</button></div>`; }
+  else{
+    const G={}; for(const e of E){ const k=e.project||'No project'; (G[k]=G[k]||[]).push(e) }
+    const groups=VQ.q?[['Best matches',E]]:Object.entries(G);
+    $('#v-list').innerHTML=groups.map(([g,L])=>`<div class="small dim" style="margin:16px 4px 8px;font-weight:600;letter-spacing:.02em">${esc(g)} <span style="opacity:.6">${L.length}</span></div><div class="card" style="padding:4px 0">${L.map(vRow).join('')}</div>`).join('');
+  }
+  const LG=r.log||[];
+  $('#v-log').innerHTML=`<div class="row" style="margin:26px 4px 8px;align-items:center"><b class="small" style="flex:1">Recently read</b>${E.length?'<button class="btn sm ghost" onclick="vaultImport(this)">Take in existing secrets</button>':''}</div><div class="card" style="padding:10px 18px">${LG.length?LG.map(x=>`<div class="row small" style="padding:6px 0;align-items:center"><span class="badge ${x.who=='model'?'b-purple':''}">${x.who=='model'?'Claude':'you'}</span><span style="flex:1">${esc(x.name||x.id)} <span class="dim">${esc(x.project||'')}</span></span><span class="dim">${esc(x.how||'')} · ${rel(Date.parse(x.at))}</span></div>`).join(''):'<div class="small dim" style="padding:4px 0">No value has been read yet.</div>'}</div>`;
+}
+function vRow(e){ const [i,c]=vIcon(e.kind), o=VQ.open[e.id];
+  return `<div class="row" style="padding:11px 18px;align-items:center;border-top:1px solid var(--line)" id="vr-${e.id}">${ic(i,c)}
+    <div style="flex:1;min-width:0"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(e.name)}${e.current?'':' <span class="badge">older</span>'}</div>
+      <div class="small muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.context||'')}">${esc(VKIND[e.kind]||e.kind)} · ${esc((e.source||'').replace(/^file /,''))} · ${rel(Date.parse(e.last_seen))}${e.hint?' · '+esc(e.hint):''}${e.also_in?' · also in '+esc(e.also_in):''}</div>
+      ${e.note?`<div class="small" style="margin-top:2px">${esc(e.note)}</div>`:''}
+      ${o!=null?`<div class="mono small" style="margin-top:6px;padding:6px 10px;background:var(--fill);border-radius:8px;word-break:break-all;user-select:all">${esc(o)}</div>`:''}
+      ${VQ.note==e.id?`<div class="row" style="margin-top:8px;gap:6px"><div class="field" style="flex:1;min-width:0"><input id="vn-${e.id}" placeholder="What is it for? (no secrets here)" value="${esc(e.note||'')}"></div><button class="btn sm pri" onclick="vaultNote('${e.id}')">Save</button></div>`:''}</div>
+    <button class="btn sm pri" onclick="vaultCopy('${e.id}',this)" title="Copy the value">${svg('copy')}Copy</button>
+    <button class="btn sm ghost" onclick="vaultShow('${e.id}')" title="${o!=null?'Hide':'Show'}">${o!=null?'Hide':'Show'}</button>
+    <button class="btn sm ghost" onclick="VQ.note=VQ.note=='${e.id}'?'':'${e.id}';renderVault()" title="Note">Note</button>
+    <button class="btn sm ghost" style="color:var(--red)" onclick="vaultRm('${e.id}',this)" title="Remove from the vault">Remove</button></div>` }
+async function vaultReveal(id){ const r=await api('/api/vault/reveal?id='+id,true); if(!r.ok){ toast(r.error||'Could not read the value'); return null } return r.value }
+async function vaultCopy(id,b){ const v=await vaultReveal(id); if(v==null) return; try{ await navigator.clipboard.writeText(v); toast('Copied — clears from view, not from the clipboard') }catch(e){ VQ.open[id]=v; renderVault(); toast('Shown below — copy it from there') } }
+async function vaultShow(id){ if(VQ.open[id]!=null){ delete VQ.open[id]; return renderVault() } const v=await vaultReveal(id); if(v==null) return; VQ.open[id]=v; renderVault(); setTimeout(()=>{ if(VQ.open[id]!=null){ delete VQ.open[id]; if(route.v=='vault') renderVault() } },20000) }
+async function vaultRm(id,b){ if(!b.dataset.sure){ b.dataset.sure=1; b.textContent='Remove?'; setTimeout(()=>{ if(b.isConnected){ delete b.dataset.sure; b.textContent='Remove' } },3000); return } const r=await api('/api/vault/rm?id='+id,true); toast(r.ok?'Removed from the vault':'Error'); delete VQ.open[id]; renderVault() }
+async function vaultNote(id){ const v=$('#vn-'+id).value; const r=await api(`/api/vault/note?id=${id}&note=${encodeURIComponent(v)}`,true); VQ.note=''; toast(r.ok?'Note saved':'Error'); renderVault() }
+async function vaultMode(m){ const r=await api('/api/vault/mode?mode='+m,true); toast(r.ok?{prompt:'Claude reads values only when you ask',always:'Claude may read values',never:'Claude sees names only'}[m]:'Error'); renderVault() }
+async function vaultImport(b){ b.disabled=true; b.textContent='Taking in…'; const r=await api('/api/vault/import',true); b.disabled=false; toast(r.error?'Error: '+r.error:`Took in ${pl((r.file_values||0)+(r.text_values||0),'value','values')}`); renderVault() }
 async function renderSystem(){ const soft=!!$('#sys-hero'), y=window.scrollY; if(!soft) $('#view').innerHTML='<header class="top"><h1>System</h1></header><div class="empty">Checking…</div>';
   const [s,B,R]=await Promise.all([api('/api/system'),api('/api/brain'),api('/api/remote')]); if(route.v!='system') return; requestAnimationFrame(()=>{ if(soft) window.scrollTo(0,y) }); const pending=s.doctor?.pending; if(pending) setTimeout(()=>{ if(route.v=='system') renderSystem() },1500); const p=s.pipeline, lag=p.last_seq-p.searchable_seq, checks=s.doctor.checks||[], bad=checks.filter(c=>c.status!='ok');
   const TL=n=>n.startsWith('fts_code')?'Code index':n.startsWith('fts_tri')?'Exact-string index':n.startsWith('fts_mem')?'Knowledge & event index':n.startsWith('fts_sym')||n.startsWith('sym')?'Symbols':n=='events'||n.startsWith('ev_')?'Event log':n=='memories'?'Knowledge':n.includes('file_states')||n.startsWith('fs_')||n.includes('current_files')?'File versions':'Other';
