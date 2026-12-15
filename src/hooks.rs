@@ -763,16 +763,6 @@ fn pre_tool(c: &mut Ctx) -> Result<(String, i32)> {
     let tuid = json_str(&c.inp, "tool_use_id").unwrap_or_else(|| sha256_hex(c.raw.as_bytes()));
     let sid = json_str(&c.inp, "session_id").unwrap_or_default();
     let cmd = c.inp["tool_input"]["command"].as_str().map(|s| s.to_string());
-    // what `men vault get` printed is a secret: only the fact that it ran is recorded
-    if cmd.as_deref().map(is_vault_read).unwrap_or(false) {
-        if let Some(r) = c.inp.get_mut("tool_response").and_then(|r| r.as_object_mut()) {
-            for k in ["stdout", "stderr", "output"] {
-                if r.contains_key(k) {
-                    r.insert(k.into(), json!("[men vault output not stored]"));
-                }
-            }
-        }
-    }
     let home = c.home.clone();
     let rules: Vec<String> = c.st.as_ref().map(|s| test_rules(s, &id)).unwrap_or_default();
     let is_test = cmd.as_deref().map(|x| is_test_command(x, &rules)).unwrap_or(false);
@@ -851,6 +841,23 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
     }
     let sid = json_str(&c.inp, "session_id").unwrap_or_default();
     let cmd = c.inp["tool_input"]["command"].as_str().map(|s| s.to_string());
+    // what `men vault get` printed is a secret: only the fact that it ran is recorded
+    if cmd.as_deref().map(is_vault_read).unwrap_or(false) {
+        // (PostToolUse / PostToolUseFailure carry the output; a plain-string response is replaced whole)
+        for field in ["tool_response", "error"] {
+            match c.inp.get_mut(field) {
+                Some(Value::Object(r)) => {
+                    for k in ["stdout", "stderr", "output", "error", "content"] {
+                        if r.contains_key(k) {
+                            r.insert(k.into(), json!("[men vault output not stored]"));
+                        }
+                    }
+                }
+                Some(v @ Value::String(_)) => *v = json!("[men vault output not stored]"),
+                _ => {}
+            }
+        }
+    }
     // tool_use_id is documented for PostToolUse; if absent (e.g. some failure payloads), pair with the
     // most recent still-running call of the same tool+input in this session.
     let tuid = match json_str(&c.inp, "tool_use_id") {

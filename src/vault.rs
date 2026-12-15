@@ -294,6 +294,15 @@ pub fn open() -> Result<Connection> {
     c.busy_timeout(std::time::Duration::from_millis(3000))?;
     c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
     c.execute_batch(SCHEMA)?;
+    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v < 1 {
+        // 1: descriptive titles
+        let has: bool = c.prepare("SELECT 1 FROM pragma_table_info('secrets') WHERE name='title'")?.exists([])?;
+        if !has {
+            c.execute_batch("ALTER TABLE secrets ADD COLUMN title TEXT;")?;
+        }
+        c.execute_batch("PRAGMA user_version=1;")?;
+    }
     Ok(c)
 }
 
@@ -408,6 +417,7 @@ pub fn store_hits(hits: Vec<(String, Hit)>, text: &str) {
     let Ok(mut c) = open() else { return };
     let Ok(tx) = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else { return };
     let now = now_ms();
+    let mut fresh: Vec<String> = vec![];
     for (id, h) in hits {
         if !plausible(&h.rule, &h.value) {
             continue;
@@ -426,6 +436,10 @@ pub fn store_hits(hits: Vec<(String, Hit)>, text: &str) {
         match exists {
             Some((pid, name)) => {
                 let _ = tx.execute("UPDATE secrets SET last_seen_ms=?, seen=seen+1 WHERE fp=?", params![now, fp]);
+                // an older import knew only "a memory"; now the note's title is known
+                if source.starts_with("import · memory ") {
+                    let _ = tx.execute("UPDATE secrets SET source=? WHERE fp=? AND source='import · memory'", params![source, fp]);
+                }
                 // a better name than the rule's own (DB_PASSWORD instead of assignment_secret)
                 if name == h.rule && h.name != h.rule {
                     let _ = tx.execute("UPDATE secrets SET name=? WHERE fp=?", params![h.name, fp]);
@@ -446,8 +460,12 @@ pub fn store_hits(hits: Vec<(String, Hit)>, text: &str) {
                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     params![id, fp, h.name, h.rule, ctx.project_id, ctx.project_name, ctx.root, source, line, hint(&h.rule, &h.value), nonce, ct, now, now, ctx.session],
                 );
+                let inserted = r.map(|n| n > 0).unwrap_or(false);
+                if inserted {
+                    fresh.push(id.clone());
+                }
                 // a named value that changed (DB_PASSWORD rotated): the older one is kept as history
-                if r.map(|n| n > 0).unwrap_or(false) && h.name != h.rule {
+                if inserted && h.name != h.rule {
                     let _ = tx.execute(
                         "UPDATE secrets SET replaced_by=?1 WHERE id<>?1 AND replaced_by IS NULL AND name=?2 AND project_id IS ?3 AND kind=?4",
                         params![id, h.name, ctx.project_id, h.rule],
@@ -456,7 +474,9 @@ pub fn store_hits(hits: Vec<(String, Hit)>, text: &str) {
             }
         }
     }
-    let _ = tx.commit();
+    if tx.commit().is_ok() && !fresh.is_empty() {
+        let _ = retitle(&c, &k, Some(&fresh));
+    }
 }
 
 /// Name for a caught value: the variable / user@host / phrase in front of it, or the rule name.
@@ -489,6 +509,65 @@ pub fn name_for(rule: &str, before: &str, after: &str) -> String {
     };
     let name = name.trim().to_string();
     if name.is_empty() || name.len() > 80 { rule.to_string() } else { name }
+}
+
+// ---------------------------------------------------------------- titles
+
+/// Version of the title rules; entries are re-titled once when it changes.
+const TITLES_V: &str = "2";
+
+/// Compute descriptive titles (`vault_title::describe`) for the given entries, or for all. Uses the
+/// PEM header of key files and identifier-like neighbours (DB_HOST, DB_DATABASE…) from the same file;
+/// never the value itself. Entries with a user-set title (`manual`) are left alone.
+pub fn retitle(c: &Connection, k: &[u8; 32], ids: Option<&[String]>) -> Result<usize> {
+    type Row = (String, String, String, Option<String>, Option<String>, Option<String>, Vec<u8>, Vec<u8>);
+    let rows: Vec<Row> = c
+        .prepare("SELECT id, name, kind, project_id, source, context, nonce, ct FROM secrets WHERE kind<>'manual'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+        .flatten()
+        .collect();
+    // identifier-like values per (project, file): DB_HOST=127.0.0.1, DB_DATABASE=shop
+    let mut by_file: std::collections::HashMap<(Option<String>, String), Vec<(String, String)>> = Default::default();
+    for (id, name, kind, pid, src, _, nonce, ct) in &rows {
+        if kind == "env" && crate::vault_title::is_identifier_name(name) {
+            if let Ok(v) = open_sealed(k, id, nonce, ct) {
+                if crate::vault_title::identifier_like(&v) {
+                    by_file.entry((pid.clone(), src.clone().unwrap_or_default())).or_default().push((name.clone(), v));
+                }
+            }
+        }
+    }
+    let mut n = 0;
+    for (id, name, kind, pid, src, ctx, nonce, ct) in &rows {
+        if ids.is_some_and(|w| !w.contains(id)) {
+            continue;
+        }
+        let (src, ctx) = (src.clone().unwrap_or_default(), ctx.clone().unwrap_or_default());
+        let header = if kind == "key_file" {
+            open_sealed(k, id, nonce, ct).ok().and_then(|v| v.lines().next().filter(|l| l.starts_with("-----BEGIN") && l.len() < 80).map(|l| l.to_string()))
+        } else {
+            None
+        };
+        let mut sib = crate::vault_title::siblings_in(&ctx);
+        if let Some(f) = by_file.get(&(pid.clone(), src.clone())) {
+            sib.extend(f.iter().cloned());
+        }
+        let t = crate::vault_title::describe(&crate::vault_title::Desc { name, kind, source: &src, context: &ctx, pem_header: header.as_deref(), siblings: &sib });
+        n += c.execute("UPDATE secrets SET title=? WHERE id=? AND title IS NOT ?1", params![t, id])?;
+    }
+    Ok(n)
+}
+
+/// Re-title every entry once after the title rules change (first read by the user or the model).
+fn ensure_titles(c: &Connection) {
+    if setting(c, "titles_v", "") == TITLES_V {
+        return;
+    }
+    if let Some(k) = key(false) {
+        if retitle(c, &k, None).is_ok() {
+            let _ = c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('titles_v',?)", [TITLES_V]);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- known values
@@ -607,6 +686,15 @@ pub fn ingest_file(rel: &str, data: &[u8]) -> usize {
 fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     Ok(json!({
         "id": r.get::<_, String>("id")?, "name": r.get::<_, String>("name")?, "kind": r.get::<_, String>("kind")?,
+        "title": match r.get::<_, Option<String>>("title").ok().flatten() {
+            Some(t) if !t.is_empty() => t,
+            _ => {
+                let (name, kind) = (r.get::<_, String>("name")?, r.get::<_, String>("kind")?);
+                let (source, context) = (r.get::<_, Option<String>>("source")?.unwrap_or_default(), r.get::<_, Option<String>>("context")?.unwrap_or_default());
+                let sib = crate::vault_title::siblings_in(&context);
+                crate::vault_title::describe(&crate::vault_title::Desc { name: &name, kind: &kind, source: &source, context: &context, pem_header: None, siblings: &sib })
+            }
+        },
         "project": r.get::<_, Option<String>>("project_name")?.or(r.get::<_, Option<String>>("project_id")?),
         "project_id": r.get::<_, Option<String>>("project_id")?, "also_in": r.get::<_, Option<String>>("also_in")?,
         "source": r.get::<_, Option<String>>("source")?, "context": r.get::<_, Option<String>>("context")?,
@@ -658,6 +746,7 @@ pub fn find(query: &str, project_id: Option<&str>, include_old: bool, limit: usi
         .filter(|w| w.len() >= 2 && !STOP.contains(&w.as_str()) && !credential_word(w))
         .collect();
     let want = query.split(|ch: char| !ch.is_alphanumeric()).filter(|w| credential_word(w)).map(|w| cred_class(&format!("{w} "))).find(|c| *c > 0).unwrap_or(0);
+    ensure_titles(&c);
     let mut q = c.prepare("SELECT * FROM secrets ORDER BY last_seen_ms DESC LIMIT 5000")?;
     let rows: Vec<Value> = q.query_map([], row_json)?.flatten().collect();
     let mut scored: Vec<(f64, Value)> = vec![];
@@ -666,7 +755,7 @@ pub fn find(query: &str, project_id: Option<&str>, include_old: bool, limit: usi
             continue;
         }
         let f = |k: &str| fold(v[k].as_str().unwrap_or(""));
-        let (name, proj, ctx, src, note, kind, also) = (f("name"), f("project"), f("context"), f("source"), f("note"), f("kind"), f("also_in"));
+        let (name, proj, ctx, src, note, kind, also) = (format!("{} {}", f("name"), f("title")), f("project"), f("context"), f("source"), f("note"), f("kind"), f("also_in"));
         let mut s = 0.0;
         let mut matched = 0;
         for w in &words {
@@ -715,6 +804,7 @@ pub fn find(query: &str, project_id: Option<&str>, include_old: bool, limit: usi
 
 pub fn list(project_id: Option<&str>, include_old: bool, limit: usize) -> Result<Vec<Value>> {
     let Some(c) = open_existing() else { return Ok(vec![]) };
+    ensure_titles(&c);
     let mut q = c.prepare("SELECT * FROM secrets WHERE (?1 IS NULL OR project_id=?1) AND (?2 OR replaced_by IS NULL) ORDER BY project_name, name, last_seen_ms DESC LIMIT ?3")?;
     let v: Vec<Value> = q.query_map(params![project_id, include_old, limit as i64], row_json)?.flatten().collect();
     Ok(v)
@@ -831,7 +921,7 @@ pub fn remove_value(value: &str) -> Result<usize> {
 
 pub fn reveals(limit: usize) -> Result<Vec<Value>> {
     let Some(c) = open_existing() else { return Ok(vec![]) };
-    let mut q = c.prepare("SELECT r.ts_ms, r.id, r.who, r.how, s.name, s.project_name FROM reveals r LEFT JOIN secrets s ON s.id=r.id ORDER BY r.ts_ms DESC LIMIT ?")?;
+    let mut q = c.prepare("SELECT r.ts_ms, r.id, r.who, r.how, COALESCE(s.title, s.name), s.project_name FROM reveals r LEFT JOIN secrets s ON s.id=r.id ORDER BY r.ts_ms DESC LIMIT ?")?;
     let v: Vec<Value> = q
         .query_map([limit as i64], |r| {
             Ok(json!({"at": crate::util::iso(r.get::<_, i64>(0)?), "id": r.get::<_, String>(1)?, "who": r.get::<_, String>(2)?, "how": r.get::<_, Option<String>>(3)?,
@@ -844,7 +934,8 @@ pub fn reveals(limit: usize) -> Result<Vec<Value>> {
 
 /// One line per entry for context injection (no values).
 pub fn line(v: &Value) -> String {
-    let mut s = format!("{} {}", v["id"].as_str().unwrap_or(""), v["name"].as_str().unwrap_or(""));
+    let (title, name) = (v["title"].as_str().unwrap_or(""), v["name"].as_str().unwrap_or(""));
+    let mut s = if title.is_empty() || title == name { format!("{} {name}", v["id"].as_str().unwrap_or("")) } else { format!("{} {title} ({name})", v["id"].as_str().unwrap_or("")) };
     if let Some(p) = v["project"].as_str() {
         s.push_str(&format!(" · {p}"));
     }
@@ -919,19 +1010,24 @@ pub fn backfill(st: &crate::store::Store, files_only: bool) -> Result<Value> {
             crate::policy::redact_json(&mut v, "payload", &mut reds);
             texts += reds.iter().map(|x| x.count).sum::<usize>();
         }
-        let mut q = st.conn.prepare("SELECT m.project_id, p.name, m.title || char(10) || COALESCE(m.body,'') FROM memories m LEFT JOIN projects p ON p.id=m.project_id WHERE m.tombstoned=0")?;
-        let rows: Vec<(Option<String>, Option<String>, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten().collect();
-        for (pid, pname, t) in rows {
+        let mut q = st.conn.prepare("SELECT m.project_id, p.name, m.title || char(10) || COALESCE(m.body,''), m.title FROM memories m LEFT JOIN projects p ON p.id=m.project_id WHERE m.tombstoned=0")?;
+        let rows: Vec<(Option<String>, Option<String>, String, Option<String>)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.flatten().collect();
+        for (pid, pname, t, mt) in rows {
             if crate::policy::scan(&t).is_empty() {
                 continue;
             }
-            set_context(VCtx { project_id: pid, project_name: pname, root: None, session: None, source: "import · memory".into() });
+            let (mt, _) = crate::policy::redact_opts(&mt.unwrap_or_default(), "", false);
+            let source = if mt.trim().is_empty() { "import · memory".to_string() } else { format!("import · memory {}", crate::util::trunc(mt.trim(), 60)) };
+            set_context(VCtx { project_id: pid, project_name: pname, root: None, session: None, source });
             let (_, r) = crate::policy::redact(&t, "");
             texts += r.iter().map(|x| x.count).sum::<usize>();
         }
     }
     *CTX.lock().unwrap() = None;
     let tidied = tidy().unwrap_or(0);
+    if let (Some(k), Some(c)) = (key(false), open_existing()) {
+        let _ = retitle(&c, &k, None);
+    }
     Ok(json!({"files": files, "file_values": values, "text_values": texts, "tidied": tidied, "vault": stats()}))
 }
 

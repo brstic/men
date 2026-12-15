@@ -752,10 +752,11 @@ fn vault_cmd(c: &Option<PathBuf>, j: bool, action: &str, args: &[String]) -> Res
         let mut o = String::new();
         for e in v {
             o.push_str(&format!(
-                "{}  {}{}\n      {} · {} · seen {}× · last {}{}\n",
+                "{}  {}{}\n      {} · {} · {} · seen {}× · last {}{}\n",
                 crate::tty::bold(e["id"].as_str().unwrap_or("")),
-                e["name"].as_str().unwrap_or(""),
+                e["title"].as_str().or(e["name"].as_str()).unwrap_or(""),
                 if e["current"] == false { crate::tty::dim(" (older value)") } else { String::new() },
+                e["name"].as_str().unwrap_or(""),
                 e["project"].as_str().unwrap_or("no project"),
                 e["source"].as_str().unwrap_or(""),
                 e["seen"],

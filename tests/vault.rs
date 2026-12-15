@@ -26,6 +26,10 @@ fn vault_captures_finds_reveals_and_never_stores_plaintext() {
     let dbp = list["entries"].as_array().unwrap().iter().find(|v| v["name"] == "DB_PASSWORD").unwrap();
     assert!(dbp["source"].as_str().unwrap().contains(".env"), "{dbp}");
     assert!(!list.to_string().contains(DB_PASS), "list never shows values");
+    // descriptive titles: the neighbouring DB_HOST names the server, the name reads as words
+    assert_eq!(dbp["title"], "Database password · localhost", "{dbp}");
+    let tok = list["entries"].as_array().unwrap().iter().find(|v| v["name"] == "API_TOKEN").unwrap();
+    assert_eq!(tok["title"], "API token", "{tok}");
 
     // a password in the user's own words + one in a command
     e.session(&r, "s1", &format!("lozinka za staging admin je {PROSE}"));
@@ -44,7 +48,11 @@ fn vault_captures_finds_reveals_and_never_stores_plaintext() {
     let found = e.men_json(&r, &["vault", "find", "DB_PASSWORD"]);
     assert_eq!(found["entries"][0]["name"], "DB_PASSWORD", "{found}");
     let my = e.men_json(&r, &["vault", "find", "mysql", "root"]);
-    assert!(my["entries"].as_array().unwrap().iter().any(|v| v["kind"] == "mysql_password_flag"), "{my}");
+    let mp = my["entries"].as_array().unwrap().iter().find(|v| v["kind"] == "mysql_password_flag").expect("mysql entry");
+    assert_eq!(mp["title"], "MySQL password · user root · from a command", "{mp}");
+    // found by words of the title too ("database password" → DB_PASSWORD)
+    let f = e.men_json(&r, &["vault", "find", "database", "localhost"]);
+    assert_eq!(f["entries"][0]["name"], "DB_PASSWORD", "{f}");
 
     // the user reads a value in their own terminal
     assert_eq!(e.men(&r, &["vault", "get", &prose_id]).trim(), PROSE);

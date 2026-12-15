@@ -4,6 +4,18 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
+## Changes 2026-12-15 (2): descriptive vault titles; Bash `men vault get` output fix
+
+- `src/vault_title.rs`: every entry gets a title built only from non-secret parts — the variable / file name, the path,
+  the PEM header, identifier-like neighbours (DB_CONNECTION/HOST/DATABASE/USER from the same file or line) and where it
+  was seen: `DB_PASSWORD` → "PostgreSQL password · app@127.0.0.1/shop · from command output", `root.key` → "Caddy local CA
+  root key", `fw_prod_ed25519.pem` → "Firmware signing key (private, Ed25519) · production", `Authorization` → "Bearer
+  token · api.acme.com". Column `secrets.title` (vault.db `user_version` 1); existing entries re-titled once
+  (`titles_v`); search matches titles; CLI, web UI, context lines and the reveal log show them.
+- Fix: the "[men vault output not stored]" replacement ran in PreToolUse (no output there), so a `men vault get` run by
+  Claude through Bash kept its output in the PostToolUse event. Now done in PostToolUse/Failure. The real store had no
+  such event (checked). The vault test caught it.
+
 ## Changes 2026-12-15: vault for passwords, keys and tokens
 
 - `src/vault.rs`: every value the redaction rules catch (prompts, commands, output, memories, Claude's answers) and every

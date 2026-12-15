@@ -262,7 +262,7 @@ pub fn scan(text: &str) -> Vec<Redaction> {
     redact_opts(text, "", false).1
 }
 
-fn redact_opts(text: &str, field: &str, capture: bool) -> (String, Vec<Redaction>) {
+pub fn redact_opts(text: &str, field: &str, capture: bool) -> (String, Vec<Redaction>) {
     let cap = capture && crate::vault::capturing();
     let mut out = text.to_string();
     let mut reds: Vec<Redaction> = vec![];

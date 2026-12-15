@@ -30,6 +30,7 @@ mod transcript;
 mod ui;
 mod util;
 mod vault;
+mod vault_title;
 mod worker;
 
 use clap::Parser;

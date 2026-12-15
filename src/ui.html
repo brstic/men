@@ -604,8 +604,8 @@ async function renderVault(){
 }
 function vRow(e){ const [i,c]=vIcon(e.kind), o=VQ.open[e.id];
   return `<div class="row" style="padding:11px 18px;align-items:center;border-top:1px solid var(--line)" id="vr-${e.id}">${ic(i,c)}
-    <div style="flex:1;min-width:0"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(e.name)}${e.current?'':' <span class="badge">older</span>'}</div>
-      <div class="small muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.context||'')}">${esc(VKIND[e.kind]||e.kind)} · ${esc((e.source||'').replace(/^file /,''))} · ${rel(Date.parse(e.last_seen))}${e.hint?' · '+esc(e.hint):''}${e.also_in?' · also in '+esc(e.also_in):''}</div>
+    <div style="flex:1;min-width:0"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.title||e.name)}">${esc(e.title||e.name)}${e.current?'':' <span class="badge">older</span>'}</div>
+      <div class="small muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(e.context||'')}">${e.title&&e.title!=e.name?`<span class="mono">${esc(e.name)}</span> · `:''}${esc(VKIND[e.kind]||e.kind)} · ${esc((e.source||'').replace(/^file /,''))} · ${rel(Date.parse(e.last_seen))}${e.hint?' · '+esc(e.hint):''}${e.also_in?' · also in '+esc(e.also_in):''}</div>
       ${e.note?`<div class="small" style="margin-top:2px">${esc(e.note)}</div>`:''}
       ${o!=null?`<div class="mono small" style="margin-top:6px;padding:6px 10px;background:var(--fill);border-radius:8px;word-break:break-all;user-select:all">${esc(o)}</div>`:''}
       ${VQ.note==e.id?`<div class="row" style="margin-top:8px;gap:6px"><div class="field" style="flex:1;min-width:0"><input id="vn-${e.id}" placeholder="What is it for? (no secrets here)" value="${esc(e.note||'')}"></div><button class="btn sm pri" onclick="vaultNote('${e.id}')">Save</button></div>`:''}</div>

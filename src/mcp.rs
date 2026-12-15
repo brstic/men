@@ -460,7 +460,7 @@ pub fn call_tool(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Value> {
             ev.project_id = Some(id.project_id.clone());
             ev.worktree_id = Some(id.worktree_id.clone());
             ev.session_id = ctx.session.clone();
-            ev.summary = format!("Claude read {} {} from the vault", meta["id"].as_str().unwrap_or(""), meta["name"].as_str().unwrap_or(""));
+            ev.summary = format!("Claude read {} {} from the vault", meta["id"].as_str().unwrap_or(""), meta["title"].as_str().or(meta["name"].as_str()).unwrap_or(""));
             let home = st.home.clone();
             append_or_spool(&home, Some(&mut st), &mut ev);
             json!({"entry": meta, "value": value, "note": "logged read; use only for what the user asked"})
