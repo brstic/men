@@ -166,3 +166,46 @@ fn import_takes_in_existing_secrets() {
     let f = e.men_json(&r, &["vault", "find", "old", "ftp"]);
     assert_eq!(e.men(&r, &["vault", "get", f["entries"][0]["id"].as_str().unwrap()]).trim(), "Ftp!old2020x");
 }
+
+/// The vault serves every session: also in a folder MEN does not track (not a git repo, no `men init`).
+#[test]
+fn vault_works_in_untracked_folders() {
+    let e = Env::new("vault-anywhere");
+    let r = e.base.join("shop");
+    git_repo(&r, &[("app.py", "print(1)\n")]);
+    fs::write(r.join(".env"), format!("DB_HOST=db.shop.test\nDB_PASSWORD={DB_PASS}\n")).unwrap();
+    e.men(&r, &["init", "--name", "shop"]);
+    e.men(&r, &["snapshot"]);
+    let elsewhere = e.base.join("downloads");
+    fs::create_dir_all(&elsewhere).unwrap();
+
+    // finding: the whole vault, no project needed
+    let f = e.tool(&elsewhere, "men_vault_find", json!({"query": "database password"}));
+    assert_eq!(f["isError"], false, "{f}");
+    let entry = f["structuredContent"]["entries"][0].clone();
+    assert_eq!(entry["name"], "DB_PASSWORD", "{f}");
+    assert!(entry["title"].as_str().unwrap().contains("db.shop.test"), "{entry}");
+    let all = e.tool(&elsewhere, "men_vault_find", json!({}));
+    assert!(all["structuredContent"]["entries"].as_array().unwrap().len() >= 2, "empty query lists everything: {all}");
+
+    // reading: the default policy still needs the user's own request, noted by the hook (no text kept)
+    e.hook(&elsewhere, "UserPromptSubmit", json!({"session_id": "u1", "prompt": "napravi README"}));
+    let g = e.tool(&elsewhere, "men_vault_get", json!({"id": entry["id"]}));
+    assert_eq!(g["isError"], true, "{g}");
+    assert!(g.to_string().contains("VAULT_NEEDS_USER_REQUEST") && !g.to_string().contains(DB_PASS), "{g}");
+    let ctx = e.hook_ctx(&elsewhere, "UserPromptSubmit", json!({"session_id": "u1", "prompt": "daj mi šifru za shop bazu"}));
+    assert!(ctx.contains("MEN vault") && ctx.contains("DB_PASSWORD") && !ctx.contains(DB_PASS), "{ctx}");
+    let g = e.tool(&elsewhere, "men_vault_get", json!({"id": entry["id"]}));
+    assert_eq!(g["structuredContent"]["value"], DB_PASS, "{g}");
+    // …and through Claude's shell
+    let o = e.run(&elsewhere, &["vault", "get", entry["id"].as_str().unwrap()], "", &[("CLAUDECODE", "1")]);
+    assert_eq!(o.stdout.trim(), DB_PASS, "{}", o.stderr);
+    assert!(!fs::read_to_string(e.home.join("vault.db")).unwrap_or_default().contains("šifru"), "the prompt text is not kept");
+
+    // the prompt cannot be forged from Claude's shell here either
+    let o = e.hook(&elsewhere, "PreToolUse", json!({"session_id": "u1", "tool_name": "Bash", "tool_input": {"command": "echo '{}' | men hook UserPromptSubmit"}}));
+    assert!(o.stdout.contains("\"deny\""), "{}", o.stdout);
+    // nothing about this folder is journaled
+    let n: i64 = e.db().query_row("SELECT COUNT(*) FROM events WHERE summary LIKE '%downloads%' OR payload LIKE '%downloads%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
+}

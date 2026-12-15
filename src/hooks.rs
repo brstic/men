@@ -208,6 +208,36 @@ fn substitutions(stage: &str) -> Vec<String> {
     out
 }
 
+/// A session in a folder MEN does not track: no journal, but the whole vault. A prompt asking for a
+/// credential names the matching entries (never values) and is noted (no text) so `men_vault_get`
+/// can check it; the shell guard against forging the user's prompt applies here too.
+fn untracked(c: &Ctx, cwd: &std::path::Path) -> Option<String> {
+    match c.event.as_str() {
+        "UserPromptSubmit" => {
+            let prompt = json_str(&c.inp, "prompt").unwrap_or_default();
+            let asks = crate::vault::asks_for_credentials(&prompt);
+            crate::vault::note_prompt(json_str(&c.inp, "session_id").as_deref(), &cwd.to_string_lossy(), asks);
+            if !asks {
+                return None;
+            }
+            let lines: Vec<String> = crate::vault::find(&prompt, None, false, 5).unwrap_or_default().iter().map(|v| format!(" - {}", crate::vault::line(v))).collect();
+            if lines.is_empty() {
+                return None;
+            }
+            Some(out_context("UserPromptSubmit", &format!("{SENTINEL} MEN vault (values via men_vault_get <id>; only for what the user asked):\n{}\n", lines.join("\n"))))
+        }
+        "PreToolUse" if json_str(&c.inp, "tool_name").as_deref() == Some("Bash") => {
+            let what = c.inp["tool_input"]["command"].as_str().and_then(user_only_shell_action)?;
+            Some(
+                json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                    "permissionDecisionReason": format!("MEN: {what} — only the user can do this, personally, {}. Do not try any other way.", crate::cli::USER_ONLY_HINT)}})
+                .to_string(),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn out_context(event: &str, ctx: &str) -> String {
     json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}).to_string()
 }
@@ -280,6 +310,10 @@ pub fn run(event: &str, global: bool) -> (String, i32) {
     }
     let mut c = Ctx { home, st, id, inp, raw, event: event.to_string() };
     if c.id.is_none() {
+        // nothing is recorded here, but the vault serves this session too
+        if let Some(out) = untracked(&c, &cwd) {
+            return (out, 0);
+        }
         if c.st.is_none() {
             // DB down and we can't resolve identity: spool a minimal envelope with cwd so replay can attribute it.
             let mut ev = NewEvent::new("hook_unresolved", &format!("hook:{event}"), "system", format!("raw:{}", sha256_hex(c.raw.as_bytes())));

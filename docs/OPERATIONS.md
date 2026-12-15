@@ -145,6 +145,7 @@ everything, but only plausible values enter the vault (not `get_option(…)`, `s
 | Who reads values | you: always (`men vault get`, web UI → Vault). Claude: only when **your own latest message** asks for a password/key/token (`reveal=prompt`, default); `men vault reveal always|never` changes it (only you can) |
 | Logging | every read (who, how, when) — `men vault log`, web UI → Vault → Recently read |
 | Leaks after a read | a value Claude read is replaced by its reference wherever it shows up again in that session (its answer, a later command); what `men vault get` prints in Claude's Bash is not recorded |
+| Where | every Claude session, in any folder — also outside git repos / projects MEN tracks: `men_vault_find`, `men_vault_get`, `men vault get` in Claude's shell; a credential question there gets the matching entry names. Nothing else is recorded in such folders (the hook notes only whether the latest prompt asked for a credential, not its text) |
 | Hub | the vault never leaves the computer: not synced, and its pages are not served through `men server` |
 
 ```sh

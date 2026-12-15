@@ -793,10 +793,8 @@ fn vault_cmd(c: &Option<PathBuf>, j: bool, action: &str, args: &[String]) -> Res
                     Some((st, id)) => (Some(&st.conn), Some(id.worktree_id.clone())),
                     None => (None, None),
                 };
-                let ok = match st {
-                    Some(conn) => crate::vault::may_reveal("model", conn, sess.as_deref(), wt.as_deref()),
-                    None => Err("VAULT_NEEDS_USER_REQUEST: not inside a MEN project".into()),
-                };
+                let here_dir = cwd(c).to_string_lossy().to_string();
+                let ok = crate::vault::may_reveal("model", st, sess.as_deref(), wt.as_deref(), Some(&here_dir));
                 if let Err(e) = ok {
                     eprintln!("men: {e}");
                     return Ok(3);

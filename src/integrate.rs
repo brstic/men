@@ -270,7 +270,7 @@ pub fn plan(root: &Path, exe: &str, install: bool, shared_hooks: bool) -> Result
     Ok(Plan { files })
 }
 
-pub const GLOBAL_NOTE: &str = "(Global MEN integration: applies in git repos that MEN tracks. If a `men_*` tool returns NOT_INITIALIZED, MEN does not track this directory — ignore this block.)";
+pub const GLOBAL_NOTE: &str = "(Global MEN integration: applies in git repos that MEN tracks. If a `men_*` tool returns NOT_INITIALIZED, MEN does not track this directory — ignore this block, except the vault: `men_vault_find` / `men_vault_get` work in every folder.)";
 
 /// User-level integration: hooks in ~/.claude/settings.json (with `--global`, so they step aside in
 /// projects that carry their own MEN hooks) and the MEN block in ~/.claude/CLAUDE.md.

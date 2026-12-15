@@ -4,6 +4,18 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
+## Changes 2026-12-15 (3): the vault in every session
+
+- `men_vault_find` / `men_vault_get` / `men_vault_save` and `men vault get` in Claude's shell work in any folder, also
+  where MEN tracks nothing (no git repo, `~`, `.nomen`): the whole vault, no project. An empty `men_vault_find` query
+  lists every entry (this project's first).
+- In untracked folders the hooks record nothing, except: the prompt hook notes in `vault.db` `prompts` only whether the
+  prompt asked for a credential (no text; kept a day) and injects matching entry names; the tool hook applies the
+  user-only shell guard there too (closes the known gap: forging the user's prompt from an untracked folder is denied).
+- `may_reveal` uses the journal in tracked projects, else that note (by session, or by folder within 30 min).
+- Global CLAUDE.md note: the vault tools work everywhere. Test `vault_works_in_untracked_folders`; live: `claude -p` in a
+  non-git folder answered the `vault-live` database password via MCP. 78 tests.
+
 ## Changes 2026-12-15 (2): descriptive vault titles; Bash `men vault get` output fix
 
 - `src/vault_title.rs`: every entry gets a title built only from non-secret parts — the variable / file name, the path,

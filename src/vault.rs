@@ -279,6 +279,7 @@ CREATE INDEX IF NOT EXISTS secrets_name ON secrets(project_id, name);
 CREATE TABLE IF NOT EXISTS reveals(ts_ms INTEGER NOT NULL, id TEXT NOT NULL, who TEXT NOT NULL, session TEXT, how TEXT);
 CREATE INDEX IF NOT EXISTS reveals_ts ON reveals(ts_ms);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS prompts(session TEXT PRIMARY KEY, cwd TEXT, asks INTEGER NOT NULL, ts_ms INTEGER NOT NULL);
 ";
 
 pub fn db_path() -> PathBuf {
@@ -824,7 +825,30 @@ pub fn stats() -> Value {
 /// May `who` read values now? The user always. The model per the `reveal` setting: `prompt` (default)
 /// = only when the user's own latest prompt in this session (or, without a session, in this worktree
 /// in the last 30 minutes) asks for credentials.
-pub fn may_reveal(who: &str, men: &Connection, session: Option<&str>, worktree: Option<&str>) -> std::result::Result<(), String> {
+/// Outside MEN-tracked projects nothing is journaled, so the hook notes here only whether the user's
+/// latest prompt in a session asked for a credential (no prompt text). Kept for a day.
+pub fn note_prompt(session: Option<&str>, cwd: &str, asks: bool) {
+    if keystore() == "off" {
+        return;
+    }
+    let Ok(c) = open() else { return };
+    let now = now_ms();
+    let s = session.map(|s| s.to_string()).unwrap_or_else(|| format!("cwd:{cwd}"));
+    let _ = c.execute("INSERT OR REPLACE INTO prompts(session,cwd,asks,ts_ms) VALUES(?,?,?,?)", params![s, cwd, asks as i64, now]);
+    let _ = c.execute("DELETE FROM prompts WHERE ts_ms<?", [now - 86_400_000]);
+}
+
+/// Did the hooks see this session (outside tracked projects)? Verifies an unconfirmed session id.
+pub fn prompt_seen(session: &str) -> bool {
+    open_existing().and_then(|c| c.query_row("SELECT 1 FROM prompts WHERE session=?", [session], |_| Ok(())).optional().ok().flatten()).is_some()
+}
+
+/// May `who` read values now? See `may_reveal_at`; `cwd` is used outside tracked projects.
+pub fn may_reveal(who: &str, men: Option<&Connection>, session: Option<&str>, worktree: Option<&str>, cwd: Option<&str>) -> std::result::Result<(), String> {
+    may_reveal_at(who, men, session, worktree, cwd)
+}
+
+fn may_reveal_at(who: &str, men: Option<&Connection>, session: Option<&str>, worktree: Option<&str>, cwd: Option<&str>) -> std::result::Result<(), String> {
     if who == "user" {
         return Ok(());
     }
@@ -834,16 +858,28 @@ pub fn may_reveal(who: &str, men: &Connection, session: Option<&str>, worktree: 
         "never" => return Err("VAULT_LOCKED: the user has set the vault so that Claude cannot read values (men vault reveal never). Tell the user the entry ID; they can read it themselves with `men vault get <id> --copy` or in the MEN web interface.".into()),
         _ => {}
     }
-    let last: Option<String> = match session {
-        Some(s) => men.query_row("SELECT summary FROM events WHERE kind='user_prompt' AND session_id=? ORDER BY seq DESC LIMIT 1", [s], |r| r.get(0)).optional().ok().flatten(),
-        None => worktree.and_then(|w| {
-            let cut = now_ms() - 30 * 60_000;
-            men.query_row("SELECT summary FROM events WHERE kind='user_prompt' AND worktree_id=? AND observed_ms>=? ORDER BY seq DESC LIMIT 1", params![w, cut], |r| r.get(0)).optional().ok().flatten()
-        }),
-    };
+    let cut = now_ms() - 30 * 60_000;
+    let journaled: Option<bool> = men.and_then(|men| {
+        match session {
+            Some(s) => men.query_row("SELECT summary FROM events WHERE kind='user_prompt' AND session_id=? ORDER BY seq DESC LIMIT 1", [s], |r| r.get::<_, String>(0)).optional().ok().flatten(),
+            None => worktree.and_then(|w| {
+                men.query_row("SELECT summary FROM events WHERE kind='user_prompt' AND worktree_id=? AND observed_ms>=? ORDER BY seq DESC LIMIT 1", params![w, cut], |r| r.get::<_, String>(0)).optional().ok().flatten()
+            }),
+        }
+        .map(|p| asks_for_credentials(&p))
+    });
+    // outside tracked projects: what the hook noted for this session (or this folder, last 30 min)
+    let last = journaled.or_else(|| {
+        let c = open_existing()?;
+        match session {
+            Some(s) => c.query_row("SELECT asks FROM prompts WHERE session=?", [s], |r| r.get::<_, i64>(0)).optional().ok().flatten(),
+            None => cwd.and_then(|d| c.query_row("SELECT asks FROM prompts WHERE cwd=? AND ts_ms>=? ORDER BY ts_ms DESC LIMIT 1", params![d, cut], |r| r.get::<_, i64>(0)).optional().ok().flatten()),
+        }
+        .map(|a| a != 0)
+    });
     match last {
-        Some(p) if asks_for_credentials(&p) => Ok(()),
-        Some(_) => Err("VAULT_NEEDS_USER_REQUEST: values are given to Claude only when the user's own current message asks for a password/key/token. The latest message does not, so nothing was revealed. If the user needs it, ask them to say so (e.g. \"daj mi šifru za …\"), or they can read it with `men vault get <id> --copy`.".into()),
+        Some(true) => Ok(()),
+        Some(false) => Err("VAULT_NEEDS_USER_REQUEST: values are given to Claude only when the user's own current message asks for a password/key/token. The latest message does not, so nothing was revealed. If the user needs it, ask them to say so (e.g. \"daj mi šifru za …\"), or they can read it with `men vault get <id> --copy`.".into()),
         None => Err("VAULT_NEEDS_USER_REQUEST: no user message from this session was found, so nothing was revealed. The user can read the value with `men vault get <id> --copy` or in the MEN web interface.".into()),
     }
 }
