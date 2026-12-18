@@ -41,8 +41,12 @@ pub struct Cli {
 pub enum Cmd {
     /// Initialize MEN for this directory/repo (idempotent)
     Init {
+        /// Store to use. Becomes the default for every session only when there is none yet, or with --make-default
         #[arg(long)]
         home: Option<PathBuf>,
+        /// Make --home the default store of every session (~/.config/men/home); only in your own terminal
+        #[arg(long)]
+        make_default: bool,
         #[arg(long)]
         name: Option<String>,
         /// Link this checkout to an existing project (ID or name)
@@ -247,6 +251,8 @@ pub enum Cmd {
     Config { action: String, args: Vec<String> },
     /// Import a Claude Code transcript (.jsonl)
     ImportTranscript { path: PathBuf },
+    /// Take another MEN store's knowledge (events, memories, tasks, checkpoints, entities, vault) into this one
+    ImportStore { path: PathBuf },
     /// Remove unreferenced objects older than the grace period
     Gc {
         #[arg(long, default_value_t = 86400)]
@@ -922,13 +928,31 @@ pub fn run(cli: Cli) -> Result<i32> {
             let d = std::env::var("CLAUDE_PROJECT_DIR").map(PathBuf::from).unwrap_or_else(|_| cwd(&cli.cwd));
             mcp::serve(&d)?;
         }
-        Cmd::Init { home, name, link, no_scan, no_integrate, force } => {
+        Cmd::Init { home, make_default, name, link, no_scan, no_integrate, force } => {
             if let Some(h) = &home {
                 fs::create_dir_all(h)?;
                 let h = fs::canonicalize(h)?;
                 let pf = store::pointer_file();
-                fs::create_dir_all(pf.parent().unwrap())?;
-                fs::write(&pf, format!("{}\n", h.display()))?;
+                let current = fs::read_to_string(&pf).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                // The pointer decides where EVERY session records. A trial store (a temp folder, a store
+                // made from Claude's shell) must not take that over silently.
+                let set = match &current {
+                    Some(c) if Path::new(c) == h => false,
+                    None => !store::is_temp_dir(&h),
+                    Some(_) => make_default && !agent_shell(),
+                };
+                if set {
+                    fs::create_dir_all(pf.parent().unwrap())?;
+                    fs::write(&pf, format!("{}\n", h.display()))?;
+                } else if current.as_deref().map(|c| Path::new(c) != h).unwrap_or(true) {
+                    eprintln!(
+                        "men: {} is used for this command only; the default store {}. To use it in a shell: export MEN_HOME={}{}",
+                        h.display(),
+                        current.as_deref().map(|c| format!("stays {c}")).unwrap_or_else(|| "is not changed (a temporary folder is never made the default)".into()),
+                        h.display(),
+                        if make_default && agent_shell() { " — making it the default is for the user, in their own terminal" } else { "; to make it the default: men init --home <dir> --make-default" }
+                    );
+                }
                 unsafe { std::env::set_var("MEN_HOME", &h) };
             }
             if !j && crate::tty::interactive() {
@@ -1400,6 +1424,23 @@ pub fn run(cli: Cli) -> Result<i32> {
                 _ => bail!("actions: get|set"),
             }
         }
+        Cmd::ImportStore { path } => {
+            let mut st = Store::open(30_000)?;
+            let v = crate::merge::import_store(&mut st, &path, agent_shell())?;
+            // index what came in, now
+            let _ = crate::worker::drain(&cwd(&cli.cwd), crate::worker::DrainOpts { scan: false, session: None, tool_use_id: None, budget_ms: 600_000, export: false });
+            print(j, &v, || {
+                format!(
+                    "Taken over from {}:\n  projects matched {}, added {}\n  {}\n  sessions {}, objects {}, vault entries {} new\n{}",
+                    v["from"].as_str().unwrap_or(""),
+                    v["projects_matched"],
+                    v["projects_added"].as_array().map(|a| a.len()).unwrap_or(0),
+                    v["rows"].as_object().map(|o| o.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+                    v["sessions"], v["objects"], v["vault_added"],
+                    if v["rules_made_proposals"].as_i64().unwrap_or(0) > 0 { format!("  {} confirmed rules came in as proposals (confirm them yourself: men rule)\n", v["rules_made_proposals"]) } else { String::new() }
+                )
+            });
+        }
         Cmd::ImportTranscript { path } => {
             let (mut st, id) = open_id(&cli.cwd)?;
             let v = crate::transcript::import(&mut st, &id, &path)?;
@@ -1745,6 +1786,13 @@ pub fn doctor(c: &Option<PathBuf>) -> Result<Value> {
     let mut add = |name: &str, ok: bool, detail: String| checks.push(json!({"name": name, "status": if ok { "ok" } else { "FAIL" }, "detail": detail}));
     let home = store::home();
     add("store", Store::exists(&home), home.display().to_string());
+    // every session records wherever the default points: a temporary folder loses it all
+    let tmp = store::is_temp_dir(&home);
+    add(
+        "store location",
+        !tmp,
+        if tmp { format!("{} is a temporary folder (cleared by the system) — point the default back: men init --home <your store> --make-default, then men import-store {}", home.display(), home.display()) } else { "permanent folder".into() },
+    );
     let st = Store::open(5000);
     add("database", st.is_ok(), st.as_ref().err().map(|e| e.to_string()).unwrap_or("open".into()));
     if let Ok(st) = &st {

@@ -4,6 +4,26 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
+## Changes 2026-12-18: a trial store took over the default store — fixed and guarded
+
+What happened: on 2026-12-17 another session ran `men init --home <temp folder>/men-try/store` to try MEN; `--home`
+silently rewrote `~/.config/men/home`, so every global session recorded into a temporary store for a day, and every
+repo it initialized got that store's ids written into `.git/men-checkout-id` / `men-worktree-id` (the real store no
+longer recognized 6 repos; their next session would have split them into duplicate projects).
+
+- Pointer restored (`/Volumes/WORK/MEN/data`), UI restarted.
+- `men init --home` changes the default only when there is none (never to a temp folder) or with `--make-default`
+  from the user's own terminal; otherwise the store is used for that command only.
+- `ident::resolve`: when the id files name ids this store does not know (or are missing), the worktree recorded at
+  exactly that path is still the folder if the root commit matches — read-only, no rewrite, so stores sharing a folder
+  never fight over its ids. `init` keeps foreign ids in the folder instead of minting new ones.
+- `men import-store <path>` (`src/merge.rs`): takes another store's events, memories, tasks, checkpoints, links,
+  entities/mentions, tombstones, sessions, the objects events refer to, and its vault (re-sealed with our key;
+  `V-…` references in the imported text rewritten). Projects/checkouts/worktrees matched by root commit / path,
+  unknown ones added; idempotent; confirmed rules come in as proposals when Claude runs it.
+- `men doctor`: "store location" fails when the default store is in a temporary folder.
+- Test `tests/merge.rs`. 79 tests.
+
 ## Changes 2026-12-15 (3): the vault in every session
 
 - `men_vault_find` / `men_vault_get` / `men_vault_save` and `men vault get` in Claude's shell work in any folder, also

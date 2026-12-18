@@ -264,3 +264,15 @@ Per prompt there is one full flush: the prompt event. The task binding just befo
 commit with `synchronous=NORMAL`; in WAL mode the event's full commit makes the earlier frames durable too, and a lost
 delivery note only means an item is shown once more. Short-lived processes do not checkpoint the WAL on exit
 (`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`); SQLite checkpoints automatically every ~4 MB of WAL.
+
+## Another store recorded for a while (trial store, wrong MEN_HOME)
+
+`men doctor` flags a default store in a temporary folder. Point the default back (`men init --home <store>
+--make-default` in your own terminal, or edit `~/.config/men/home`), then take over what was recorded elsewhere:
+
+```sh
+men import-store /path/to/other/store     # events, memories, tasks, checkpoints, entities, vault; idempotent
+```
+
+Repos the other store initialized keep working: a store recognizes a folder it knows by its path (same root commit)
+even when another store wrote its own ids into `.git/men-*-id`.

@@ -147,14 +147,14 @@ fn read_ids(loc: &Location) -> (Option<String>, Option<String>) {
 pub fn resolve(st: &Store, cwd: &Path) -> Result<Option<Ident>> {
     let Some(loc) = locate(cwd) else { return Ok(None) };
     let (c, w) = read_ids(&loc);
-    let (Some(c), Some(w)) = (c, w) else { return Ok(None) };
+    let (Some(c), Some(w)) = (c, w) else { return by_root(st, loc) };
     let row: Option<(String, String)> = st
         .conn
         .query_row("SELECT w.project_id, w.root FROM worktrees w WHERE w.id=? AND w.checkout_id=?", params![w, c], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
-    let Some((project_id, stored_root)) = row else { return Ok(None) };
+    let Some((project_id, stored_root)) = row else { return by_root(st, loc) };
     if Path::new(&stored_root) != loc.root {
         // Same id at a different path: moved (old path gone) or copied (old path still has same id).
         let old = locate(Path::new(&stored_root));
@@ -164,6 +164,30 @@ pub fn resolve(st: &Store, cwd: &Path) -> Result<Option<Ident>> {
         }
         st.conn.execute("UPDATE worktrees SET root=?, last_seen=? WHERE id=?", params![loc.root.to_string_lossy(), now_iso(), w])?;
         st.conn.execute("UPDATE checkouts SET root=? WHERE id=?", params![loc.root.to_string_lossy(), c])?;
+    }
+    Ok(Some(Ident { loc, project_id, checkout_id: c, worktree_id: w }))
+}
+
+/// The folder's id files name ids this store does not know (another MEN store — a trial store made
+/// with `men init --home` — initialized it and rewrote them), or are missing: the worktree this store
+/// recorded at exactly this path is still this folder, if it is the same repository (same root
+/// commit). Nothing is written: the id files stay as they are, so two stores never fight over them.
+fn by_root(st: &Store, loc: Location) -> Result<Option<Ident>> {
+    let row: Option<(String, String, String, Option<String>)> = st
+        .conn
+        .query_row(
+            "SELECT w.id, w.checkout_id, w.project_id, c.root_commit FROM worktrees w JOIN checkouts c ON c.id=w.checkout_id WHERE w.root=? ORDER BY w.last_seen DESC LIMIT 1",
+            [loc.root.to_string_lossy()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((w, c, project_id, rc)) = row else { return Ok(None) };
+    if loc.git_dir.is_some() {
+        if let Some(rc) = rc {
+            if root_commit(&loc.root).is_some_and(|now| now != rc) {
+                return Ok(None); // another repository now lives at this path
+            }
+        }
     }
     Ok(Some(Ident { loc, project_id, checkout_id: c, worktree_id: w }))
 }
@@ -218,7 +242,20 @@ pub fn init(st: &Store, cwd: &Path, project_name: Option<&str>, link_to: Option<
 
 fn init_at(st: &Store, loc: Location, project_name: Option<&str>, link_to: Option<&str>) -> Result<InitOutcome> {
     let now = now_iso();
-    let (c_existing, _w_existing) = read_ids(&loc);
+    let (c_existing, w_existing) = read_ids(&loc);
+    // ids already in the folder that this store has never seen (another store wrote them) are kept, so
+    // stores sharing a folder agree on its ids and no store rewrites them under another
+    let unknown = |table: &str, id: &Option<String>| -> Result<Option<String>> {
+        Ok(match id {
+            Some(x) if x.len() > 2 => {
+                let seen = st.conn.query_row(&format!("SELECT 1 FROM {table} WHERE id=?"), [x], |_| Ok(())).optional()?.is_some();
+                if seen { None } else { Some(x.clone()) }
+            }
+            _ => None,
+        })
+    };
+    let keep_c = unknown("checkouts", &c_existing)?.filter(|x| x.starts_with("C-"));
+    let keep_w = unknown("worktrees", &w_existing)?.filter(|x| x.starts_with("W-"));
     // Checkout: another worktree of the same clone may already have registered it.
     let checkout: Option<(String, String)> = match &c_existing {
         Some(c) => st.conn.query_row("SELECT id, project_id FROM checkouts WHERE id=?", [c], |r| Ok((r.get(0)?, r.get(1)?))).optional()?,
@@ -250,7 +287,7 @@ fn init_at(st: &Store, loc: Location, project_name: Option<&str>, link_to: Optio
                     pid
                 }
             };
-            let cid = new_id("C");
+            let cid = keep_c.clone().unwrap_or_else(|| new_id("C"));
             st.conn.execute(
                 "INSERT INTO checkouts(id,project_id,root,git_common_dir,kind,root_commit,created_at,last_seen) VALUES(?,?,?,?,?,?,?,?)",
                 params![
@@ -267,7 +304,7 @@ fn init_at(st: &Store, loc: Location, project_name: Option<&str>, link_to: Optio
             (cid, project_id)
         }
     };
-    let wid = new_id("W");
+    let wid = keep_w.clone().unwrap_or_else(|| new_id("W"));
     st.conn.execute(
         "INSERT INTO worktrees(id,checkout_id,project_id,root,git_dir,created_at,last_seen) VALUES(?,?,?,?,?,?,?)",
         params![wid, checkout_id, project_id, loc.root.to_string_lossy(), loc.git_dir.as_ref().map(|p| p.to_string_lossy().to_string()), now, now],

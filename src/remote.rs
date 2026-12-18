@@ -378,6 +378,21 @@ fn apply_rows(tx: &Transaction, inst: &str, side: Side, rows: &mut Vec<(String, 
     Ok((n, forgets))
 }
 
+/// Apply rows taken from another local store (`men import-store`): ids already translated by the
+/// caller, entities merged by name, memories indexed, forgettings carried out. Not echoed to a hub.
+pub fn import_apply(st: &mut Store, rows: &mut Vec<(String, Map<String, Value>)>) -> Result<usize> {
+    let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (n, forgets) = apply_rows(&tx, "@import", Side::Client, rows)?;
+    tx.commit()?;
+    apply_forgets(st, &forgets, None)?;
+    Ok(n)
+}
+
+/// Tables of the knowledge layer, in apply order, with their local-only columns.
+pub fn knowledge_tables() -> Vec<(&'static str, &'static [&'static str])> {
+    TABLES.iter().filter(|t| !matches!(t.name, "projects" | "checkouts" | "worktrees")).map(|t| (t.name, t.skip)).collect()
+}
+
 /// Carry out forgettings from elsewhere. Their own new log rows are not sent anywhere again
 /// (client: dropped; hub: attributed to the machine that asked, so it is not echoed back).
 fn apply_forgets(st: &mut Store, forgets: &[Forget], hub_origin: Option<&str>) -> Result<()> {

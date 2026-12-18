@@ -16,6 +16,14 @@ pub fn pointer_file() -> PathBuf {
     base.join("men").join("home")
 }
 
+/// A folder that the system or a tool may clear (macOS /private/tmp, /var/folders, $TMPDIR).
+pub fn is_temp_dir(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    let tmp = std::env::var("TMPDIR").ok().filter(|t| !t.is_empty()).map(|t| t.trim_end_matches('/').to_string());
+    ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"].iter().any(|t| s.starts_with(t) || s == t.trim_end_matches('/'))
+        || tmp.is_some_and(|t| s.starts_with(&t))
+}
+
 /// MEN_HOME env > ~/.config/men/home pointer > ~/.men
 pub fn home() -> PathBuf {
     if let Ok(h) = std::env::var("MEN_HOME") {

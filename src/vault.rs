@@ -214,6 +214,66 @@ pub fn import_key(hx: &str) -> Result<()> {
     Ok(())
 }
 
+/// Take the entries of another store's vault (e.g. a trial store that briefly served as the default)
+/// into this one: decrypted with that vault's key, sealed again with ours. Returns old id → our id
+/// (references `[REDACTED:… V-old]` in text taken over from that store are rewritten with it) and the
+/// number of new entries. `project_map`: that store's project ids → ours.
+pub fn import_from(other: &Path, project_map: &std::collections::HashMap<String, String>) -> Result<(std::collections::HashMap<String, String>, usize)> {
+    let mut map = std::collections::HashMap::new();
+    let p = other.join("vault.db");
+    if !p.exists() {
+        return Ok((map, 0));
+    }
+    let oc = Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let oid: Option<String> = oc.query_row("SELECT v FROM settings WHERE k='vault_id'", [], |r| r.get(0)).optional()?;
+    let okey = match keystore().as_str() {
+        "file" => std::fs::read_to_string(other.join("vault.key")).ok().and_then(|s| parse_key(&s)),
+        "off" => None,
+        _ => oid.as_deref().and_then(|id| keychain_get(&format!("vault-{id}"))).and_then(|s| parse_key(&s)),
+    };
+    let Some(okey) = okey else { bail!("the other store's vault key is not available on this computer") };
+    let Some(k) = key(true) else { bail!("this store's vault is not available") };
+    let c = open()?;
+    type Row = (String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Vec<u8>, Vec<u8>, i64, i64, i64, Option<String>);
+    let rows: Vec<Row> = oc
+        .prepare("SELECT id, name, kind, project_id, project_name, root, source, context, hint, note, nonce, ct, created_ms, last_seen_ms, seen, session FROM secrets ORDER BY created_ms")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?)))?
+        .flatten()
+        .collect();
+    let mut added = vec![];
+    for (oid, name, kind, pid, pname, root, source, context, hint, note, nonce, ct, created, last, seen, session) in rows {
+        let Ok(v) = open_sealed(&okey, &oid, &nonce, &ct) else { continue };
+        let fp = fingerprint(&k, &v);
+        let id = id_for(&fp);
+        let pid = pid.map(|p| project_map.get(&p).cloned().unwrap_or(p));
+        let existing: Option<String> = c.query_row("SELECT id FROM secrets WHERE fp=?", [&fp], |r| r.get(0)).optional()?;
+        match existing {
+            Some(e) => {
+                c.execute("UPDATE secrets SET last_seen_ms=MAX(last_seen_ms,?), seen=seen+?, note=COALESCE(note,?) WHERE id=?", params![last, seen, note, e])?;
+                map.insert(oid, e);
+            }
+            None => {
+                let (n, ct) = seal(&k, &id, &v)?;
+                let context = context.map(|x| x.replace(&oid, &id));
+                c.execute(
+                    "INSERT INTO secrets(id,fp,name,kind,project_id,project_name,root,source,context,hint,note,nonce,ct,created_ms,last_seen_ms,seen,session) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    params![id, fp, name, kind, pid, pname, root, source, context, hint, note, n, ct, created, last, seen, session],
+                )?;
+                // a newer value under the same name replaces the older one (as on capture)
+                if kind != "manual" && kind != "key_file" && name != kind {
+                    c.execute("UPDATE secrets SET replaced_by=?1 WHERE id<>?1 AND replaced_by IS NULL AND name=?2 AND project_id IS ?3 AND kind=?4 AND created_ms<?5", params![id, name, pid, kind, created])?;
+                }
+                added.push(id.clone());
+                map.insert(oid, id);
+            }
+        }
+    }
+    if !added.is_empty() {
+        let _ = retitle(&c, &k, Some(&added));
+    }
+    Ok((map, added.len()))
+}
+
 // ---------------------------------------------------------------- crypto
 
 fn hmac(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {

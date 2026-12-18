@@ -19,6 +19,7 @@ mod journal;
 mod knowledge;
 mod maintain;
 mod mcp;
+mod merge;
 mod objects;
 mod policy;
 mod recall;
