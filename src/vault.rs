@@ -45,20 +45,59 @@ static CTX: Mutex<Option<VCtx>> = Mutex::new(None);
 /// (id, value) pairs replaced on sight: values revealed in this session.
 static KNOWN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+/// The resident process serves hooks of many sessions at once: each of its threads has its own context
+/// and its own revealed values, so nothing crosses from one session to another.
+struct Local {
+    ctx: Option<VCtx>,
+    known: Vec<(String, String)>,
+}
+thread_local! {
+    static LOCAL: std::cell::RefCell<Option<Local>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with a vault context private to this thread.
+pub fn isolated<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOCAL.with(|l| *l.borrow_mut() = None);
+        }
+    }
+    LOCAL.with(|l| *l.borrow_mut() = Some(Local { ctx: None, known: vec![] }));
+    let _r = Reset;
+    f()
+}
+
+fn ctx_mut<T>(f: impl FnOnce(&mut Option<VCtx>) -> T) -> T {
+    LOCAL.with(|l| match l.borrow_mut().as_mut() {
+        Some(x) => f(&mut x.ctx),
+        None => f(&mut CTX.lock().unwrap()),
+    })
+}
+
+fn known_mut<T>(f: impl FnOnce(&mut Vec<(String, String)>) -> T) -> T {
+    LOCAL.with(|l| match l.borrow_mut().as_mut() {
+        Some(x) => f(&mut x.known),
+        None => f(&mut KNOWN.lock().unwrap()),
+    })
+}
+
 /// Turn capture on for this process. Without a context, redaction only masks (old behaviour).
 pub fn set_context(c: VCtx) {
     if keystore() == "off" {
         return;
     }
     let session = c.session.clone();
-    *CTX.lock().unwrap() = Some(c);
+    ctx_mut(|x| *x = Some(c));
     load_known(session.as_deref());
 }
 
 pub fn set_source(source: &str) {
-    if let Some(c) = CTX.lock().unwrap().as_mut() {
-        c.source = source.to_string();
-    }
+    ctx_mut(|x| {
+        if let Some(c) = x {
+            c.source = source.to_string();
+        }
+    });
 }
 
 /// Context for an identified worktree (looks up the project's name).
@@ -72,7 +111,7 @@ pub fn context_from(id: &crate::ident::Ident, project_name: Option<String>, sess
 }
 
 pub fn capturing() -> bool {
-    CTX.lock().unwrap().is_some()
+    ctx_mut(|x| x.is_some())
 }
 
 // ---------------------------------------------------------------- key
@@ -473,7 +512,7 @@ pub fn store_hits(hits: Vec<(String, Hit)>, text: &str) {
     if hits.is_empty() {
         return;
     }
-    let Some(ctx) = CTX.lock().unwrap().clone() else { return };
+    let Some(ctx) = ctx_mut(|x| x.clone()) else { return };
     let Some(k) = key(true) else { return };
     let Ok(mut c) = open() else { return };
     let Ok(tx) = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else { return };
@@ -661,12 +700,12 @@ fn load_known(session: Option<&str>) {
         }
     }
     known.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-    *KNOWN.lock().unwrap() = known;
+    known_mut(|k| *k = known);
 }
 
 /// Replace values read from the vault recently with their reference. Returns the number replaced.
 pub fn mask_known(text: &mut String) -> usize {
-    let known = KNOWN.lock().unwrap();
+    let known = known_mut(|k| k.clone());
     let mut n = 0;
     for (id, v) in known.iter() {
         if text.contains(v.as_str()) {
@@ -691,7 +730,7 @@ pub fn ingest_file(rel: &str, data: &[u8]) -> usize {
         return 0;
     }
     let Ok(text) = std::str::from_utf8(data) else { return 0 };
-    let prev = CTX.lock().unwrap().as_ref().map(|c| c.source.clone()).unwrap_or_default();
+    let prev = ctx_mut(|x| x.as_ref().map(|c| c.source.clone())).unwrap_or_default();
     set_source(&format!("file {rel}"));
     let mut hits: Vec<(String, Hit)> = vec![];
     let mut masked = String::new();
@@ -961,7 +1000,7 @@ pub fn reveal(id: &str, who: &str, session: Option<&str>, how: &str) -> Result<(
     c.execute("INSERT INTO reveals(ts_ms,id,who,session,how) VALUES(?,?,?,?,?)", params![now, rid, who, session, how])?;
     c.execute("UPDATE secrets SET revealed=revealed+1, last_revealed_ms=? WHERE id=?", params![now, rid])?;
     if v.chars().count() >= 6 {
-        KNOWN.lock().unwrap().push((rid.clone(), v.clone()));
+        known_mut(|k| k.push((rid.clone(), v.clone())));
     }
     Ok((meta, v))
 }
@@ -1119,7 +1158,7 @@ pub fn backfill(st: &crate::store::Store, files_only: bool) -> Result<Value> {
             texts += r.iter().map(|x| x.count).sum::<usize>();
         }
     }
-    *CTX.lock().unwrap() = None;
+    ctx_mut(|x| *x = None);
     let tidied = tidy().unwrap_or(0);
     if let (Some(k), Some(c)) = (key(false), open_existing()) {
         let _ = retitle(&c, &k, None);

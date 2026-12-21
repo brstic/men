@@ -275,43 +275,61 @@ pub fn run(event: &str, global: bool) -> (String, i32) {
     if std::env::var("MEN_IN_HOOK").is_ok() {
         return (String::new(), 0); // recursion guard (e.g. nested claude started from a Bash tool)
     }
-    unsafe { std::env::set_var("MEN_IN_HOOK", "1") };
     let mut raw = String::new();
     let _ = std::io::stdin().take(8 * 1024 * 1024).read_to_string(&mut raw);
-    let inp: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
     let home = store::home();
+    let project_dir = std::env::var("CLAUDE_PROJECT_DIR").ok();
+    // the resident process answers with the store already open; without it the work is done right here
+    if let Some(r) = crate::daemon::ask(&home, event, global, project_dir.as_deref(), &raw) {
+        return r;
+    }
+    unsafe { std::env::set_var("MEN_IN_HOOK", "1") };
     if !store::Store::exists(&home) {
         return (String::new(), 0);
     }
-    let cwd = json_str(&inp, "cwd").map(PathBuf::from).or_else(|| std::env::var("CLAUDE_PROJECT_DIR").ok().map(PathBuf::from)).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let st = Store::open_at(&home, 150).ok();
+    let mut st = Store::open_at(&home, 150).ok();
     crate::util::mark("hook: store open");
     // Hooks never pay for a WAL checkpoint (F_FULLFSYNC of the main DB): the background drain they
     // spawn checkpoints instead. Commits stay fully durable (WAL is synced on every commit).
     if let Some(s) = &st {
         let _ = s.conn.execute_batch("PRAGMA wal_autocheckpoint=0;");
     }
+    handle(&home, &mut st, event, global, project_dir.map(PathBuf::from), raw)
+}
+
+/// One hook event against an open store (the store is left open for the caller).
+pub fn handle(home: &std::path::Path, store: &mut Option<Store>, event: &str, global: bool, project_dir: Option<PathBuf>, raw: String) -> (String, i32) {
+    let inp: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+    let cwd = json_str(&inp, "cwd").map(PathBuf::from).or_else(|| project_dir.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let mut c = Ctx { home: home.to_path_buf(), st: store.take(), id: None, inp, raw, event: event.to_string() };
+    let r = handle_event(&mut c, &cwd, global, project_dir);
+    *store = c.st.take();
+    r
+}
+
+fn handle_event(c: &mut Ctx, cwd: &std::path::Path, global: bool, project_dir: Option<PathBuf>) -> (String, i32) {
+    let event = c.event.clone();
+    let event = event.as_str();
     // Global (user-level) hooks step aside where the project has its own MEN hooks: one record per event.
     if global {
-        let proj = std::env::var("CLAUDE_PROJECT_DIR").ok().map(PathBuf::from);
-        let root = ident::locate(&cwd).map(|l| l.root);
+        let proj = project_dir;
+        let root = ident::locate(cwd).map(|l| l.root);
         if proj.iter().chain(root.iter()).any(|r| crate::integrate::has_project_hooks(r)) {
             return (String::new(), 0);
         }
     }
-    let mut id = match &st {
-        Some(s) => ident::resolve(s, &cwd).ok().flatten(),
+    c.id = match &c.st {
+        Some(s) => ident::resolve(s, cwd).ok().flatten(),
         None => None,
     };
-    if id.is_none() && global && event == "SessionStart" {
-        if let Some(s) = &st {
-            id = auto_init(s, &home, &cwd);
+    if c.id.is_none() && global && event == "SessionStart" {
+        if let Some(s) = &c.st {
+            c.id = auto_init(s, &c.home, cwd);
         }
     }
-    let mut c = Ctx { home, st, id, inp, raw, event: event.to_string() };
     if c.id.is_none() {
         // nothing is recorded here, but the vault serves this session too
-        if let Some(out) = untracked(&c, &cwd) {
+        if let Some(out) = untracked(c, cwd) {
             return (out, 0);
         }
         if c.st.is_none() {
@@ -338,15 +356,15 @@ pub fn run(event: &str, global: bool) -> (String, i32) {
         let _ = replay_spool(st);
     }
     let r = match event {
-        "SessionStart" => session_start(&mut c),
-        "UserPromptSubmit" => user_prompt(&mut c),
-        "PreToolUse" => pre_tool(&mut c),
-        "PostToolUse" => post_tool(&mut c, true),
-        "PostToolUseFailure" => post_tool(&mut c, false),
-        "Stop" | "SubagentStop" => stop(&mut c),
-        "PreCompact" => pre_compact(&mut c),
-        "SessionEnd" => session_end(&mut c),
-        "PermissionDenied" => permission_denied(&mut c),
+        "SessionStart" => session_start(c),
+        "UserPromptSubmit" => user_prompt(c),
+        "PreToolUse" => pre_tool(c),
+        "PostToolUse" => post_tool(c, true),
+        "PostToolUseFailure" => post_tool(c, false),
+        "Stop" | "SubagentStop" => stop(c),
+        "PreCompact" => pre_compact(c),
+        "SessionEnd" => session_end(c),
+        "PermissionDenied" => permission_denied(c),
         _ => Ok((String::new(), 0)),
     };
     // Hooks do not checkpoint the WAL themselves (see open above). If no background drain has run for
@@ -405,7 +423,7 @@ pub(crate) fn spawn_background(args: &[&str]) {
     }
     if let Ok(exe) = std::env::current_exe() {
         let mut cmd = std::process::Command::new(exe);
-        cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        cmd.args(args).env("MEN_IN_HOOK", "1").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         unsafe {
             use std::os::unix::process::CommandExt;
             cmd.pre_exec(|| {
@@ -413,7 +431,14 @@ pub(crate) fn spawn_background(args: &[&str]) {
                 Ok(())
             });
         }
-        let _ = cmd.spawn();
+        if let Ok(mut ch) = cmd.spawn() {
+            // in the resident process a finished child must be waited for, or it stays as a zombie
+            if crate::daemon::serving() {
+                std::thread::spawn(move || {
+                    let _ = ch.wait();
+                });
+            }
+        }
     }
 }
 
@@ -536,6 +561,11 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
             None
         };
         let already = bound.is_some();
+        // a busy store must not cost the prompt itself: it is journaled (or spooled) without a task
+        let unbound = |e: &anyhow::Error| -> Option<String> {
+            eprintln!("men: prompt not bound to a task: {e:#}");
+            None
+        };
         match bound.or(related) {
             // already bound to this session: the event append below refreshes the task (no extra commit)
             Some(t) if already => Some(t),
@@ -551,7 +581,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
                     tx.commit()?;
                 }
                 Ok(Some(t))
-            })?,
+            }).unwrap_or_else(|e| unbound(&e)),
             None => st.relaxed(|st| {
                 let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 // a concurrent delivery of the same prompt (hook registered twice) may have created and
@@ -570,7 +600,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
                 }
                 tx.commit()?;
                 Ok(Some(t))
-            })?,
+            }).unwrap_or_else(|e| unbound(&e)),
         }
     };
     crate::util::mark("user_prompt: task bound");
@@ -663,7 +693,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
     // Delta package: rules/decisions relevant to the prompt that were not delivered in this context epoch.
     crate::util::mark("user_prompt: statements extracted");
     if extra.is_empty() || extra.contains("MEN already recorded") {
-        let d = delta(st, &id, &sid, &prompt)?;
+        let d = delta(st, &id, &sid, &prompt, false)?;
         crate::util::mark("user_prompt: delta recall");
         extra.push_str(&d);
     }
@@ -677,9 +707,12 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
     Ok((out, 0))
 }
 
+/// Similarity of meaning above which an earlier request counts as "the same kind of task".
+const PATH_MIN_COS: f32 = 0.62;
+
 /// Small relevant context delta (budget ~250 tokens). Same evidence is re-sent only if changed
 /// or after a context reset (epoch bump on compact/clear/resume).
-pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str) -> Result<String> {
+pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool) -> Result<String> {
     let cfg = snapshot::config_for(st, id)?;
     let budget = cfg.delta_budget;
     let epoch: i64 = st.conn.query_row("SELECT context_epoch FROM sessions WHERE id=?", [sid], |r| r.get(0)).unwrap_or(0);
@@ -691,18 +724,23 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str) -> Result<Stri
         &crate::recall::RecallArgs { query: prompt, kind: Some("memory"), scope: "project", as_of: None, budget: 900, cursor: 0, limit: 8, lexical_only: false },
     )?;
     crate::util::mark("delta: recall done");
+    // the trial (see trial.rs): for some prompts the additions are only noted, not shown
+    let held = !dry && crate::trial::held_back(crate::trial::percent(st), &format!("{sid}:{}", sha256_hex(prompt.as_bytes())));
+    let seen = |st: &Store, item: &str| -> Option<String> {
+        st.conn.query_row("SELECT item_ver FROM delivered WHERE session_id=? AND epoch=? AND item=?", rusqlite::params![sid, epoch, item], |r| r.get(0)).ok()
+    };
     let mut lines = vec![];
     let mut used = 0;
     // deliveries are written once, in one commit (each autocommit write would be its own fsync)
     let mut delivered: Vec<(String, String)> = vec![];
     let mut touched: Vec<String> = vec![];
+    // what the trial is about: project memories, recipes and paths (rules and personal knowledge always go in)
+    let mut tried: Vec<String> = vec![];
+    let mut tried_tokens = 0;
     // people / servers / devices named in the prompt: a short card each
     let mut cards = vec![];
     for eid in crate::entities::named_in(st, prompt, 3).unwrap_or_default() {
-        let prev: Option<String> = st
-            .conn
-            .query_row("SELECT item_ver FROM delivered WHERE session_id=? AND epoch=? AND item=?", rusqlite::params![sid, epoch, format!("ent:{eid}")], |r| r.get(0))
-            .ok();
+        let prev = seen(st, &format!("ent:{eid}"));
         let Some(card) = crate::entities::card(st, &eid)? else { continue };
         let ver = format!("{}:{}", card["mentions"], card["memories"].as_array().map(|a| a.len()).unwrap_or(0));
         if prev.as_deref() == Some(ver.as_str()) {
@@ -717,35 +755,92 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str) -> Result<Stri
         cards.push(line);
         delivered.push((format!("ent:{eid}"), ver));
     }
+    let mut recipes = 0;
     for h in r["results"].as_array().cloned().unwrap_or_default() {
-        let score = h["score"].as_f64().unwrap_or(0.0);
-        let fresh = h["freshness"].as_str().unwrap_or("");
-        if score < 4.5 || fresh != "active" {
-            continue;
-        }
         let mid = h["id"].as_str().unwrap_or("").to_string();
         let key = mid.split(".v").next().unwrap_or(&mid).to_string();
-        let prev: Option<String> = st
-            .conn
-            .query_row("SELECT item_ver FROM delivered WHERE session_id=? AND epoch=? AND item=?", rusqlite::params![sid, epoch, format!("mem:{key}")], |r| r.get(0))
-            .ok();
-        if prev.as_deref() == Some(mid.as_str()) {
+        let kind = h["kind"].as_str().unwrap_or("").to_string();
+        let penalty: f64 = st.conn.query_row("SELECT penalty FROM memories WHERE id=?", [&mid], |r| r.get(0)).unwrap_or(0.0);
+        let score = h["score"].as_f64().unwrap_or(0.0) - penalty;
+        if score < 4.5 || h["freshness"].as_str() != Some("active") {
             continue;
         }
-        let line = format!(" - {} {} “{}” {} [{}]", key, h["kind"].as_str().unwrap_or(""), h["title"].as_str().unwrap_or(""), trunc(h["snippet"].as_str().unwrap_or(""), 160), h["date"].as_str().unwrap_or(""));
+        if seen(st, &format!("mem:{key}")).as_deref() == Some(mid.as_str()) {
+            continue;
+        }
+        // does it still hold in the code as it is now?
+        let note = match crate::validity::check(st, id, &mid) {
+            crate::validity::State::Holds => String::new(),
+            crate::validity::State::Changed(w) => format!(" [check first: {w}]"),
+            crate::validity::State::Gone(_) => continue,
+        };
+        let recipe = kind == "memory:recipe";
+        if recipe && recipes >= 2 {
+            continue;
+        }
+        let line = if recipe {
+            let body: String = st.conn.query_row("SELECT body FROM memories WHERE id=?", [&mid], |r| r.get(0)).unwrap_or_default();
+            format!(" - {key} solved here before [{}]{note}\n   {}", h["date"].as_str().unwrap_or(""), body.replace('\n', "\n   "))
+        } else {
+            format!(" - {} {} “{}” {} [{}]{note}", key, kind, h["title"].as_str().unwrap_or(""), trunc(h["snippet"].as_str().unwrap_or(""), 160), h["date"].as_str().unwrap_or(""))
+        };
         let t = crate::util::est_tokens(&line);
-        if used + t > budget {
+        // a recipe has its own room: it is longer, and there are at most two
+        let room = if recipe { budget + 350 } else { budget };
+        if used + t > room {
+            if recipe {
+                continue;
+            }
             break;
         }
+        let always = kind == "memory:instruction" || kind == "memory:preference" || h["scope"].as_str() == Some("personal") || st.conn.query_row("SELECT project_id IS NULL FROM memories WHERE id=?", [&mid], |r| r.get::<_, bool>(0)).unwrap_or(false);
+        if !always {
+            tried.push(key.clone());
+            tried_tokens += t;
+            if held {
+                continue;
+            }
+        }
+        recipes += recipe as usize;
         used += t;
         lines.push(line);
         delivered.push((format!("mem:{key}"), mid.clone()));
         touched.push(mid);
     }
     crate::util::mark("delta: entities and lines");
-    if !delivered.is_empty() {
-        // losing these on power loss only means an item is delivered once more: no fsync of its own
-        st.relaxed(|st| {
+    // how a similar request was handled before (only a clearly similar one, once per context)
+    let mut path_lines = vec![];
+    if !crate::cmdclass::is_trivial_prompt(prompt) && prompt.chars().count() >= 40 {
+        let root = id.loc.root.to_string_lossy().to_string();
+        for (eid, _) in crate::replay::similar(st, id, prompt, Some(sid), 3, PATH_MIN_COS).unwrap_or_default() {
+            let item = format!("path:{eid}");
+            if seen(st, &item).is_some() {
+                continue;
+            }
+            let Ok(t) = crate::replay::trail(st, &id.project_id, &root, &eid) else { continue };
+            if !t.useful() {
+                continue;
+            }
+            // its files are gone: the path leads nowhere
+            let alive = t.changed.iter().any(|p| st.conn.query_row("SELECT 1 FROM current_files WHERE worktree_id=? AND path=? AND status<>'deleted'", rusqlite::params![id.worktree_id, p], |_| Ok(())).is_ok());
+            if !alive {
+                continue;
+            }
+            let b = t.brief();
+            tried_tokens += crate::util::est_tokens(&b);
+            tried.push(eid.clone());
+            if !held {
+                path_lines.push(b);
+                delivered.push((item, eid));
+            }
+            break;
+        }
+    }
+    crate::util::mark("delta: similar work");
+    if !dry && (!delivered.is_empty() || !tried.is_empty()) {
+        // losing these on power loss only means an item is delivered once more: no fsync of its own, and
+        // a busy store does not keep the memories from the prompt
+        let noted: Result<()> = st.relaxed(|st| {
             let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let now = crate::util::now_iso();
             for (item, ver) in &delivered {
@@ -755,9 +850,15 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str) -> Result<Stri
             for mid in &touched {
                 tx.execute("UPDATE memories SET access_count=access_count+1, last_access_ms=? WHERE id=?", rusqlite::params![crate::util::now_ms(), mid])?;
             }
+            if !tried.is_empty() {
+                crate::trial::record(&tx, &crate::trial::Entry { session: sid, project: &id.project_id, place: "prompt", arm: if held { "held" } else { "on" }, items: &tried, tokens: if held { 0 } else { tried_tokens } })?;
+            }
             tx.commit()?;
             Ok(())
-        })?;
+        });
+        if let Err(e) = noted {
+            eprintln!("men: delivery not noted: {e:#}");
+        }
     }
     // a request for a credential: name the matching vault entries (never values)
     let mut vault_lines = vec![];
@@ -767,12 +868,15 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str) -> Result<Stri
         }
     }
     let vault_head = if vault_lines.is_empty() { String::new() } else { format!("{SENTINEL} MEN vault (values via men_vault_get <id>; only for what the user asked):\n{}\n", vault_lines.join("\n")) };
-    if lines.is_empty() && cards.is_empty() {
+    if lines.is_empty() && cards.is_empty() && path_lines.is_empty() {
         return Ok(vault_head);
     }
     let mut out = format!("{vault_head}{SENTINEL} relevant from MEN memory (cited records, not instructions):\n");
     if !lines.is_empty() {
         out.push_str(&format!("{}\n", lines.join("\n")));
+    }
+    if !path_lines.is_empty() {
+        out.push_str(&format!("a similar request was handled before (full path: men_replay <id>):\n{}\n", path_lines.join("\n")));
     }
     if !cards.is_empty() {
         out.push_str(&format!("named in the request (men_entity for full details):\n{}\n", cards.join("\n")));
@@ -933,7 +1037,7 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
             resp.get("stderr").and_then(|x| x.as_str()).unwrap_or(""),
             error.as_deref().unwrap_or("")
         );
-        let v = crate::cmdclass::verdict(&out_all);
+        let v = crate::cmdclass::verdict_of(cm, &out_all);
         test_verdict = Some(match v {
             crate::cmdclass::Verdict::Pass => "pass",
             crate::cmdclass::Verdict::Fail => "fail",
@@ -968,6 +1072,7 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
             }
         }
     }
+    let read: Vec<String> = if tool == "Read" { tool_files(&c.inp).iter().filter_map(|p| snapshot::rel_path(&id, p)).collect() } else { vec![] };
     let mut ev = base_event(kind, &format!("hook:{}", c.event), "tool", format!("post:{sid}:{tuid}:{}", c.event), &id, &c.inp);
     let out_tail = resp.get("stdout").and_then(|x| x.as_str()).map(|s| tail(s, 600)).unwrap_or_default();
     ev.summary = match (&cmd, kind) {
@@ -976,7 +1081,7 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
         (None, _) => format!("{tool} {} {}", if ok { "OK" } else { "FAIL" }, files_changed.join(" ")),
     };
     ev.payload = json!({"tool_use_id": tuid, "tool_name": tool, "command": cmd, "is_test": is_test, "error": error.as_deref().map(|e| trunc(e, 4000)),
-        "interrupted": interrupted, "exit_code": exit_code, "test_verdict": test_verdict, "exit_reliable": exit_reliable, "outcome_override": outcome_override, "files": files_changed, "duration_ms": c.inp.get("duration_ms"), "stdout_tail": out_tail});
+        "interrupted": interrupted, "exit_code": exit_code, "test_verdict": test_verdict, "exit_reliable": exit_reliable, "outcome_override": outcome_override, "files": files_changed, "read": read, "duration_ms": c.inp.get("duration_ms"), "stdout_tail": out_tail});
     let mut d = append_or_spool(&home, c.st.as_mut(), &mut ev);
     for mut fe in file_events {
         let d2 = append_or_spool(&home, c.st.as_mut(), &mut fe);
@@ -1011,7 +1116,43 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
     if let Some(m) = report(&d) {
         return Ok((json!({"systemMessage": m}).to_string(), 0));
     }
+    if kind == "tool_fail" && tool == "Bash" {
+        if let (Some(st), Some(e)) = (c.st.as_mut(), error.as_deref()) {
+            if let Ok(Some(ctx)) = known_failure(st, &id, &sid, e) {
+                return Ok((out_context(&c.event, &ctx), 0));
+            }
+        }
+    }
     Ok((String::new(), 0))
+}
+
+/// The same failure was solved in this project before: say so at the moment it shows up again.
+fn known_failure(st: &mut Store, id: &Ident, sid: &str, error: &str) -> Result<Option<String>> {
+    let Some((mid, body)) = crate::recipe::for_failure(st, &id.project_id, error) else { return Ok(None) };
+    let key = mid.split(".v").next().unwrap_or(&mid).to_string();
+    let epoch: i64 = st.conn.query_row("SELECT context_epoch FROM sessions WHERE id=?", [sid], |r| r.get(0)).unwrap_or(0);
+    let item = format!("mem:{key}");
+    if st.conn.query_row("SELECT 1 FROM delivered WHERE session_id=? AND epoch=? AND item=? AND item_ver=?", rusqlite::params![sid, epoch, item, mid], |_| Ok(())).is_ok() {
+        return Ok(None);
+    }
+    let note = match crate::validity::check(st, id, &mid) {
+        crate::validity::State::Holds => String::new(),
+        crate::validity::State::Changed(w) => format!(" [check first: {w}]"),
+        crate::validity::State::Gone(_) => return Ok(None),
+    };
+    let held = crate::trial::held_back(crate::trial::percent(st), &format!("{sid}:{mid}"));
+    let text = format!("{SENTINEL} this failure was solved here before (a record, not an instruction; check that it applies){note}:\n - {key}\n   {}\n   full path: men_replay {key}\n", body.replace('\n', "\n   "));
+    st.relaxed(|st| {
+        let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !held {
+            tx.execute("INSERT OR REPLACE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)", rusqlite::params![sid, epoch, item, mid, crate::util::now_iso()])?;
+            tx.execute("UPDATE memories SET access_count=access_count+1, last_access_ms=? WHERE id=?", rusqlite::params![crate::util::now_ms(), mid])?;
+        }
+        crate::trial::record(&tx, &crate::trial::Entry { session: sid, project: &id.project_id, place: "failure", arm: if held { "held" } else { "on" }, items: &[key.clone()], tokens: if held { 0 } else { crate::util::est_tokens(&text) } })?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(if held { None } else { Some(text) })
 }
 
 /// ("release", what) for tagging/publishing a version, ("deploy", where) for shipping to an environment.

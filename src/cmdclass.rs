@@ -278,6 +278,13 @@ fn stage_is_test(stage: &str, rules: &[String]) -> bool {
     }
     let l = stage.to_lowercase();
     let (p, args) = program(stage);
+    // `ssh host '…'`, `adb shell …`: what counts is the command that runs there
+    if let Some(inner) = remote_command(&p, &args) {
+        return analyze(&inner, rules).class == Class::Test;
+    }
+    if matches!(p.as_str(), "scp" | "sftp" | "xcrun" | "security" | "openssl" | "adb") {
+        return false;
+    }
     // a runner name inside another program's arguments (`git commit -m "fix cargo test"`) is not a test run;
     // linters/formatters with a `check` subcommand are not tests; nor is compiling/listing tests without running
     // text editors/filters (`sed -i 's/ORCH_TEST_BAD/…/'`, `perl -pi`, `cat > x.test.ts <<EOF`) edit files, they never run tests
@@ -311,6 +318,46 @@ fn stage_is_test(stage: &str, rules: &[String]) -> bool {
     }
     // interpreter/script/make with a test-looking target or script path
     args.iter().filter(|a| !a.starts_with('-') && !a.contains('=') && !a.starts_with('>') && !a.starts_with('<')).take(4).any(|a| test_word().is_match(a))
+}
+
+/// The command an `ssh` stage runs on the other machine (None: not ssh, or an interactive login).
+fn remote_command(prog: &str, args: &[String]) -> Option<String> {
+    if prog != "ssh" {
+        return None;
+    }
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        // options with a separate value
+        i += if args[i].len() == 2 && "bcDEeFIiJLlmOopQRSWw".contains(&args[i][1..]) { 2 } else { 1 };
+    }
+    // the host itself, then the command (none: nothing to classify, an empty command is read-only)
+    Some(args.get(i + 1..).map(|r| r.join(" ")).unwrap_or_default())
+}
+
+/// `cmd; echo "exit $?"`: the printed code is the check's own result.
+fn printed_exit(cmd: &str, output: &str) -> Option<i64> {
+    static C: OnceLock<Regex> = OnceLock::new();
+    static O: OnceLock<Regex> = OnceLock::new();
+    let c = C.get_or_init(|| Regex::new(r#"echo\s+["']?[^"';&|\n]*\b(exit|rc|code|status|izlaz)\b[^"';&|\n]*\$(\?|\{PIPESTATUS\[0\]\}|pipestatus\[1\])"#).unwrap());
+    // two such echoes: it is not clear which one belongs to the check
+    if c.find_iter(cmd).count() != 1 {
+        return None;
+    }
+    let o = O.get_or_init(|| Regex::new(r"(?mi)\b(?:exit|rc|code|status|izlaz)\b(?: code)?\s*[:=]?\s*(\d{1,3})\s*$").unwrap());
+    let v: Vec<i64> = o.captures_iter(output).filter_map(|c| c[1].parse().ok()).collect();
+    if v.len() == 1 { Some(v[0]) } else { None }
+}
+
+/// Verdict of one finished check: its output, and the exit code the command itself printed.
+pub fn verdict_of(cmd: &str, output: &str) -> Verdict {
+    match verdict(output) {
+        Verdict::Unknown => match printed_exit(cmd, output) {
+            Some(0) => Verdict::Pass,
+            Some(_) => Verdict::Fail,
+            None => Verdict::Unknown,
+        },
+        v => v,
+    }
 }
 
 pub fn has_pipefail(cmd: &str) -> bool {
@@ -542,6 +589,20 @@ mod tests {
         assert_eq!(verdict("27 od 29 testova prošlo"), Verdict::Fail);
         assert_eq!(verdict("bl_test: 83 provera, 2 ne prolazi"), Verdict::Fail);
         assert_eq!(verdict("PAO  vpp_short\nPROŠAO x"), Verdict::Fail);
+    }
+    #[test]
+    fn remote_and_printed_exit() {
+        assert_ne!(a("ssh -o ConnectTimeout=15 -p 3207 u@h 'uptime; pgrep -c php; tail -n 30 /var/log/a.log > /tmp/t.log; head -1 /tmp/t.log | cut -d\" \" -f4'").class, Class::Test);
+        assert_eq!(a("ssh -p 22 u@h 'cd app && pytest -q'").class, Class::Test);
+        assert_ne!(a("ssh u@h").class, Class::Test);
+        assert_ne!(a("T=$(security find-generic-password -s my-api-test -w)").class, Class::Test);
+        let c = "node tests/ui/run.mjs > ui.log 2>&1; echo \"exit $?\"";
+        assert_eq!(verdict_of(c, "exit 0"), Verdict::Pass);
+        assert_eq!(verdict_of(c, "exit 1"), Verdict::Fail);
+        assert_eq!(verdict_of("node tests/run.mjs > ui.log; echo done", "exit 0"), Verdict::Unknown);
+        assert_eq!(verdict_of("a_test; echo \"rc $?\"; b_test; echo \"rc $?\"", "rc 0\nrc 1"), Verdict::Unknown);
+        // the output still decides when it says something
+        assert_eq!(verdict_of(c, "2 failed\nexit 0"), Verdict::Fail);
     }
     #[test]
     fn trivial() {

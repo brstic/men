@@ -37,6 +37,7 @@ pub fn tick(st: &mut Store) -> Result<Value> {
     let last: i64 = st.meta_get("importance_ms")?.and_then(|v| v.parse().ok()).unwrap_or(0);
     if now_ms() - last > 10 * 60_000 {
         imp = refresh_importance(st)?;
+        let _ = crate::trial::update_penalties(st);
         st.meta_set("importance_ms", &now_ms().to_string())?;
     }
     // sessions that ended without a Stop/SessionEnd hook (closed terminal, crash) or were deferred

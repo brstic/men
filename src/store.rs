@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 pub const EVENT_SCHEMA: i64 = 1;
 
 pub fn pointer_file() -> PathBuf {
@@ -57,6 +57,8 @@ pub fn durability() -> String {
 pub struct Store {
     pub home: PathBuf,
     pub conn: Connection,
+    /// Commits skip their own fsync because the caller syncs the WAL once before it answers (daemon.rs).
+    pub group: bool,
 }
 
 impl Store {
@@ -91,7 +93,10 @@ impl Store {
             // Hook path: SQLite's default busy handler backs off up to 100 ms per sleep and can sleep
             // through the short windows between a scanner's batches. Poll every 2 ms instead, so a
             // waiting hook takes the write lock as soon as it is free (still bounded by busy_ms).
-            HOOK_BUSY_MS.store(busy_ms as i32, std::sync::atomic::Ordering::Relaxed);
+            // The resident process serves many hooks at once, so its writers queue behind each other: they
+            // may wait longer (the client allows it) instead of giving up while the queue is moving.
+            let wait = if crate::daemon::serving() { busy_ms.max(2000) } else { busy_ms };
+            HOOK_BUSY_MS.store(wait as i32, std::sync::atomic::Ordering::Relaxed);
             conn.busy_handler(Some(hook_busy))?;
         } else {
             conn.busy_timeout(Duration::from_millis(busy_ms))?;
@@ -108,7 +113,7 @@ impl Store {
         // that is a second full fsync per hook. Checkpoints still happen automatically (every ~4 MB of
         // WAL) and in the resident UI/maintenance processes.
         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        let mut st = Store { home: home.to_path_buf(), conn };
+        let mut st = Store { home: home.to_path_buf(), conn, group: false };
         st.migrate()?;
         Ok(st)
     }
@@ -119,8 +124,15 @@ impl Store {
     pub fn relaxed<T>(&mut self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         self.conn.pragma_update(None, "synchronous", "NORMAL")?;
         let r = f(self);
-        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        self.conn.pragma_update(None, "synchronous", if self.group { "NORMAL" } else { "FULL" })?;
         r
+    }
+
+    /// From now on commits on this connection are made durable by `daemon::sync_wal`, not one by one.
+    pub fn group_commits(&mut self) -> Result<()> {
+        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
+        self.group = true;
+        Ok(())
     }
 
     pub fn open(busy_ms: u64) -> Result<Store> {
@@ -378,6 +390,18 @@ CREATE TABLE sync_map(inst TEXT NOT NULL, kind TEXT NOT NULL, local TEXT NOT NUL
 CREATE INDEX sync_map_remote ON sync_map(inst, kind, remote);
 CREATE TABLE sync_foreign(id TEXT PRIMARY KEY, kind TEXT NOT NULL, origin TEXT);
 CREATE TABLE sync_peers(inst TEXT PRIMARY KEY, name TEXT, first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, pushed INTEGER NOT NULL DEFAULT 0, pulled INTEGER NOT NULL DEFAULT 0);
+"#,
+    ),
+    (
+        9,
+        r#"
+-- v9: trial ledger (what was added to the context, or held back), priority lost by memories that hurt
+CREATE TABLE trial(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, project_id TEXT NOT NULL, at_ms INTEGER NOT NULL,
+  place TEXT NOT NULL, arm TEXT NOT NULL, items TEXT NOT NULL DEFAULT '[]', tokens INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX trial_sess ON trial(session_id, at_ms);
+ALTER TABLE memories ADD COLUMN penalty REAL NOT NULL DEFAULT 0;
+-- the primary key (worktree_id, path, snap_seq) already serves every lookup by path
+DROP INDEX IF EXISTS fs_path;
 "#,
     ),
 ];

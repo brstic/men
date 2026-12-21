@@ -1,0 +1,249 @@
+//! MEN v3: proven recipes, validity before injection, the quiet trial, replay, the resident hook server.
+mod common;
+use common::*;
+use serde_json::json;
+use std::fs;
+use std::process::{Command, Stdio};
+
+const CHECK: &str = "#!/bin/sh\nif grep -q 'trim' src/parse.py; then echo '5 passed'; else echo 'AssertionError: header length mismatch in parse_header'; exit 1; fi\n";
+
+fn repo(e: &Env) -> std::path::PathBuf {
+    let r = e.base.join("repo");
+    git_repo(&r, &[("src/parse.py", "def parse_header(s):\n    return len(s)\n"), ("src/other.py", "def other():\n    return 1\n"), ("run_tests.sh", CHECK)]);
+    e.men(&r, &["init", "--no-integrate"]);
+    r
+}
+
+/// fail → edit → pass in one session
+fn solve(e: &Env, r: &std::path::Path, sid: &str) {
+    e.session(r, sid, "the header parser returns a wrong length for padded input, please fix it");
+    e.hook(r, "PreToolUse", json!({"session_id": sid, "tool_name": "Read", "tool_use_id": format!("{sid}-r"), "tool_input": {"file_path": r.join("src/other.py")}}));
+    e.hook(r, "PostToolUse", json!({"session_id": sid, "tool_name": "Read", "tool_use_id": format!("{sid}-r"), "tool_input": {"file_path": r.join("src/other.py")}, "tool_response": {"ok": true}}));
+    assert_ne!(e.bash(r, sid, &format!("{sid}-1"), "sh run_tests.sh"), 0);
+    e.edit(r, sid, &format!("{sid}-2"), "src/parse.py", "def parse_header(s):\n    return len(s.trim())\n");
+    assert_eq!(e.bash(r, sid, &format!("{sid}-3"), "sh run_tests.sh"), 0);
+    e.men(r, &["drain", "--scan", "--session", sid]);
+}
+
+#[test]
+fn a_fixed_failure_becomes_a_recipe_shown_when_it_returns() {
+    let e = Env::new("recipe");
+    let r = repo(&e);
+    solve(&e, &r, "s1");
+    let db = e.db();
+    let (id, title, body, prov): (String, String, String, String) =
+        db.query_row("SELECT id, title, body, provenance FROM memories WHERE kind='recipe' AND status='active'", [], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?))).expect("recipe");
+    assert!(title.contains("header length mismatch"), "{title}");
+    assert!(body.contains("src/parse.py (+1 −1)") && body.contains("+ return len(s.trim())") && body.contains("proof: `sh run_tests.sh`"), "{body}");
+    assert!(body.lines().count() <= 8, "{body}");
+    assert_eq!(prov, "tool_observation");
+    // draining again adds nothing
+    e.men(&r, &["drain", "--scan"]);
+    let n: i64 = db.query_row("SELECT COUNT(*) FROM memories WHERE kind='recipe'", [], |x| x.get(0)).unwrap();
+    assert_eq!(n, 1);
+
+    // a later session meets the same failure: the recipe arrives with the failure itself, once
+    e.session(&r, "s2", "refactor the reader module");
+    fs::write(r.join("src/parse.py"), "def parse_header(s):\n    return len(s)\n").unwrap();
+    let fail = |t: &str| {
+        e.hook_ctx(&r, "PostToolUseFailure", json!({"session_id": "s2", "tool_name": "Bash", "tool_use_id": t, "tool_input": {"command": "sh run_tests.sh"}, "error": "Exit code 1\nAssertionError: header length mismatch in parse_header"}))
+    };
+    let c = fail("t1");
+    assert!(c.contains("solved here before") && c.contains("not an instruction") && c.contains("len(s.trim())"), "{c}");
+    assert_eq!(fail("t2"), "", "the same recipe is not repeated in one context");
+    // an unrelated failure gets nothing
+    let o = e.hook_ctx(&r, "PostToolUseFailure", json!({"session_id": "s2", "tool_name": "Bash", "tool_use_id": "t3", "tool_input": {"command": "sh run_tests.sh"}, "error": "Exit code 1\nKeyError: missing customer region"}));
+    assert_eq!(o, "");
+
+    // Claude cannot write a "proven" recipe by hand
+    let m = e.tool(&r, "men_remember", json!({"kind": "recipe", "text": "trust me"}));
+    assert!(m["isError"].as_bool().unwrap_or(false), "{m}");
+
+    // the path of that work
+    let key = id.split(".v").next().unwrap();
+    let p = e.men(&r, &["replay", key]);
+    assert!(p.contains("files opened: src/other.py") && p.contains("src/parse.py") && p.contains("FAILED `sh run_tests.sh`"), "{p}");
+    let v = e.tool(&r, "men_replay", json!({"what": "header parser wrong length"}));
+    assert!(v.to_string().contains("the header parser returns a wrong length"), "{v}");
+}
+
+#[test]
+fn no_change_on_disk_means_no_recipe() {
+    let e = Env::new("flaky");
+    let r = repo(&e);
+    e.session(&r, "s1", "look at the flaky check");
+    for (i, (ok, t)) in [(false, "a"), (true, "b")].iter().enumerate() {
+        let c = "sh run_tests.sh";
+        e.hook(&r, "PreToolUse", json!({"session_id": "s1", "tool_name": "Bash", "tool_use_id": t, "tool_input": {"command": c}}));
+        if *ok {
+            e.hook(&r, "PostToolUse", json!({"session_id": "s1", "tool_name": "Bash", "tool_use_id": t, "tool_input": {"command": c}, "tool_response": {"stdout": "5 passed"}}));
+        } else {
+            e.hook(&r, "PostToolUseFailure", json!({"session_id": "s1", "tool_name": "Bash", "tool_use_id": t, "tool_input": {"command": c}, "error": format!("Exit code 1\nConnectionError: broker refused the connection {i}")}));
+        }
+    }
+    e.men(&r, &["drain", "--scan"]);
+    let n: i64 = e.db().query_row("SELECT COUNT(*) FROM memories WHERE kind='recipe'", [], |x| x.get(0)).unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn memory_is_checked_against_the_code_before_it_is_shown() {
+    let e = Env::new("valid");
+    let r = repo(&e);
+    e.men(&r, &["remember", "decision", "Header parsing goes through `parse_header()` in one place", "--path", "src/parse.py"]);
+    e.men(&r, &["remember", "decision", "Header checksum lives in the other module", "--path", "src/other.py"]);
+    let ask = "how should header parsing and the header checksum be changed in the parser module";
+    let c = e.men(&r, &["preview", ask]);
+    assert!(c.contains("parse_header") && c.contains("checksum lives") && !c.contains("check first"), "{c}");
+    // the named function changed; the other file is gone
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::write(r.join("src/parse.py"), "def parse_header(s, strict):\n    return len(s) if strict else 0\n").unwrap();
+    fs::remove_file(r.join("src/other.py")).unwrap();
+    e.men(&r, &["drain", "--scan"]);
+    // validity looks at the state MEN had when the memory was written (two minutes of tolerance): age it
+    e.db().execute("UPDATE memories SET created_ms=(SELECT MIN(created_ms) FROM snapshots)-119000", []).unwrap();
+    let c = e.men(&r, &["preview", ask]);
+    assert!(c.contains("[check first: parse_header in src/parse.py changed since (+2 −2)"), "{c}");
+    assert!(!c.contains("checksum lives"), "its file no longer exists: {c}");
+}
+
+#[test]
+fn the_trial_holds_back_memories_but_never_rules() {
+    let e = Env::new("trial");
+    let r = repo(&e);
+    e.men(&r, &["remember", "decision", "Export files are written as semicolon separated CSV for the bank import"]);
+    e.men(&r, &["rule", "add", "Export files for the bank import are never written without a dry run"]);
+    let out = e.men(&r, &["impact", "--hold-back", "50"]);
+    assert!(out.contains("50%"), "{out}");
+    let (mut on, mut held) = (0, 0);
+    for i in 0..24 {
+        let sid = format!("t{i}");
+        // rules arrive with the session start and are then not repeated with the prompt
+        let start = e.hook_ctx(&r, "SessionStart", json!({"session_id": sid, "source": "startup"}));
+        assert!(start.contains("never written without a dry run"), "a rule is always delivered: {start}");
+        let c = e.hook_ctx(&r, "UserPromptSubmit", json!({"session_id": sid, "prompt": "change how the export files for the bank import are written"}));
+        if c.contains("semicolon separated") { on += 1 } else { held += 1 }
+        e.hook(&r, "UserPromptSubmit", json!({"session_id": sid, "prompt": if i % 2 == 0 { "ne radi, probaj opet da vidimo šta je" } else { "great, now update the readme as well" }}));
+    }
+    assert!(on >= 4 && held >= 4, "both groups occur: {on}/{held}");
+    let v = e.men_json(&r, &["impact"]);
+    assert_eq!((v["turns_with_memory"].as_i64().unwrap() >= on, v["turns_without"].as_i64().unwrap() >= held), (true, true), "{v}");
+    e.men(&r, &["impact", "--hold-back", "0"]);
+    let c = e.men(&r, &["preview", "change how the export files for the bank import are written"]);
+    assert!(c.contains("semicolon separated"));
+}
+
+#[test]
+fn imported_episodes_give_recipes_and_paths() {
+    let e = Env::new("episodes");
+    let r = repo(&e);
+    let ep = json!({"id": "old-1", "ask": "Dates before 1970 crash the CSV report writer", "diff": "diff --git a/src/parse.py b/src/parse.py\n--- a/src/parse.py\n+++ b/src/parse.py\n@@ -1,2 +1,2 @@\n-    return int(ts)\n+    return max(int(ts), 0)\n",
+        "steps": [{"cmd": "cat src/parse.py", "rc": 0, "out": "x"}, {"cmd": "pytest -q tests", "rc": 1, "out": "OverflowError: timestamp out of range for report\n1 failed"},
+                  {"cmd": "sed -i 's/a/b/' src/parse.py", "rc": 0, "out": "", "note": "The root cause is that negative timestamps are passed on unchecked."}, {"cmd": "pytest -q tests", "rc": 0, "out": "4 passed"}]});
+    let f = e.base.join("ep.jsonl");
+    fs::write(&f, format!("{ep}\n")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&e.men(&r, &["import-episodes", f.to_str().unwrap()])).unwrap();
+    assert_eq!((v["episodes"].as_i64(), v["recipes"].as_i64()), (Some(1), Some(1)), "{v}");
+    let c = e.men(&r, &["preview", "CSV report writer raises OverflowError timestamp out of range"]);
+    assert!(c.contains("max(int(ts), 0)") && c.contains("root cause is that negative timestamps"), "{c}");
+    let v: serde_json::Value = serde_json::from_str(&e.men(&r, &["import-episodes", f.to_str().unwrap()])).unwrap();
+    assert_eq!(v["recipes"].as_i64(), Some(0), "importing twice changes nothing: {v}");
+}
+
+#[test]
+fn hooks_through_the_resident_process_give_the_same_result() {
+    let e = Env::new("daemon");
+    let r = repo(&e);
+    e.men(&r, &["remember", "decision", "Export files are written as semicolon separated CSV for the bank import"]);
+    let port = 20000 + (rand() % 20000) as u16;
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut ui = Server(Command::new(BIN)
+        .args(["ui", "--port", &port.to_string()])
+        .env("MEN_HOME", &e.home)
+        .env("MEN_NO_BACKGROUND", "1")
+        .env_remove("MEN_IN_HOOK")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(e.base.join("ui.log")).unwrap())
+        .spawn()
+        .unwrap());
+    let sock = e.home.join("locks/hook.sock");
+    for _ in 0..200 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(sock.exists());
+    let hook = |event: &str, p: serde_json::Value| -> String {
+        let mut p = p;
+        p["cwd"] = json!(r);
+        let mut c = Command::new(BIN).args(["hook", event]).env("MEN_HOME", &e.home).env("MEN_VAULT_KEYSTORE", "file").env("MEN_TIMING", "1").env_remove("MEN_TEST_TMP").env_remove("MEN_IN_HOOK").env_remove("CLAUDE_PROJECT_DIR").env_remove("MEN_SESSION_ID").current_dir(&r).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        use std::io::Write;
+        c.stdin.take().unwrap().write_all(p.to_string().as_bytes()).unwrap();
+        String::from_utf8_lossy(&c.wait_with_output().unwrap().stdout).to_string()
+    };
+    // several sessions at once
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let (hook, e) = (&hook, &e);
+            s.spawn(move || {
+                let sid = format!("d{i}");
+                hook("SessionStart", json!({"session_id": sid, "source": "startup"}));
+                let c = hook("UserPromptSubmit", json!({"session_id": sid, "prompt": "change how the export files for the bank import are written"}));
+                assert!(c.contains("semicolon separated"), "{c}\n{}", fs::read_to_string(e.base.join("ui.log")).unwrap());
+                hook("PostToolUse", json!({"session_id": sid, "tool_name": "Bash", "tool_use_id": format!("x{i}"), "tool_input": {"command": "echo hi"}, "tool_response": {"stdout": "hi"}}));
+            });
+        }
+    });
+    let log = fs::read_to_string(e.base.join("ui.log")).unwrap();
+    println!("{log}");
+    assert!(!log.contains("handed back"), "every hook was answered by the resident process: {log}");
+    // on an overloaded disk some hooks may have gone to the spool: nothing is lost, it is replayed here
+    e.men(&r, &["drain"]);
+    let n = |q: &str| -> i64 { e.db().query_row(q, [], |x| x.get(0)).unwrap() };
+    assert_eq!(n("SELECT COUNT(*) FROM events WHERE kind='user_prompt'"), 8);
+    assert_eq!(n("SELECT COUNT(*) FROM tool_calls WHERE outcome='ok'"), 8);
+    // the resident process dies: hooks go on by themselves
+    let _ = ui.0.kill();
+    let _ = ui.0.wait();
+    let c = hook("UserPromptSubmit", json!({"session_id": "after", "prompt": "change how the export files for the bank import are written"}));
+    assert!(c.contains("semicolon separated"), "{c}");
+    e.men(&r, &["drain"]);
+    assert_eq!(n("SELECT COUNT(*) FROM events WHERE kind='user_prompt'"), 9);
+}
+
+#[test]
+fn an_ignored_file_is_recorded_once_and_old_repeats_are_compacted() {
+    let e = Env::new("compact");
+    let r = repo(&e);
+    fs::write(r.join("notes.txt"), "a\n").unwrap();
+    e.men(&r, &["drain", "--scan"]);
+    fs::write(r.join(".gitignore"), "notes.txt\n").unwrap();
+    for i in 0..4 {
+        fs::write(r.join("src/other.py"), format!("def other():\n    return {i}\n")).unwrap();
+        e.men(&r, &["drain", "--scan"]);
+    }
+    let db = e.db();
+    let n = |q: &str| -> i64 { db.query_row(q, [], |x| x.get(0)).unwrap() };
+    assert_eq!(n("SELECT COUNT(*) FROM file_states WHERE path='notes.txt' AND status='excluded'"), 1);
+    // what older versions left behind
+    db.execute_batch(
+        "INSERT INTO file_states SELECT f.worktree_id, f.path, s.seq, f.status, f.object, f.size, f.mtime_ns, f.mode, f.ftype, f.link_target, f.reason, f.attribution
+         FROM file_states f JOIN snapshots s ON s.seq>f.snap_seq WHERE f.path='notes.txt' AND f.status='excluded';
+         UPDATE current_files SET snap_seq=(SELECT MAX(snap_seq) FROM file_states WHERE path='notes.txt') WHERE path='notes.txt';",
+    )
+    .unwrap();
+    assert!(n("SELECT COUNT(*) FROM file_states WHERE path='notes.txt' AND status='excluded'") > 1);
+    let others = n("SELECT COUNT(*) FROM file_states WHERE status<>'excluded'");
+    e.men(&r, &["compact"]);
+    assert_eq!(n("SELECT COUNT(*) FROM file_states WHERE path='notes.txt' AND status='excluded'"), 1);
+    assert_eq!(n("SELECT COUNT(*) FROM file_states WHERE status<>'excluded'"), others, "history is untouched");
+    assert_eq!(n("SELECT COUNT(*) FROM current_files c JOIN file_states f ON f.worktree_id=c.worktree_id AND f.path=c.path AND f.snap_seq=c.snap_seq WHERE c.path='notes.txt'"), 1);
+}

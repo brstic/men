@@ -100,6 +100,7 @@ pub fn drain(cwd: &Path, o: DrainOpts) -> Result<Value> {
     }
     let remaining = (o.budget_ms - (now_ms() - t0)).max(200);
     let idx = crate::indexer::drain(&mut st, remaining)?;
+    let recipes = crate::recipe::mine(&mut st, &id, 1500).unwrap_or(0);
     let mut exp = Value::Null;
     if o.export {
         let e = crate::export::export(&mut st, &id)?;
@@ -119,7 +120,7 @@ pub fn drain(cwd: &Path, o: DrainOpts) -> Result<Value> {
     crate::store::set_health(&st.conn, "last_drain", &crate::util::now_iso());
     let auto = crate::backup::auto_backup_if_due(&mut st).map(|v| json!({"backup_id": v["backup_id"], "last_event_seq": v["last_event_seq"]}));
     crate::remote::auto_sync_if_due(&mut st);
-    Ok(json!({"spool_replayed": applied, "spool_duplicates": dups, "scan": scan_out, "index": idx, "export": exp, "auto_backup": auto, "millis": now_ms() - t0}))
+    Ok(json!({"spool_replayed": applied, "spool_duplicates": dups, "scan": scan_out, "index": idx, "recipes": recipes, "export": exp, "auto_backup": auto, "millis": now_ms() - t0}))
 }
 
 /// Long-running watcher. One per store (flock). Watcher overflow / errors → reconciliation scan.

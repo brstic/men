@@ -200,6 +200,12 @@ pub fn load_local(home: &Path) -> Result<std::sync::Arc<Encoder>> {
     if !d.join("model.safetensors").exists() {
         bail!("model is not installed ({})", d.display());
     }
+    // one thread loads (it is hundreds of MB of tables), the others wait for its result
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _one = LOADING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = slot().lock().unwrap().as_ref() {
+        return Ok(m.clone());
+    }
     let m = std::sync::Arc::new(load_encoder(&d)?);
     *slot().lock().unwrap() = Some(m.clone());
     Ok(m)
@@ -247,6 +253,10 @@ fn encode_remote(home: &Path, texts: &[String], timeout: Duration) -> Option<Vec
 /// Encode texts; `None` when no encoder is available in this mode (callers stay lexical).
 pub fn encode(home: &Path, texts: &[String], mode: Mode) -> Option<Vec<Vec<f32>>> {
     if texts.is_empty() || !installed(home) {
+        return None;
+    }
+    // a hook never waits for the model to load: until it is ready the search is by words only
+    if crate::daemon::answering() && !local_loaded() {
         return None;
     }
     if mode == Mode::Local || local_loaded() {

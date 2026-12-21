@@ -10,7 +10,12 @@ use crate::policy::redact;
 use crate::store::Store;
 use crate::util::{iso, new_id, now_iso, now_ms, one_line};
 
-pub const KINDS: &[&str] = &["decision", "constraint", "preference", "procedure", "failure_cause", "fact", "instruction", "note", "attempt"];
+pub const KINDS: &[&str] = &["decision", "constraint", "preference", "procedure", "failure_cause", "fact", "instruction", "note", "attempt", "recipe"];
+
+/// Kinds Claude, the CLI and the consolidation may write; a recipe is written only by MEN, from evidence.
+pub fn writable_kinds() -> Vec<&'static str> {
+    KINDS.iter().copied().filter(|k| *k != "recipe").collect()
+}
 
 /// Title of a task created by a checkpoint with no request to name it.
 pub const UNTITLED_TASK: &str = "untitled task";
@@ -34,6 +39,7 @@ pub fn key_prefix(kind: &str) -> &'static str {
         "procedure" => "PR",
         "attempt" => "A",
         "note" => "N",
+        "recipe" => "RC",
         _ => "M",
     }
 }
@@ -149,7 +155,7 @@ pub fn base_importance(kind: &str, provenance: &str) -> f64 {
         "instruction" => 3.0,
         "decision" | "constraint" => 2.0,
         "failure_cause" | "preference" => 1.8,
-        "procedure" => 1.5,
+        "procedure" | "recipe" => 1.5,
         "fact" => 1.2,
         "attempt" => 1.0,
         _ => 0.6,
@@ -172,7 +178,10 @@ fn norm(s: &str) -> String {
 
 pub fn remember(st: &mut Store, id: &Ident, a: RememberArgs) -> Result<RememberOut> {
     if !KINDS.contains(&a.kind.as_str()) {
-        bail!("INVALID_KIND: {} (allowed: {})", a.kind, KINDS.join(", "));
+        bail!("INVALID_KIND: {} (allowed: {})", a.kind, writable_kinds().join(", "));
+    }
+    if a.kind == "recipe" && a.caller != "engine" {
+        bail!("INVALID_KIND: recipes are recorded by MEN from a failed and then passed check, not written by hand");
     }
     if a.title.trim().is_empty() {
         bail!("INVALID_ARGUMENT: text is required");
@@ -283,6 +292,7 @@ pub fn remember(st: &mut Store, id: &Ident, a: RememberArgs) -> Result<RememberO
     let ev_source = match a.caller.as_str() {
         "user" => "cli",
         "model-cli" => "cli:agent",
+        "engine" => "engine",
         _ => "mcp:men_remember",
     };
     let mut ev = NewEvent::new("remember", ev_source, if a.caller == "user" { "user" } else { "model" }, format!("remember:{mid}"));
@@ -714,7 +724,7 @@ pub fn last_checkpoint(conn: &Connection, task: &str) -> Result<Option<Value>> {
     Ok(r)
 }
 
-pub const CMDCLASS_VERSION: &str = "6";
+pub const CMDCLASS_VERSION: &str = "7";
 
 /// One-time (per classifier version) re-classification of recorded commands: test detection and
 /// unreliable-exit outcomes for calls journaled by an older `men`. Idempotent.
@@ -738,7 +748,7 @@ pub fn reclassify(st: &mut Store) -> Result<usize> {
             let out: String = end_seq
                 .and_then(|sq| tx.query_row("SELECT COALESCE(json_extract(payload,'$.stdout_tail'),'') FROM events WHERE seq=?", [sq], |r| r.get(0)).optional().ok().flatten())
                 .unwrap_or_default();
-            new_outcome = match crate::cmdclass::verdict(&out) {
+            new_outcome = match crate::cmdclass::verdict_of(&cmd, &out) {
                 crate::cmdclass::Verdict::Fail => "fail".into(),
                 crate::cmdclass::Verdict::Pass => "ok".into(),
                 crate::cmdclass::Verdict::Unknown => "unverified".into(),

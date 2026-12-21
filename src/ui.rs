@@ -1295,6 +1295,7 @@ pub fn serve(port: u16, open: bool) -> Result<()> {
     let home = store::home();
     crate::embed::set_mode(crate::embed::Mode::Local);
     crate::embed::serve_socket(home.clone());
+    crate::daemon::serve(home.clone());
     std::thread::spawn(move || background_loop(home));
     slow_refresh();
     for c in l.incoming().flatten() {

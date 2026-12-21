@@ -300,7 +300,7 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
     for m in out["memories"].as_array().cloned().unwrap_or_default().into_iter().take(25) {
         let kind = m["kind"].as_str().unwrap_or("fact").to_string();
         let title = m["title"].as_str().unwrap_or("").trim().to_string();
-        if title.len() < 8 || !knowledge::KINDS.contains(&kind.as_str()) {
+        if title.len() < 8 || !knowledge::writable_kinds().contains(&kind.as_str()) {
             continue;
         }
         let scope = if m["scope"] == "personal" { "personal" } else { "project" };

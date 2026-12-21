@@ -615,7 +615,11 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
     for (p, (_, _, _, status)) in cur.iter() {
         if !seen.contains(p.as_str()) && status != "deleted" {
             let still = id.loc.root.join(p);
-            let o = if still.symlink_metadata().is_ok() {
+            let there = still.symlink_metadata().is_ok();
+            if there && status == "excluded" {
+                continue; // recorded once when it became ignored, not again by every scan
+            }
+            let o = if there {
                 // exists but now excluded by ignore rules or dir exclusion
                 Observed { rel: p.clone(), status: "excluded".into(), object: None, size: 0, mtime_ns: 0, ino: 0, mode: 0, ftype: "file".into(), link_target: None, reason: Some("now_ignored".into()), redacted: false, binary: false }
             } else {

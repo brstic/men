@@ -196,6 +196,8 @@ pub enum Cmd {
     },
     /// Verify database integrity and stored objects
     Verify,
+    /// Give back disk space: repeated rows of older versions, index leftovers (history is kept; needs free space about the size of the store)
+    Compact,
     /// Rebuild derived indexes from stored sources (--path for a partial reindex)
     Reindex {
         #[arg(long)]
@@ -251,6 +253,20 @@ pub enum Cmd {
     Config { action: String, args: Vec<String> },
     /// Import a Claude Code transcript (.jsonl)
     ImportTranscript { path: PathBuf },
+    /// Import work recorded by another agent (JSON lines: id, ask, steps[{cmd,rc,out}], diff)
+    ImportEpisodes { path: PathBuf },
+    /// How a similar task was handled before (a request E-…, a recipe RC-…, or a description)
+    Replay { what: Vec<String> },
+    /// What MEN would add to a prompt right now (records nothing; for tests and benchmarks)
+    Preview { prompt: Vec<String> },
+    /// Does memory help? Results of the quiet trial; --hold-back N keeps memory out of N% of prompts (0 = off)
+    Impact {
+        #[arg(long)]
+        hold_back: Option<i64>,
+        /// All projects (default: this one)
+        #[arg(long)]
+        all: bool,
+    },
     /// Take another MEN store's knowledge (events, memories, tasks, checkpoints, entities, vault) into this one
     ImportStore { path: PathBuf },
     /// Remove unreferenced objects older than the grace period
@@ -917,6 +933,34 @@ fn vault_cmd(c: &Option<PathBuf>, j: bool, action: &str, args: &[String]) -> Res
 pub fn run(cli: Cli) -> Result<i32> {
     let j = cli.json;
     match cli.cmd {
+        Cmd::ImportEpisodes { path } => {
+            let (mut st, id) = open_id(&cli.cwd)?;
+            let v = crate::replay::import_episodes(&mut st, &id, &path)?;
+            println!("{}", serde_json::to_string(&v)?);
+        }
+        Cmd::Replay { what } => {
+            let (st, id) = open_id(&cli.cwd)?;
+            crate::embed::set_mode(crate::embed::Mode::RemoteThenLocal);
+            let v = crate::replay::replay(&st, &id, &what.join(" "))?;
+            if j {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                for k in ["text", "path"] {
+                    if let Some(t) = v[k].as_str() {
+                        println!("{t}\n");
+                    }
+                }
+                for p in v["paths"].as_array().into_iter().flatten() {
+                    println!("{}\n", p.as_str().unwrap_or(""));
+                }
+            }
+        }
+        Cmd::Preview { prompt } => {
+            let (mut st, id) = open_id(&cli.cwd)?;
+            crate::embed::set_mode(crate::embed::Mode::RemoteThenLocal);
+            print!("{}", crate::hooks::delta(&mut st, &id, "preview", &prompt.join(" "), true)?);
+        }
+        Cmd::Impact { hold_back, all } => return impact(&cli.cwd, hold_back, all, j),
         Cmd::Hook { event, rest } => {
             let (out, code) = crate::hooks::run(&event, rest.iter().any(|r| r == "--global"));
             if !out.is_empty() {
@@ -1260,6 +1304,11 @@ pub fn run(cli: Cli) -> Result<i32> {
             if !v["ok"].as_bool().unwrap_or(false) {
                 return Ok(2);
             }
+        }
+        Cmd::Compact => {
+            let mut st = Store::open(20_000)?;
+            let v = crate::compact::run(&mut st)?;
+            print(j, &v, || format!("{:.0} MB → {:.0} MB · {} repeated rows removed · integrity: {}\n", v["bytes_before"].as_f64().unwrap_or(0.0) / 1e6, v["bytes_after"].as_f64().unwrap_or(0.0) / 1e6, v["repeated_rows_removed"], v["check"].as_str().unwrap_or("")));
         }
         Cmd::Reindex { path } => {
             if let Some(p) = path {
@@ -1875,4 +1924,27 @@ pub fn audit_secrets(st: &Store, project: Option<&str>) -> Result<Value> {
         .map(|((project, path), (n, rules))| json!({"project": project, "path": path, "versions": n, "rules": rules.into_iter().collect::<Vec<_>>().join(", ")}))
         .collect();
     Ok(json!({"files": files, "events": events, "memories": memories}))
+}
+
+fn impact(cwd: &Option<PathBuf>, hold_back: Option<i64>, all: bool, json_out: bool) -> Result<i32> {
+    let (st, id) = open_id(cwd)?;
+    if let Some(p) = hold_back {
+        if !(0..=50).contains(&p) {
+            bail!("--hold-back takes 0 to 50 (percent of prompts)");
+        }
+        crate::trial::set_percent(&st, p)?;
+    }
+    let v = crate::trial::report(&st, if all { None } else { Some(&id.project_id) })?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(0);
+    }
+    println!("Held back in {}% of prompts (rules, personal knowledge and handoffs are never held back)", v["held_back_percent"]);
+    println!("Turns with memory: {} · without: {}", v["turns_with_memory"], v["turns_without"]);
+    for m in v["measures"].as_array().into_iter().flatten() {
+        let ci = m["difference_95"].as_array().map(|c| format!("  difference {:+.2} … {:+.2} (95%)", c[0].as_f64().unwrap_or(0.0), c[1].as_f64().unwrap_or(0.0))).unwrap_or_default();
+        println!(" - {:<22} {:>6.2} with · {:>6.2} without{ci} → {}", m["measure"].as_str().unwrap_or(""), m["with_memory"].as_f64().unwrap_or(0.0), m["without"].as_f64().unwrap_or(0.0), m["verdict"].as_str().unwrap_or(""));
+    }
+    println!("Added {} times, ~{} tokens in all; recipes shown at the moment of a failure: {}; memories that lost priority: {}", v["added"]["times"], v["added"]["tokens"], v["added"]["recipes_at_failure"], v["demoted"]);
+    Ok(0)
 }
