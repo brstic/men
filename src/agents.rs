@@ -377,7 +377,11 @@ pub fn plan_in(agent: &str, d: &Path, exe: &str, install: bool) -> Result<Plan> 
         _ => None,
     } {
         let p = d.join(f);
-        let old = std::fs::read_to_string(&p).unwrap_or_default();
+        let old = match std::fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => bail!("cannot read {} ({e}) — nothing was changed", p.display()),
+        };
         let new = crate::integrate::guide(&old, install);
         files.push((p, old, new));
     }

@@ -344,3 +344,73 @@ fn written_questions_are_leads_and_leave_with_the_record() {
     assert_eq!(o.code, 0, "{} {}", o.stdout, o.stderr);
     assert_eq!(q("SELECT (SELECT COUNT(*) FROM asked)||' '||(SELECT COUNT(*) FROM fts_ask WHERE fts_ask MATCH 'counter')"), "0 0");
 }
+
+/// After an update the store has to be upgraded, which copies the whole database: hooks never do that,
+/// they keep their events; many processes at once make one copy, and it is the store as it was.
+#[test]
+fn hooks_leave_the_upgrade_to_others_and_lose_nothing() {
+    let e = Env::new("upgrade");
+    let r = e.base.join("r");
+    git_repo(&r, &[("a.txt", "a\n")]);
+    e.men(&r, &["init"]);
+    let versions = |p: &std::path::Path| -> i64 { rusqlite::Connection::open(p).unwrap().query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap() };
+    let now = versions(&e.home.join("men.db"));
+    // the store as v8 left it
+    assert_eq!(now, 9);
+    e.db()
+        .execute_batch(
+            "DROP TRIGGER asked_ins; DROP TRIGGER asked_del; DROP TRIGGER asked_changed; DROP TRIGGER asked_deleted; DROP TABLE fts_ask; DROP TABLE asked;
+             DROP TABLE trial; ALTER TABLE memories DROP COLUMN penalty; DROP INDEX ftsm_scope; DROP INDEX oi_pending; DELETE FROM schema_migrations WHERE version=9;",
+        )
+        .unwrap();
+    assert_eq!(versions(&e.home.join("men.db")), now - 1);
+    let prompt = |id: &str| json!({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "cwd": r, "prompt": format!("zahtev {id} tokom nadogradnje"), "prompt_id": id}).to_string();
+    for id in ["p1", "p2"] {
+        let o = e.run(&r, &["hook", "UserPromptSubmit"], &prompt(id), &[]);
+        assert!(o.code == 0 && o.stdout.trim().is_empty(), "{} {}", o.stdout, o.stderr);
+    }
+    assert_eq!(versions(&e.home.join("men.db")), now - 1);
+    std::thread::scope(|s| {
+        for _ in 0..5 {
+            s.spawn(|| {
+                let o = e.run(&r, &["status"], "", &[]);
+                assert_eq!(o.code, 0, "{}", o.stderr);
+            });
+        }
+    });
+    let copies: Vec<_> = fs::read_dir(e.home.join("backups/pre-migration")).unwrap().flatten().map(|x| x.path()).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!((versions(&copies[0]), versions(&e.home.join("men.db"))), (now - 1, now));
+    e.men(&r, &["drain"]);
+    let n: i64 = e.db().query_row("SELECT COUNT(*) FROM events WHERE kind='user_prompt' AND summary LIKE 'zahtev p_ tokom%' AND project_id IS NOT NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 2);
+}
+
+/// The resident process took the event and then died or got stuck: the hook keeps it by itself.
+#[test]
+fn a_stuck_resident_process_loses_nothing() {
+    let e = Env::new("stuck");
+    let r = e.base.join("r");
+    git_repo(&r, &[("a.txt", "a\n")]);
+    e.men(&r, &["init"]);
+    let sock = e.home.join("locks/hook.sock");
+    let _ = fs::remove_file(&sock);
+    let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        let held: Vec<_> = l.incoming().take(1).collect(); // takes the event, never answers
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        drop(held);
+    });
+    let p = json!({"session_id": "s1", "hook_event_name": "PostToolUse", "cwd": r, "tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "echo preuzeto"}, "tool_response": {"stdout": "preuzeto pa zaboravljeno", "stderr": ""}}).to_string();
+    // (any test switch in the environment makes a hook skip the resident process, so: none)
+    let t0 = std::time::Instant::now();
+    let mut c = Command::new(BIN).args(["hook", "PostToolUse"]).env("HOME", e.base.join("user-home")).env("MEN_HOME", &e.home).env("MEN_VAULT_KEYSTORE", "file").env_remove("MEN_TEST_TMP").env_remove("MEN_IN_HOOK").env_remove("CLAUDE_PROJECT_DIR").env_remove("MEN_SESSION_ID").current_dir(&r).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(&mut c.stdin.take().unwrap(), p.as_bytes()).unwrap();
+    let o = c.wait_with_output().unwrap();
+    let s = t0.elapsed().as_secs_f64();
+    assert!(o.status.success() && o.stdout.is_empty() && (4.0..9.0).contains(&s), "{s} s {}", String::from_utf8_lossy(&o.stdout));
+    let n = || -> i64 { e.db().query_row("SELECT COUNT(*) FROM events WHERE kind='tool_ok' AND instr(summary,'pa zaboravljeno')", [], |r| r.get(0)).unwrap() };
+    assert_eq!(n(), 0);
+    e.men(&r, &["drain"]);
+    assert_eq!(n(), 1);
+}

@@ -66,7 +66,10 @@ calls, failed tests and corrections, with a 95 % interval over sessions. `men fe
 ## A slow or busy disk
 
 Hooks have a limit of their own: when the store does not answer in time, the event is written to a spool on the internal
-disk (`~/.config/men/spool/<store>`) and the next drain moves it into the store; the session is not held up. While `men ui`
+disk (`~/.config/men/spool/<store>`) and the next drain moves it into the store; the session is not held up. What is
+written is all the hook was told, with secrets taken out by the rules (they do not reach the vault this way, because it is
+on the disk that does not answer); it becomes the usual event when the store is back, once, also if the hook or the
+resident process managed to record it after all. While `men ui`
 runs, hooks are answered by that process, which keeps the database and the vectors open; the durable write is the same, and
 without it hooks do the work themselves. `men compact` merges repeated file records and rebuilds the database file (safe to
 interrupt; needs free space for a second copy).
@@ -102,6 +105,18 @@ A manual `men backup <dir>` keeps the newest 3 database copies in that directory
 
 Before every schema migration MEN copies the database to `<store>/backups/pre-migration/men-v<old>-to-v<new>-<ms>.db`
 (the newest 3 are kept; `MEN_NO_PREMIGRATION_COPY=1` turns it off, e.g. for tests).
+Hooks never upgrade a store: until another process has done it (they start one in the background) their events wait in the
+spool. One process upgrades, the others wait for it.
+
+**Going back to the previous version.** The write-ahead log belongs to the database file next to it, so never copy an old
+`men.db` over a new one:
+
+1. Run `men drain` with the new version, so nothing waits in a spool.
+2. Close the sessions and stop every process that uses the store (the web UI, `men mcp`); `lsof $MEN_HOME/men.db` prints nothing.
+3. Move `men.db`, `men.db-wal` and `men.db-shm` **together** into another folder.
+4. Copy `backups/pre-migration/men-v<old>-….db` to `men.db` and install the previous binary.
+
+What was recorded after the upgrade stays in the files set aside in step 3.
 
 Restore works only into an **empty** installation and verifies the hash of every object. A damaged object in the source is not copied (it is reported).
 

@@ -55,16 +55,15 @@ thread_local! {
     static LOCAL: std::cell::RefCell<Option<Local>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Run `f` with a vault context private to this thread.
+/// Run `f` with a vault context of its own (none at first); the one before it comes back after.
 pub fn isolated<T>(f: impl FnOnce() -> T) -> T {
-    struct Reset;
+    struct Reset(Option<Local>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            LOCAL.with(|l| *l.borrow_mut() = None);
+            LOCAL.with(|l| *l.borrow_mut() = self.0.take());
         }
     }
-    LOCAL.with(|l| *l.borrow_mut() = Some(Local { ctx: None, known: vec![] }));
-    let _r = Reset;
+    let _r = Reset(LOCAL.with(|l| l.borrow_mut().replace(Local { ctx: None, known: vec![] })));
     f()
 }
 

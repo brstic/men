@@ -114,6 +114,9 @@ fn save(st: &mut Store, r: &Rec, qs: &[String]) -> Result<()> {
     if r.kind == "memory" && !tx.query_row("SELECT EXISTS(SELECT 1 FROM memories WHERE id=? AND tombstoned=0)", [&r.rf], |x| x.get::<_, bool>(0))? {
         return Ok(());
     }
+    if r.kind == "file" && !tx.query_row("SELECT EXISTS(SELECT 1 FROM current_files WHERE object=?)", [&r.src], |x| x.get::<_, bool>(0))? {
+        return Ok(());
+    }
     tx.execute("DELETE FROM asked WHERE ref=?", [&r.rf])?;
     tx.execute("INSERT INTO asked(ref,project,kind,qs,src,created_ms) VALUES(?,?,?,?,?,?)", params![r.rf, r.project, r.kind, text, r.src, now_ms()])?;
     tx.execute("DELETE FROM vectors WHERE ref=?", [&r.rf])?; // encoded again, with the questions

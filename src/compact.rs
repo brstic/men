@@ -67,7 +67,8 @@ pub fn run(st: &mut Store) -> Result<Value> {
         let _ = st.conn.execute(&format!("INSERT INTO {t}({t}) VALUES('optimize')"), []);
     }
     step("indexes merged");
-    st.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA analysis_limit=1000; ANALYZE;")?;
+    // (the copy VACUUM makes goes to a temporary file, not into memory)
+    st.conn.execute_batch("PRAGMA temp_store=FILE; PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA temp_store=MEMORY; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA analysis_limit=1000; ANALYZE;")?;
     step("file rewritten");
     let ok: String = st.conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     Ok(json!({"bytes_before": before, "bytes_after": size(st), "repeated_rows_removed": rows, "check": ok}))

@@ -272,6 +272,17 @@ impl Spool {
 
 /// Replay all spool files not locked by a live writer. Idempotent.
 pub fn replay_spool(st: &mut Store) -> Result<(usize, usize)> {
+    if !st.group {
+        return replay_files(st);
+    }
+    // a spool file is deleted right after the commit, so that commit must be on the disk by itself
+    st.conn.pragma_update(None, "synchronous", "FULL")?;
+    let r = replay_files(st);
+    st.conn.pragma_update(None, "synchronous", "NORMAL")?;
+    r
+}
+
+fn replay_files(st: &mut Store) -> Result<(usize, usize)> {
     let mut files: Vec<PathBuf> = spool_dirs(&st.home)
         .into_iter()
         .filter_map(|d| fs::read_dir(d).ok())
@@ -289,14 +300,24 @@ pub fn replay_spool(st: &mut Store) -> Result<(usize, usize)> {
             let _ = fs::remove_file(&lockp);
             continue;
         };
-        let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut evs = vec![];
         for line in data.split_inclusive('\n') {
             if !line.ends_with('\n') {
                 break; // partial line from a crashed writer: never ACKed, ignore
             }
             let Ok(mut ev) = serde_json::from_str::<NewEvent>(line.trim_end()) else { continue };
+            if ev.kind == "hook_unresolved" && ev.payload.get("input").is_some() {
+                match crate::hooks::from_late(st, &ev)? {
+                    Some(e) => ev = e,
+                    None => continue, // not a project MEN records
+                }
+            }
             ev.source = format!("{}+spool", ev.source.trim_end_matches("+spool"));
-            let a = append_tx(&tx, &mut ev)?;
+            evs.push(ev);
+        }
+        let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for ev in &mut evs {
+            let a = append_tx(&tx, ev)?;
             if a.duplicate { dups += 1 } else { applied += 1 }
         }
         crash_point("replay_before_commit");
@@ -387,17 +408,10 @@ pub fn intend(ev: &NewEvent) {
     *IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(ev));
 }
 
-/// What a hook that ran out of time still has to save (hooks.rs, watchdog).
-pub fn unsaved(event: &str, inp: &Value, raw: &str) -> Option<NewEvent> {
-    match IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        Some(e) => e,
-        None => {
-            let mut ev = NewEvent::new("hook_unresolved", &format!("hook:{event}"), "system", format!("raw:{}", crate::util::sha256_hex(raw.as_bytes())));
-            ev.payload = serde_json::json!({"cwd": inp["cwd"], "event": event, "session_id": inp["session_id"]});
-            ev.sanitized = true; // nothing but the folder and two ids: no reason to open the vault
-            Some(ev)
-        }
-    }
+/// For the watchdog of a hook that ran out of time (hooks.rs): the event it was writing; Some(None): it
+/// is safe already; None: the hook did not get as far as making one.
+pub fn unsaved() -> Option<Option<NewEvent>> {
+    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn append_or_spool_inner(home: &Path, st: Option<&mut Store>, ev: &mut NewEvent) -> Durability {

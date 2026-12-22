@@ -71,15 +71,11 @@ fn special_env() -> bool {
 }
 
 /// Client side. `None`: do it yourself.
-pub fn ask(home: &Path, event: &str, global: bool, agent: &str, project_dir: Option<&str>, raw: &str) -> Option<(String, i32)> {
+pub fn ask(home: &Path, event: &str, global: bool, agent: &str, project_dir: Option<&str>, raw: &str, started: i64) -> Option<(String, i32)> {
     if special_env() {
         return None;
     }
-    let r = request(home, event, global, agent, project_dir, raw);
-    if !matches!(r, Ok(Some(_))) {
-        HANDED.store(false, std::sync::atomic::Ordering::SeqCst); // it did not take it: our work again
-    }
-    match r {
+    match request(home, event, global, agent, project_dir, raw, started) {
         Ok(r) => r,
         Err(e) => {
             if std::env::var("MEN_TIMING").is_ok() {
@@ -90,22 +86,14 @@ pub fn ask(home: &Path, event: &str, global: bool, agent: &str, project_dir: Opt
     }
 }
 
-static HANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The resident process has this event and has not declined it.
-pub fn handed_over() -> bool {
-    HANDED.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-fn request(home: &Path, event: &str, global: bool, agent: &str, project_dir: Option<&str>, raw: &str) -> std::io::Result<Option<(String, i32)>> {
+fn request(home: &Path, event: &str, global: bool, agent: &str, project_dir: Option<&str>, raw: &str, started: i64) -> std::io::Result<Option<(String, i32)>> {
     let mut s = UnixStream::connect(sock_path(home))?;
     s.set_write_timeout(Some(Duration::from_millis(500)))?;
     // normally milliseconds; a disk busy with something else can hold a flush for seconds, and doing the
     // same work here would only add to its queue
     s.set_read_timeout(Some(Duration::from_secs(if event == "SessionStart" { 12 } else { 7 })))?;
-    let req = json!({"build": build_id(), "event": event, "global": global, "agent": agent, "project_dir": project_dir, "raw": raw});
+    let req = json!({"build": build_id(), "event": event, "global": global, "agent": agent, "project_dir": project_dir, "raw": raw, "started": started});
     send(&mut s, req.to_string().as_bytes())?;
-    HANDED.store(true, std::sync::atomic::Ordering::SeqCst);
     let v: Value = serde_json::from_slice(&receive(&mut s)?)?;
     if v["declined"].as_bool().unwrap_or(false) {
         return Ok(None);
@@ -213,7 +201,7 @@ fn answer(home: &Path, pool: &Mutex<Vec<Store>>, req: &Value) -> Value {
     crate::util::mark("resident: begin");
     let mut st = pool.lock().unwrap().pop();
     if st.is_none() {
-        st = match Store::open_at(home, 150) {
+        st = match Store::open_for_hook(home, 150) {
             Ok(s) => Some(s),
             Err(e) => return declined(&format!("store: {e:#}")),
         };
@@ -223,13 +211,14 @@ fn answer(home: &Path, pool: &Mutex<Vec<Store>>, req: &Value) -> Value {
             let _ = s.conn.execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA mmap_size=2147483648;");
         }
     }
+    let started = req["started"].as_i64().unwrap_or_else(crate::util::now_ms);
     let ev = req["event"].as_str().unwrap_or("").to_string();
     let pd = req["project_dir"].as_str().map(PathBuf::from);
     let agent = req["agent"].as_str().unwrap_or("claude").to_string();
     let global = req["global"].as_bool().unwrap_or(false);
     ANSWERING.with(|a| a.set(true)); // the thread serves one hook and ends
     let before = st.as_ref().map(|s| s.conn.total_changes()).unwrap_or(0);
-    let r = crate::vault::isolated(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::hooks::handle(home, &mut st, &ev, global, &agent, pd, raw))));
+    let r = crate::vault::isolated(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::hooks::handle(home, &mut st, &ev, global, &agent, pd, raw, started))));
     match r {
         Ok((out, code)) => {
             let work = t0.elapsed().as_millis();

@@ -82,6 +82,16 @@ impl Store {
     /// Open (and migrate) the store. `busy_ms` bounds how long a writer waits for the lock;
     /// hooks use a short value and fall back to the spool.
     pub fn open_at(home: &Path, busy_ms: u64) -> Result<Store> {
+        Store::open_with(home, busy_ms, true)
+    }
+
+    /// For hooks: they have seconds, and an upgrade copies the whole database first. Until something else
+    /// has upgraded the store (they start it in the background) their events wait in the spool.
+    pub fn open_for_hook(home: &Path, busy_ms: u64) -> Result<Store> {
+        Store::open_with(home, busy_ms, false)
+    }
+
+    fn open_with(home: &Path, busy_ms: u64, upgrade: bool) -> Result<Store> {
         for d in ["", "spool", "objects", "locks", "tmp"] {
             fs::create_dir_all(home.join(d)).with_context(|| format!("create {}", home.join(d).display()))?;
         }
@@ -114,7 +124,7 @@ impl Store {
         // WAL) and in the resident UI/maintenance processes.
         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         let mut st = Store { home: home.to_path_buf(), conn, group: false };
-        st.migrate()?;
+        st.migrate(upgrade)?;
         Ok(st)
     }
 
@@ -156,7 +166,7 @@ impl Store {
         Ok(self.meta_get("installation_id")?.unwrap_or(id))
     }
 
-    fn migrate(&mut self) -> Result<()> {
+    fn migrate(&mut self, upgrade: bool) -> Result<()> {
         // Read-only fast path: no DDL (and therefore no write lock) when the schema is current.
         let exists: bool = self.conn.query_row("SELECT COUNT(*)>0 FROM sqlite_master WHERE type='table' AND name='schema_migrations'", [], |r| r.get(0))?;
         if exists {
@@ -164,22 +174,39 @@ impl Store {
             if cur == SCHEMA_VERSION {
                 return Ok(());
             }
+            if cur > 0 && cur < SCHEMA_VERSION && !upgrade {
+                bail!("{NEEDS_UPGRADE} (v{cur} → v{SCHEMA_VERSION})");
+            }
         }
+        // one process upgrades, the others wait for it and look again
+        let _one = FileLock::lock(&self.locks_dir().join("upgrade.lock"), true)?;
         self.conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);")?;
         let cur: i64 = self.conn.query_row("SELECT COALESCE(MAX(version),0) FROM schema_migrations", [], |r| r.get(0))?;
         if cur > SCHEMA_VERSION {
             bail!("database has schema v{cur}, this men supports up to v{SCHEMA_VERSION}; upgrade men");
+        }
+        if cur == SCHEMA_VERSION {
+            return Ok(());
         }
         // An existing store gets a full copy of its database before any schema change (F0).
         if cur > 0 && std::env::var("MEN_NO_PREMIGRATION_COPY").is_err() {
             let dir = self.home.join("backups").join("pre-migration");
             let _ = std::fs::create_dir_all(&dir);
             let dest = dir.join(format!("men-v{cur}-to-v{SCHEMA_VERSION}-{}.db", crate::util::now_ms()));
+            // an interrupted copy never looks like a finished one
+            let part = dest.with_extension("partial");
+            for p in std::fs::read_dir(&dir)?.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "partial").unwrap_or(false)) {
+                let _ = std::fs::remove_file(p);
+            }
             let copy = || -> Result<()> {
-                let mut dst = Connection::open(&dest)?;
+                let mut dst = Connection::open(&part)?;
                 let b = rusqlite::backup::Backup::new(&self.conn, &mut dst)?;
                 b.run_to_completion(1024, std::time::Duration::from_millis(0), None)?;
-                Ok(())
+                drop(b);
+                drop(dst);
+                std::fs::File::open(&part)?.sync_all()?;
+                std::fs::rename(&part, &dest)?;
+                fsync_dir(&dir)
             };
             copy().with_context(|| format!("copy of the database before migrating v{cur} → v{SCHEMA_VERSION} ({})", dest.display()))?;
             // keep the three most recent copies
@@ -200,6 +227,9 @@ impl Store {
         Ok(())
     }
 }
+
+/// Start of the error a hook gets from a store of an earlier version.
+pub const NEEDS_UPGRADE: &str = "the store is waiting for its upgrade";
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (
