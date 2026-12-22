@@ -360,6 +360,9 @@ pub fn call_tool(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Value> {
                     valid_from_ms: s(args, "valid_from").and_then(|w| crate::util::parse_iso(&w)),
                 },
             )?;
+            if crate::near::exists(&st.home) {
+                let _ = crate::near::mirror(&st, &id);
+            }
             let mut v = serde_json::to_value(&r)?;
             if s(args, "key").is_none() && r.version == 1 && r.durability == "committed" {
                 let near = knowledge::similar_in_force(&st, &id, &r.id, &s(args, "text").unwrap_or_default());

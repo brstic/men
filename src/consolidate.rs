@@ -458,6 +458,9 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
         }
         ents += 1;
     }
+    if crate::near::exists(&st.home) {
+        let _ = crate::near::mirror(st, &id);
+    }
     Ok(json!({"memories": added + updated, "added": added, "updated": updated, "duplicates": dup, "entities": ents, "ids": new_ids, "rejected": rejected}))
 }
 

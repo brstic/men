@@ -61,7 +61,7 @@ pub struct Rec {
 }
 
 fn dir(home: &Path) -> PathBuf {
-    home.join("judge")
+    crate::near::base(home)
 }
 
 fn session_dir(home: &Path, sid: &str) -> PathBuf {
@@ -121,19 +121,32 @@ pub fn list(st: &Store, project: &str, past: bool) -> Result<(Vec<PathBuf>, Vec<
     std::fs::create_dir_all(dir(&st.home))?;
     let base = dir(&st.home).join(format!("{project}{}", if past { "-past" } else { "" }));
     let idx = base.with_extension("json");
-    let parts = |n: usize| -> Vec<PathBuf> { (0..n.div_ceil(PART).max(1)).map(|k| base.with_extension(format!("{k}.txt"))).collect() };
-    let old: Vec<String> = std::fs::read(&idx).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()).filter(|o| parts(o.len()).iter().all(|p| p.exists())).unwrap_or_default();
+    // the files of a list carry its mark: whoever still holds an older list reads the text its numbers belong to
+    let parts = |ids: &[String]| -> Vec<PathBuf> {
+        let mark = &crate::util::sha256_hex(ids.join("\n").as_bytes())[..10];
+        (0..ids.len().div_ceil(PART).max(1)).map(|k| base.with_extension(format!("{mark}.{k}.txt"))).collect()
+    };
+    let old: Vec<String> = std::fs::read(&idx).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()).filter(|o| parts(o).iter().all(|p| p.exists())).unwrap_or_default();
     let have: HashSet<&str> = now.iter().map(|r| r.id.as_str()).collect();
     let known: HashSet<&str> = old.iter().map(|s| s.as_str()).collect();
     let gone: Vec<usize> = old.iter().enumerate().filter(|(_, i)| !have.contains(i.as_str())).map(|(n, _)| n + 1).collect();
     let fresh = now.iter().filter(|r| !known.contains(r.id.as_str())).count();
     if old.is_empty() || gone.len() + fresh > MAX_NEWS {
-        let files = parts(now.len());
+        let ids: Vec<String> = now.iter().map(|r| r.id.clone()).collect();
+        let files = parts(&ids);
         for (k, f) in files.iter().enumerate() {
             let body: String = now.iter().enumerate().skip(k * PART).take(PART).map(|(i, r)| format!("{}. {}\n", i + 1, r.line)).collect();
             write(f, format!("{SYSTEM}{}", crate::policy::redact(&body, "judge").0).as_bytes())?;
         }
-        write(&idx, serde_json::to_string(&now.iter().map(|r| &r.id).collect::<Vec<_>>())?.as_bytes())?;
+        write(&idx, serde_json::to_string(&ids)?.as_bytes())?;
+        // lists nobody has used for an hour
+        for f in std::fs::read_dir(dir(&st.home))?.flatten() {
+            let n = f.file_name().to_string_lossy().into_owned();
+            let old = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 3600);
+            if old && n.starts_with(project) && n.ends_with(".txt") && !files.contains(&f.path()) {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
         return Ok((files, now, String::new()));
     }
     // numbers of the written list first, then the new ones
@@ -152,7 +165,7 @@ pub fn list(st: &Store, project: &str, past: bool) -> Result<(Vec<PathBuf>, Vec<
             out.push(Rec { id: r.id.clone(), key: r.key.clone(), line: String::new(), born: r.born, ended: r.ended });
         }
     }
-    Ok((parts(old.len()), out, note))
+    Ok((parts(&old), out, note))
 }
 
 pub fn write(p: &Path, b: &[u8]) -> Result<()> {
@@ -338,21 +351,21 @@ pub fn choose(st: &Store, id: &Ident, q: &Ask) -> Result<Vec<String>> {
 
 /// Records in force that a command goes against, each with the reason.
 pub fn against(st: &Store, id: &Ident, q: &Ask) -> Result<Vec<(String, String)>> {
-    let r = consult(st, id, &about_action(q.prompt, &remotes(id, q.prompt)), &q.before, q.prompt, ASK_ACTION, q.at)?;
+    let r = consult(st, id, &about_action(q.prompt, &remotes(&id.loc.root, q.prompt)), &q.before, q.prompt, ASK_ACTION, q.at)?;
     Ok(r.against(q.at))
 }
 
 /// Where "origin" and the like really lead, in the folders a push is run in.
-fn remotes(id: &Ident, cmd: &str) -> String {
+fn remotes(root: &Path, cmd: &str) -> String {
     if !cmd.contains("push") {
         return String::new();
     }
     static D: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let d = D.get_or_init(|| regex::Regex::new(r#"(?:\bcd|-C)\s+["']?([^\s"';&|]+)"#).unwrap());
-    let mut dirs = vec![id.loc.root.clone()];
+    let mut dirs = vec![root.to_path_buf()];
     for c in d.captures_iter(cmd).take(4) {
         let p = c[1].replacen("~", &std::env::var("HOME").unwrap_or_default(), 1).replace("$HOME", &std::env::var("HOME").unwrap_or_default());
-        let p = id.loc.root.join(p);
+        let p = root.join(p);
         if p.is_dir() && !dirs.contains(&p) {
             dirs.push(p);
         }
@@ -444,11 +457,12 @@ fn safe(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(80).collect()
 }
 
-fn open_job(st: &Store, id: &Ident, sid: &str, name: &str, mut v: Value) -> bool {
-    let d = session_dir(&st.home, sid);
+pub fn open_job(home: &Path, cwd: &Path, sid: &str, name: &str, mut v: Value) -> bool {
+    let d = session_dir(home, sid);
     let job = d.join(format!("{}.job", safe(name)));
     v["session"] = json!(sid);
-    v["cwd"] = json!(id.loc.root);
+    v["cwd"] = json!(cwd);
+    v["home"] = json!(home);
     v["at"] = json!(now_ms());
     if std::fs::create_dir_all(&d).is_err() || write(&job, v.to_string().as_bytes()).is_err() {
         return false;
@@ -457,9 +471,17 @@ fn open_job(st: &Store, id: &Ident, sid: &str, name: &str, mut v: Value) -> bool
     true
 }
 
+/// A question of this kind is on its way or answered.
+fn asked(home: &Path, sid: &str, prefix: &str) -> bool {
+    std::fs::read_dir(session_dir(home, sid)).into_iter().flatten().flatten().any(|f| {
+        f.file_name().to_string_lossy().starts_with(prefix) && f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a < GIVE_UP)
+    })
+}
+
 /// Called by the prompt hook once the prompt is on the disk. True: an answer will come.
 pub fn start(st: &Store, id: &Ident, sid: &str, event: &str, prompt: &str) -> bool {
-    available(st, id, sid) && open_job(st, id, sid, event, json!({"kind": "prompt", "event": event, "prompt": prompt}))
+    // asked already, from the copy near (near.rs)
+    asked(&st.home, sid, "pr-") || available(st, id, sid) && open_job(&st.home, &id.loc.root, sid, event, json!({"kind": "prompt", "event": event, "prompt": prompt}))
 }
 
 /// Before a command whose effect leaves this computer. The same command goes through the second time.
@@ -467,11 +489,14 @@ pub fn start_action(st: &Store, id: &Ident, sid: &str, tool_use: &str, cmd: &str
     if !outward(cmd) || !available(st, id, sid) || std::env::var("MEN_JUDGE_WAIT_MS").is_ok_and(|v| v == "0") {
         return false;
     }
+    if asked(&st.home, sid, &format!("act-{}.", safe(tool_use))) || crate::near::was_objected(&st.home, sid, cmd) {
+        return false;
+    }
     let item = format!("act:{}", &crate::util::sha256_hex(one_line(cmd, 4000).as_bytes())[..16]);
     if st.conn.query_row("SELECT 1 FROM delivered WHERE session_id=? AND item=?", params![sid, item], |_| Ok(())).is_ok() {
         return false; // already objected to once: the agent decided to go on
     }
-    open_job(st, id, sid, &format!("act-{tool_use}"), json!({"kind": "action", "item": item, "prompt": crate::policy::redact(cmd, "command").0}))
+    open_job(&st.home, &id.loc.root, sid, &format!("act-{tool_use}"), json!({"kind": "action", "item": item, "prompt": crate::policy::redact(cmd, "command").0}))
 }
 
 /// After a change of files: changes are gathered and looked at together, never while the hook waits.
@@ -500,7 +525,7 @@ pub fn changed(st: &Store, id: &Ident, sid: &str, tool_use: &str, what: &str, te
     let all = std::fs::read(&mine).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let _ = std::fs::remove_file(&mine);
     let _ = std::fs::write(&stamp, b"");
-    open_job(st, id, sid, &format!("chg-{tool_use}"), json!({"kind": "change", "prompt": trunc(&all, 9000)}));
+    open_job(&st.home, &id.loc.root, sid, &format!("chg-{tool_use}"), json!({"kind": "change", "prompt": trunc(&all, 9000)}));
 }
 
 /// What a tool call changed, as text: an edit's own content, or a command that writes files.
@@ -525,15 +550,97 @@ pub fn change_text(tool: &str, input: &Value) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
+pub const AGAINST_COMMAND: &str = "this command seems to go against what was decided here";
+
+/// How long an answer waits for the store to add what only it knows (whether the record still fits the
+/// code) and to note what was shown; after that the copy's own text goes out.
+const STORE_MS: u64 = 700;
+
+/// The question asked from the copy near: nothing here waits for the store's disk before the answer is out.
+fn run_near(c: crate::near::Copy, job: &Path, v: &Value) -> Result<bool> {
+    let (sid, prompt, action) = (v["session"].as_str().unwrap_or("").to_string(), v["prompt"].as_str().unwrap_or("").to_string(), v["kind"] == "action");
+    let (home, cwd) = (PathBuf::from(v["home"].as_str().unwrap_or("")), PathBuf::from(v["cwd"].as_str().unwrap_or("")));
+    let asked = if action { c.ask(&about_action(&prompt, &remotes(&cwd, &prompt)), ASK_ACTION) } else { c.ask(&about_prompt(&prompt), ASK_PROMPT) };
+    if !action {
+        crate::near::heard(&home, &sid, &prompt);
+    }
+    let r = match asked {
+        Ok(r) => r,
+        Err(e) => {
+            if let Ok(st) = Store::open(5000) {
+                let _ = st.meta_set("judge_error", &format!("{} {}", crate::util::now_iso(), one_line(&format!("{e:#}"), 200)));
+            }
+            return Ok(false); // search answers instead
+        }
+    };
+    let mut ids: Vec<String> = vec![];
+    for i in r["needed"].as_array().into_iter().flatten().filter_map(|n| c.id(n)) {
+        if !ids.contains(&i) {
+            ids.push(i);
+        }
+    }
+    ids.truncate(MAX_PICKS);
+    let why: Vec<(String, String)> = r["against"].as_array().into_iter().flatten().filter_map(|x| Some((c.id(&x["n"])?, one_line(x["why"].as_str()?, 300)))).take(3).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let store = {
+        let (sid, prompt, ids, why, cwd) = (sid.clone(), prompt.clone(), ids.clone(), why.clone(), cwd.clone());
+        std::thread::spawn(move || {
+            let r = (|| -> Result<String> {
+                let mut st = Store::open(20_000)?;
+                st.group_commits()?; // nothing here is worth waiting for the disk
+                let id = crate::ident::resolve(&st, &cwd)?.context("not a MEN project")?;
+                let t = if action { object(&mut st, &id, &sid, &why, AGAINST_COMMAND)? } else { deliver(&mut st, &id, &sid, &prompt, &ids, "for this request")? };
+                let _ = tx.send(t.clone());
+                let _ = st.meta_set("judge_calls", &format!("{} {}", today(), calls_today(&st) + 1));
+                let _ = st.meta_set("judge_ok", &crate::util::now_iso());
+                let _ = crate::near::mirror(&st, &id);
+                Ok(t)
+            })();
+            r.map(|_| ())
+        })
+    };
+    let text = match rx.recv_timeout(Duration::from_millis(STORE_MS)) {
+        Ok(t) => t,
+        Err(_) if action => c.object(&why),
+        Err(_) => c.deliver(&prompt, &ids),
+    };
+    let stop = action && !text.is_empty();
+    if stop {
+        if let Some(m) = v["mark"].as_str() {
+            let _ = write(Path::new(m), b"");
+        }
+    }
+    write(&job.with_extension("done"), json!({"at": v["at"], "text": text, "stop": stop}).to_string().as_bytes())?;
+    std::fs::remove_file(job)?;
+    if !action {
+        c.shown(&ids);
+    }
+    let _ = store.join();
+    Ok(true)
+}
+
 /// The separate process: asks, writes the finished text beside the job and removes the job.
 pub fn run_job(job: &Path) -> Result<()> {
     let v: Value = serde_json::from_slice(&std::fs::read(job)?)?;
     let (sid, prompt, kind) = (v["session"].as_str().unwrap_or(""), v["prompt"].as_str().unwrap_or(""), v["kind"].as_str().unwrap_or("prompt"));
     let mut stop = false;
+    let mut by_search = false;
+    if v["near"] == true {
+        if let Some(c) = crate::near::open(Path::new(v["home"].as_str().unwrap_or("")), Path::new(v["cwd"].as_str().unwrap_or("")), sid) {
+            if run_near(c, job, &v)? {
+                return Ok(());
+            }
+            by_search = true;
+        }
+    }
     let r = (|| -> Result<String> {
         let mut st = Store::open(5000)?;
+        st.group_commits()?;
         let id = crate::ident::resolve(&st, Path::new(v["cwd"].as_str().unwrap_or("")))?.context("not a MEN project")?;
         let seq: i64 = st.conn.query_row("SELECT seq FROM events WHERE id=?", [v["event"].as_str().unwrap_or("")], |r| r.get(0)).unwrap_or(i64::MAX);
+        if by_search {
+            return if kind == "prompt" { crate::hooks::delta(&mut st, &id, sid, prompt, false, crate::hooks::Part::Records) } else { Ok(String::new()) };
+        }
         let _ = st.meta_set("judge_calls", &format!("{} {}", today(), calls_today(&st) + 1));
         let before = said_before(&st, sid, seq);
         let failed = |st: &Store, e: &anyhow::Error| {
@@ -542,7 +649,7 @@ pub fn run_job(job: &Path) -> Result<()> {
         let text = match kind {
             "action" => match against(&st, &id, &Ask { prompt, before, at: None }) {
                 Ok(a) => {
-                    let t = object(&mut st, &id, sid, &a, "this command seems to go against what was decided here")?;
+                    let t = object(&mut st, &id, sid, &a, AGAINST_COMMAND)?;
                     stop = !t.is_empty();
                     if stop {
                         mark(&mut st, sid, &[(v["item"].as_str().unwrap_or("act:").to_string(), "1".into())])?;
@@ -572,11 +679,8 @@ pub fn run_job(job: &Path) -> Result<()> {
     if let Ok(st) = Store::open(2000) {
         if let Ok(Some(id)) = crate::ident::resolve(&st, Path::new(v["cwd"].as_str().unwrap_or(""))) {
             let _ = crate::near::mirror(&st, &id);
-            if kind == "prompt" {
-                let mut last = vec![prompt.to_string()];
-                last.extend(said_before(&st, sid, i64::MAX));
-                last.dedup();
-                crate::near::said(&st.home, sid, &last);
+            if kind == "prompt" && v["near"] != true {
+                crate::near::heard(&st.home, sid, prompt);
             }
         }
     }
@@ -658,20 +762,29 @@ fn deliver(st: &mut Store, id: &Ident, sid: &str, prompt: &str, picks: &[String]
 
 /// Hook side: finished answers of this session; a prompt first waits for the one it asked for.
 pub fn collect(home: &Path, sid: &str, started: i64, wait: bool) -> String {
-    gather(home, sid, started, wait, "").0
+    gather(home, sid, started, if wait { WAIT_MS } else { 0 }, "").0
 }
 
 /// Before a command: the objection to exactly this one, if it came in time (else it follows with the result).
 pub fn objection(home: &Path, sid: &str, started: i64, tool_use: &str) -> Option<String> {
+    objection_within(home, sid, started, tool_use, WAIT_MS - 1000) // a command's hook has 10 s, a prompt's 15
+}
+
+/// The watchdog's way: the store does not answer, so there is nothing else to wait for.
+pub fn collect_within(home: &Path, sid: &str, started: i64, limit: i64) -> String {
+    gather(home, sid, started, limit, "").0
+}
+
+pub fn objection_within(home: &Path, sid: &str, started: i64, tool_use: &str, limit: i64) -> Option<String> {
     let name = format!("act-{}", safe(tool_use));
     if !session_dir(home, sid).join(format!("{name}.job")).exists() && !session_dir(home, sid).join(format!("{name}.done")).exists() {
         return None;
     }
-    let (text, stop) = gather(home, sid, started, true, &name);
+    let (text, stop) = gather(home, sid, started, limit, &name);
     (stop && !text.is_empty()).then_some(text)
 }
 
-fn gather(home: &Path, sid: &str, started: i64, wait: bool, only: &str) -> (String, bool) {
+fn gather(home: &Path, sid: &str, started: i64, wait_ms: i64, only: &str) -> (String, bool) {
     let d = session_dir(home, sid);
     if !d.is_dir() {
         return (String::new(), false);
@@ -681,11 +794,11 @@ fn gather(home: &Path, sid: &str, started: i64, wait: bool, only: &str) -> (Stri
         v.sort();
         v
     };
-    let limit = std::env::var("MEN_JUDGE_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(if only.is_empty() { WAIT_MS } else { WAIT_MS - 1000 }); // a command's hook has 10 s, a prompt's 15
+    let limit = std::env::var("MEN_JUDGE_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(wait_ms);
     // a job left by a process that died is not waited for
     // (and a prompt waits for its own answer, not for the check of a change)
     let open = || has("job").iter().filter(|p| !only.is_empty() || !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("chg-"))).any(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_none_or(|a| a < GIVE_UP + Duration::from_secs(10)));
-    while wait && now_ms() - started < limit && open() {
+    while wait_ms > 0 && now_ms() - started < limit && open() {
         std::thread::sleep(Duration::from_millis(30));
     }
     let (mut out, mut stop) = (String::new(), false);

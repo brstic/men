@@ -560,7 +560,7 @@ fn a_model_names_the_records_that_matter() {
     assert!(c.contains("never globally"), "{c}");
     let n: i64 = e.db().query_row("SELECT COUNT(*) FROM events WHERE kind='user_prompt'", [], |x| x.get(0)).unwrap();
     assert_eq!(n, 5);
-    let left = fs::read_dir(e.home.join("judge/s1")).map(|d| d.count()).unwrap_or(0);
+    let left = std::process::Command::new("find").arg(&e.base).args(["-path", "*/near/*/s1/*"]).output().unwrap().stdout.len();
     assert_eq!(left, 0, "nothing is left behind");
 }
 

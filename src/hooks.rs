@@ -339,13 +339,17 @@ fn watchdog(event: &str, agent: &str, home: PathBuf, raw: String, started: i64) 
             let sid = json_str(&inp, "session_id").unwrap_or_default();
             let mut out = json!({});
             if agent == "claude" {
-                if event == "UserPromptSubmit" {
-                    // Claude Code waits 15 s for this hook and 10 s for the next one
-                    if let Some(t) = json_str(&inp, "prompt").filter(|p| !crate::util::is_synthetic_prompt(p)).and_then(|p| crate::near::prompt(&home, &cwd, &sid, &p, started + 13_000)) {
+                // Claude Code waits 15 s for a prompt's hook and 10 s for the others
+                let near = crate::near::exists(&home) && !sid.is_empty();
+                if event == "PreToolUse" {
+                    if let Some(t) = near.then(|| crate::judge::objection_within(&home, &sid, started, &json_str(&inp, "tool_use_id").unwrap_or_default(), 8_500)).flatten() {
+                        out["hookSpecificOutput"] = json!({"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": format!("{t}{RUN_AGAIN}")});
+                    }
+                } else if near && matches!(event.as_str(), "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure") {
+                    let t = crate::judge::collect_within(&home, &sid, started, if event == "UserPromptSubmit" { 13_000 } else { 0 });
+                    if !t.is_empty() {
                         out["hookSpecificOutput"] = json!({"hookEventName": event, "additionalContext": t});
                     }
-                } else if let Some(t) = inp["tool_input"]["command"].as_str().filter(|_| event == "PreToolUse").and_then(|c| crate::near::action(&home, &cwd, &sid, c, started + 8_500)) {
-                    out["hookSpecificOutput"] = json!({"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": format!("{t}{RUN_AGAIN}")});
                 }
             }
             if let Some(m) = msg {
@@ -389,6 +393,15 @@ fn run_inner(event: &str, global: bool, agent: &str) -> (String, i32) {
     let _ = std::io::stdin().take(8 * 1024 * 1024).read_to_string(&mut raw);
     let home = store::home();
     let started = now_ms();
+    if agent == "claude" && matches!(event, "UserPromptSubmit" | "PreToolUse" | "Stop" | "SessionStart") && crate::near::exists(&home) {
+        let inp: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let sid = json_str(&inp, "session_id").unwrap_or_default();
+        match event {
+            "Stop" => crate::near::heard(&home, &sid, inp["last_assistant_message"].as_str().unwrap_or("")),
+            "SessionStart" => crate::near::anew(&home, &sid),
+            _ => { crate::near::early(&home, event, &inp); }
+        }
+    }
     let (out, code) = record(event, global, agent, &home, raw.clone(), started);
     let before_command = event == "PreToolUse" && out.is_empty() && raw.contains("\"Bash\"");
     if agent != "claude" || !(before_command || matches!(event, "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure")) {

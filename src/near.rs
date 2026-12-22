@@ -1,7 +1,7 @@
 //! A copy of what the judge needs, on the user's own disk. When the disk that holds the store stops
 //! answering (an external one does, for seconds at a time), a prompt still gets the decisions that matter
-//! instead of silence. Written only by background processes; read only by the hooks' watchdog, which never
-//! touches the store's disk.
+//! instead of silence. The question goes out from here at once, before the store is opened; the store only
+//! records what was shown. Written by background processes and when a record is added.
 use anyhow::{Context, Result};
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -19,6 +19,11 @@ fn dir(home: &Path) -> Option<PathBuf> {
     }
     let user = std::env::var_os("HOME")?;
     Some(Path::new(&user).join(".config/men/near").join(&sha256_hex(home.to_string_lossy().as_bytes())[..16]))
+}
+
+/// Where the lists and the jobs of the judge are kept: near when possible.
+pub fn base(home: &Path) -> PathBuf {
+    dir(home).unwrap_or_else(|| home.join("judge"))
 }
 
 pub fn exists(home: &Path) -> bool {
@@ -41,7 +46,13 @@ fn put(p: &Path, b: &[u8]) -> Result<()> {
 /// Bring the copy of one project up to date; cheap when nothing changed.
 pub fn mirror(st: &Store, id: &Ident) -> Result<bool> {
     let Some(d) = dir(&st.home) else { return Ok(false) };
-    let main = d.join(format!("p-{}.json", tag(&id.loc.root)));
+    // folders point to their project; the copy itself is one per project
+    let root = d.join(format!("r-{}", tag(&id.loc.root)));
+    if std::fs::read_to_string(&root).map_or(true, |p| p != id.project_id) {
+        put(&root, id.project_id.as_bytes())?;
+    }
+    let main = d.join(format!("{}.near.json", id.project_id));
+    let mark = d.join(format!("{}.near.sig", id.project_id));
     let on = crate::judge::enabled(st);
     let sig: String = st.conn.query_row(
         "SELECT COUNT(*)||':'||COALESCE(MAX(rid),0)||':'||COALESCE(MAX(superseded_ms),0)||':'||COALESCE(SUM(status='active' AND tombstoned=0),0) FROM memories WHERE project_id=? OR project_id IS NULL",
@@ -49,22 +60,16 @@ pub fn mirror(st: &Store, id: &Ident) -> Result<bool> {
         |r| r.get(0),
     )?;
     let sig = format!("{sig}:{on}:{}:{}:{}", crate::judge::model(st), crate::judge::daily_limit(st), crate::trial::percent(st));
-    // the first line alone says whether anything is to be done
-    if std::fs::read_to_string(d.join(format!("p-{}.sig", tag(&id.loc.root)))).is_ok_and(|s| s == sig) && main.exists() {
+    if std::fs::read_to_string(&mark).is_ok_and(|s| s == sig) && main.exists() {
         return Ok(false);
     }
     let (files, recs, news) = crate::judge::list(st, &id.project_id, false)?;
-    let mut names = vec![];
-    for (k, f) in files.iter().enumerate() {
-        let n = format!("{}.{k}.txt", id.project_id);
-        put(&d.join(&n), &std::fs::read(f)?)?;
-        names.push(n);
-    }
+    let names: Vec<String> = files.iter().filter_map(|f| Some(f.file_name()?.to_string_lossy().into_owned())).collect();
     let mut q = st.conn.prepare("SELECT key, kind, title, body, COALESCE(rationale,''), alternatives, created_ms FROM memories WHERE id=? AND tombstoned=0")?;
     let text: Vec<String> = recs.iter().map(|r| q.query_row(params![r.id], |r| crate::judge::brief(r, "")).unwrap_or_default()).collect();
-    let v = json!({"files": names, "news": news, "text": text, "on": on, "model": crate::judge::model(st), "limit": crate::judge::daily_limit(st), "held": crate::trial::percent(st)});
+    let v = json!({"files": names, "news": news, "text": text, "ids": recs.iter().map(|r| &r.id).collect::<Vec<_>>(), "on": on, "model": crate::judge::model(st), "limit": crate::judge::daily_limit(st), "held": crate::trial::percent(st)});
     put(&main, v.to_string().as_bytes())?;
-    put(&d.join(format!("p-{}.sig", tag(&id.loc.root))), sig.as_bytes())?;
+    put(&mark, sig.as_bytes())?;
     // what sessions said is only needed while they last
     for f in std::fs::read_dir(&d)?.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("s-")) {
         if f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 2 * 86_400) {
@@ -82,75 +87,132 @@ pub fn drop_all(home: &Path) {
     }
 }
 
-/// The last messages of a session, newest first (kept by the judge's process).
-pub fn said(home: &Path, sid: &str, last: &[String]) {
-    if let Some(d) = dir(home).filter(|_| !sid.is_empty()) {
-        let last: Vec<String> = last.iter().take(3).map(|s| crate::util::trunc(s, 600)).collect();
-        let _ = put(&d.join(format!("s-{}.json", tag(Path::new(sid)))), crate::policy::redact(&json!(last).to_string(), "near").0.as_bytes());
+/// What a session has said and been shown, newest first.
+fn session(d: &Path, sid: &str) -> (PathBuf, Value) {
+    let p = d.join(format!("s-{}.json", tag(Path::new(sid))));
+    let v = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({"before": [], "shown": {}}));
+    (p, v)
+}
+
+/// One more message of the conversation (the user's or the agent's).
+pub fn heard(home: &Path, sid: &str, text: &str) {
+    let Some(d) = dir(home).filter(|d| d.exists() && !sid.is_empty() && !text.trim().is_empty()) else { return };
+    let (p, mut v) = session(&d, sid);
+    let mut b = vec![json!(crate::util::trunc(&crate::policy::redact(text, "near").0, 600))];
+    b.extend(v["before"].as_array().cloned().unwrap_or_default());
+    b.truncate(3);
+    v["before"] = json!(b);
+    let _ = put(&p, v.to_string().as_bytes());
+}
+
+/// A context that starts anew (compaction, /clear) has seen nothing yet.
+pub fn anew(home: &Path, sid: &str) {
+    if let Some((p, mut v)) = dir(home).map(|d| session(&d, sid)).filter(|x| x.0.exists()) {
+        v["shown"] = json!({});
+        let _ = put(&p, v.to_string().as_bytes());
     }
 }
 
-struct Copy {
-    dir: PathBuf,
-    v: Value,
-    before: Vec<String>,
+fn objected(d: &Path, sid: &str, cmd: &str) -> PathBuf {
+    d.join(format!("s-act-{}", &sha256_hex(format!("{sid}\n{}", crate::util::one_line(cmd, 4000)).as_bytes())[..24]))
 }
 
-fn open(home: &Path, cwd: &Path, sid: &str) -> Option<Copy> {
-    let dir = dir(home)?;
-    let v = cwd.ancestors().find_map(|a| std::fs::read(dir.join(format!("p-{}.json", tag(a)))).ok())?;
+/// This command was already objected to in this session: the agent decided to go on.
+pub fn was_objected(home: &Path, sid: &str, cmd: &str) -> bool {
+    dir(home).is_some_and(|d| objected(&d, sid, cmd).exists())
+}
+
+pub struct Copy {
+    dir: PathBuf,
+    sid: String,
+    v: Value,
+}
+
+pub fn open(home: &Path, cwd: &Path, sid: &str) -> Option<Copy> {
+    let quiet = std::env::var("MEN_NO_BACKGROUND").is_ok() && std::env::var("MEN_JUDGE").is_err();
+    let dir = dir(home).filter(|d| !quiet && !sid.is_empty() && d.exists())?;
+    let project = cwd.ancestors().find_map(|a| std::fs::read_to_string(dir.join(format!("r-{}", tag(a)))).ok())?;
+    let v = std::fs::read(dir.join(format!("{project}.near.json"))).ok()?;
     let v: Value = serde_json::from_slice(&v).ok().filter(|v: &Value| v["on"] == true)?;
-    let before = std::fs::read(dir.join(format!("s-{}.json", tag(Path::new(sid))))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    Some(Copy { dir, v, before })
+    Some(Copy { dir, sid: sid.into(), v })
+}
+
+/// The question goes out before the store is even opened. True: a job was started.
+pub fn early(home: &Path, event: &str, inp: &Value) -> bool {
+    let s = |k: &str| inp[k].as_str().unwrap_or("").to_string();
+    let (sid, cwd) = (s("session_id"), PathBuf::from(s("cwd")));
+    let (name, v) = match event {
+        "UserPromptSubmit" => {
+            let p = s("prompt");
+            if p.trim().is_empty() || crate::util::is_synthetic_prompt(&p) || p.trim_start().to_lowercase().starts_with("men ") {
+                return false;
+            }
+            (format!("pr-{}", now_ms()), json!({"kind": "prompt", "prompt": crate::policy::redact(&p, "prompt").0}))
+        }
+        "PreToolUse" => {
+            let c = inp["tool_input"]["command"].as_str().unwrap_or("");
+            if inp["tool_name"] != "Bash" || !crate::judge::outward(c) || was_objected(home, &sid, c) || std::env::var("MEN_JUDGE_WAIT_MS").is_ok_and(|v| v == "0") {
+                return false;
+            }
+            (format!("act-{}", s("tool_use_id")), json!({"kind": "action", "prompt": crate::policy::redact(c, "command").0, "mark": objected(&dir(home).unwrap_or_default(), &sid, c)}))
+        }
+        _ => return false,
+    };
+    if open(home, &cwd, &sid).is_none() {
+        return false;
+    }
+    let mut v = v;
+    v["near"] = json!(true);
+    crate::judge::open_job(home, &cwd, &sid, &name, v)
 }
 
 impl Copy {
-    /// Numbers and reasons, asked without the store; `until`: the moment (ms) the hook must answer by.
-    fn ask(&self, about: &str, question: &str, until: i64) -> Result<Value> {
-        let left = until - now_ms();
-        anyhow::ensure!(left > 1500, "no time left");
+    /// Numbers and reasons, asked without the store.
+    pub fn ask(&self, about: &str, question: &str) -> Result<Value> {
         let day = crate::util::local_minute(now_ms())[..10].to_string();
         let f = self.dir.join("calls");
         let n: i64 = std::fs::read_to_string(&f).ok().and_then(|s| s.strip_prefix(&format!("{day} ")).and_then(|n| n.parse().ok())).unwrap_or(0);
         anyhow::ensure!(n < self.v["limit"].as_i64().unwrap_or(0), "the daily limit is reached");
         put(&f, format!("{day} {}", n + 1).as_bytes())?;
         let files: Vec<PathBuf> = self.v["files"].as_array().context("files")?.iter().filter_map(|x| x.as_str()).map(|x| self.dir.join(x)).collect();
-        let ask = crate::judge::question(&self.before, about, self.v["news"].as_str().unwrap_or(""));
-        crate::judge::ask_parts(self.v["model"].as_str().unwrap_or("sonnet"), &files, &ask, question, Duration::from_millis(left as u64))
+        let before: Vec<String> = session(&self.dir, &self.sid).1["before"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+        let ask = crate::judge::question(&before, about, self.v["news"].as_str().unwrap_or(""));
+        crate::judge::ask_parts(self.v["model"].as_str().unwrap_or("sonnet"), &files, &ask, question, Duration::from_secs(40))
     }
-    fn text(&self, n: &Value) -> Option<&str> {
-        self.v["text"].get(n.as_u64()?.checked_sub(1)? as usize)?.as_str().filter(|t| !t.is_empty())
+
+    pub fn id(&self, n: &Value) -> Option<String> {
+        self.v["ids"].get(n.as_u64()?.checked_sub(1)? as usize)?.as_str().filter(|t| !t.is_empty()).map(String::from)
+    }
+
+    fn text(&self, id: &str) -> Option<&str> {
+        let n = self.v["ids"].as_array()?.iter().position(|x| x == id)?;
+        self.v["text"].get(n)?.as_str().filter(|t| !t.is_empty())
+    }
+
+    /// The chosen records as text, without those this context already has.
+    pub fn deliver(&self, prompt: &str, ids: &[String]) -> String {
+        if crate::trial::held_back(self.v["held"].as_i64().unwrap_or(0), &format!("{}:{}", self.sid, sha256_hex(prompt.as_bytes()))) {
+            return String::new();
+        }
+        let seen = session(&self.dir, &self.sid).1["shown"].clone();
+        let l: Vec<&str> = ids.iter().filter(|i| seen[key(i)] != json!(i)).filter_map(|i| self.text(i)).collect();
+        if l.is_empty() { String::new() } else { crate::judge::heading("for this request", &l.join("\n")) }
+    }
+
+    pub fn shown(&self, ids: &[String]) {
+        let (p, mut v) = session(&self.dir, &self.sid);
+        for i in ids {
+            v["shown"][key(i)] = json!(i);
+        }
+        let _ = put(&p, v.to_string().as_bytes());
+    }
+
+    pub fn object(&self, a: &[(String, String)]) -> String {
+        let l: Vec<String> = a.iter().filter_map(|(i, why)| Some(format!("{}\n   here: {why}", self.text(i)?))).collect();
+        if l.is_empty() { String::new() } else { crate::judge::heading_against(crate::judge::AGAINST_COMMAND, &l.join("\n")) }
     }
 }
 
-/// The records a prompt needs, when the store does not answer.
-pub fn prompt(home: &Path, cwd: &Path, sid: &str, prompt: &str, until: i64) -> Option<String> {
-    let c = open(home, cwd, sid)?;
-    let r = c.ask(&crate::judge::about_prompt(prompt), crate::judge::ASK_PROMPT, until).ok()?;
-    if crate::trial::held_back(c.v["held"].as_i64().unwrap_or(0), &format!("{sid}:{}", sha256_hex(prompt.as_bytes()))) {
-        return None;
-    }
-    let l: Vec<&str> = r["needed"].as_array()?.iter().filter_map(|n| c.text(n)).take(crate::judge::MAX_PICKS).collect();
-    let mut before = vec![prompt.to_string()];
-    before.extend(c.before.iter().cloned());
-    said(home, sid, &before);
-    (!l.is_empty()).then(|| crate::judge::heading("for this request", &l.join("\n")))
-}
-
-/// An objection to a command whose effect leaves this computer; the same command is stopped once.
-pub fn action(home: &Path, cwd: &Path, sid: &str, cmd: &str, until: i64) -> Option<String> {
-    if !crate::judge::outward(cmd) {
-        return None;
-    }
-    let c = open(home, cwd, sid)?;
-    let mark = c.dir.join(format!("s-act-{}", &sha256_hex(format!("{sid}\n{cmd}").as_bytes())[..24]));
-    if mark.exists() {
-        return None;
-    }
-    let r = c.ask(&crate::judge::about_action(cmd, ""), crate::judge::ASK_ACTION, until).ok()?;
-    let l: Vec<String> = r["against"].as_array()?.iter().filter_map(|x| Some(format!("{}\n   here: {}", c.text(&x["n"])?, crate::util::one_line(x["why"].as_str()?, 300)))).take(3).collect();
-    if l.is_empty() || put(&mark, b"").is_err() {
-        return None;
-    }
-    Some(crate::judge::heading_against("this command seems to go against what was decided here", &l.join("\n")))
+fn key(id: &str) -> &str {
+    id.split(".v").next().unwrap_or(id)
 }
