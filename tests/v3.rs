@@ -310,3 +310,37 @@ fn other_agents_register_record_and_unregister() {
     assert_eq!(read(".gemini/settings.json"), mine);
     assert_eq!(read(".cursor/hooks.json"), cursor);
 }
+
+/// Questions written by the background model find a record by other words, are never evidence, and leave
+/// with the record.
+#[test]
+fn written_questions_are_leads_and_leave_with_the_record() {
+    let e = Env::new("asked");
+    let r = e.base.join("r");
+    git_repo(&r, &[("a.py", "def total(x):\n    return x\n")]);
+    e.men(&r, &["init", "--no-integrate"]);
+    e.men(&r, &["remember", "fact", "Izvoz za knjigovodstvo je mesečni"]);
+    let q = |s: &str| -> String { e.db().query_row(s, [], |r| r.get::<_, String>(0)).unwrap() };
+    let id = q("SELECT id FROM memories WHERE title LIKE 'Izvoz%'");
+    let bin = e.base.join("claude");
+    fs::write(&bin, "#!/bin/sh\ncat >/dev/null\necho '{\"is_error\":false,\"structured_output\":{\"items\":[{\"n\":1,\"q\":[\"what cadence do the ledger dumps have\",\"when does the bean counter receive numbers\"]}]}}'\n").unwrap();
+    Command::new("chmod").args(["+x", bin.to_str().unwrap()]).status().unwrap();
+    let env: Vec<(&str, &str)> = vec![("MEN_CLAUDE_BIN", bin.to_str().unwrap()), ("MEN_LLM", "1")];
+    let find = |s: &str| -> Vec<Value> {
+        let o = e.run(&r, &["search", s, "--json"], "", &[]);
+        serde_json::from_str::<Value>(&o.stdout).unwrap_or_else(|_| panic!("{} {}", o.code, o.stderr))["results"].as_array().unwrap().clone()
+    };
+    assert!(!find("bean counter cadence").iter().any(|h| h["id"] == id.as_str()));
+    let o = e.run(&r, &["questions"], "", &env);
+    assert!(o.code == 0 && o.stdout.contains("\"memories\": 1"), "{} {}", o.stdout, o.stderr);
+    let hit = find("bean counter cadence").into_iter().find(|h| h["id"] == id.as_str()).expect("found by the question");
+    assert!(hit["score"].as_f64().unwrap() < 5.5 && hit["title"].as_str().unwrap().starts_with("Izvoz"), "{hit}");
+    assert!(!hit.to_string().contains("bean counter receive"), "the question itself is not shown: {hit}");
+    // a rebuilt search index still has them
+    e.men(&r, &["reindex"]);
+    assert!(find("bean counter cadence").iter().any(|h| h["id"] == id.as_str()));
+    // forgotten together with the record, in every table
+    let o = e.run(&r, &["forget", "text", "knjigovodstvo", "--yes"], "", &[]);
+    assert_eq!(o.code, 0, "{} {}", o.stdout, o.stderr);
+    assert_eq!(q("SELECT (SELECT COUNT(*) FROM asked)||' '||(SELECT COUNT(*) FROM fts_ask WHERE fts_ask MATCH 'counter')"), "0 0");
+}
