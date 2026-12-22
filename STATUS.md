@@ -4,6 +4,24 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
+## Changes 2026-12-22 (2): reliability first (branch `men-v3`, not installed)
+
+The user's measure is reliability on large projects, not speed. Results and how to repeat them: `benchmarks/reliability/README.md`.
+
+- **A model chooses the records** (`src/judge.rs`): it reads every title (in parts of 1,000, at once) and names what a request
+  needs; also asked before commands whose effect leaves the computer and after changes. Without it, word search answers.
+- **A copy near** (`src/near.rs`, `~/.config/men/near/`): lists and jobs live on the user's own disk; the question goes out before
+  the store is opened, so a stalled external disk no longer means silence. `men forget` clears it.
+- **`men_recall`** is checked by the same model and says when nothing is recorded (4 s instead of 20 ms).
+- **Nothing left out**: long conversations are read in parts (the older part used to be dropped); the extractor sees old records
+  related to what was said, not only the newest 80; a new record is told what it may replace.
+- **Export** after a session has a budget and commits pages in groups (it kept a USB disk busy for minutes).
+- Secrets handed over in a sentence are recognized; older ones go to the vault on the first background run. What is already in
+  the store in clear text is hidden when shown but **not rewritten**.
+- Off by default, unproven: `habits`, `paths`, `desk`.
+- Open: the judge works only in Claude Code sessions (Codex, Gemini, Cursor get word search); beyond 8,000 records per
+  project the oldest facts are reached by search only.
+
 ## Changes 2026-12-22: MEN v3 (branch `men-v3`)
 
 Plan: memory that proves it helps. Phase → where → state:

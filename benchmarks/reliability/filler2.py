@@ -1,0 +1,12 @@
+import json,subprocess,os,concurrent.futures as cf
+M="nabavka i dobavljači;magacin i police;pakovanje;D Express;Post Express;BEX i drugi kuriri;povraćaj robe;reklamacije;kuponi i akcije;loyalty program;mejl kampanje;SMS poruke;push obaveštenja;pretraga proizvoda;kategorije i filteri;slike proizvoda;opisi i prevodi;SEO;Google oglasi;Meta oglasi;blog;admin nalozi i prava;admin tabele i forme;izveštaji za vlasnika;izveštaji za magacin;analitika poseta;A/B testovi;Postgres i indeksi;migracije;Redis i keš;RQ poslovi;bekap i oporavak;nginx i serveri;monitoring i alarmi;GitHub Actions;izdanja i vraćanje;lokalno okruženje;stil koda i pregled;dokumentacija;mobilna aplikacija iOS;mobilna aplikacija Android;B2B kupci i ugovori;veleprodajni cenovnik;poklon kartice;recenzije proizvoda;chat podrška;tiketi podrške;prijava i lozinke;Google prijava;zaštita od robota;knjigovodstveni izvoz;fakture i PDF;sezonski proizvodi;crni petak;fizička radnja i kasa;inventura;proizvodi sa varijantama;pretplate na proizvode;pristupačnost;tim i sastanci".split(";")
+S="Pišeš izmišljene ali realistične beleške iz memorije projekta „Porudžbine” (Python servis za web prodavnicu malog tima). Odgovori SAMO JSON-om."
+def one(a):
+    q=f"""Napiši 45 različitih zapisa iz oblasti: {a}. Svaki je jedna konkretna odluka, činjenica, ograničenje, postupak ili uzrok kvara (brojevi, imena, datumi 2026.), 80-180 znakova, srpski latinicom. NE piši ništa o: formatu novca i zaokruživanju, formatu vremena, obliku HTTP grešaka, brisanju podataka, šta sme u log, formatu ID-jeva, stopama PDV-a, paginaciji, ponovnim pokušajima, HTTP klijentu i timeout-u, imenovanju testova, statusima porudžbine. JSON: {{"items":[{{"kind":"decision|fact|constraint|procedure|failure_cause","text":"..."}}]}}"""
+    for _ in range(4):
+        r=subprocess.run(["/Volumes/WORK/MEN/bench/vibemem/claude-pinned","-p","--model","haiku","--restricted","--strict-mcp-config","--tools","","--no-session-persistence","--system-prompt",S,"--output-format","json"],input=q,cwd="../empty",env=dict(os.environ,MEN_IN_HOOK="1"),capture_output=True,text=True)
+        try: t=json.loads(r.stdout)["result"]; return json.loads(t[t.index("{"):t.rindex("}")+1])["items"]
+        except Exception as e: err=e
+    print("ERR",a,err); return []
+with cf.ThreadPoolExecutor(6) as ex: L=[x for l in ex.map(one,M) for x in l if x.get("text")]
+json.dump(json.load(open("filler.json"))+L,open("filler-big.json","w"),ensure_ascii=False); print(len(L))

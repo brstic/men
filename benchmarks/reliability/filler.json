@@ -1,0 +1,952 @@
+[
+{
+"kind": "decision",
+"text": "Od 12.03.2026. zaliha se rezerviše pri potvrdi uplate, a ne pri dodavanju u korpu; Jelena i Marko su odbacili rezervaciju u korpi.",
+"rationale": "Napuštene korpe su blokirale robu koja je stvarno bila na polici."
+},
+{
+"kind": "constraint",
+"text": "Raspoloživa količina po artiklu i magacinu ne sme pasti ispod nule; to čuva CHECK ograničenje na tabeli stock_levels, a ne samo Python kod.",
+"rationale": "Ograničenje u bazi hvata i ručne izmene i trke između procesa."
+},
+{
+"kind": "failure_cause",
+"text": "Dana 04.04.2026. prodato je 7 majica a bilo ih je 5: dva radnika su pročitala isto stanje i upisala ga bez SELECT FOR UPDATE.",
+"rationale": "Objašnjava zašto se red zalihe mora zaključati pre izmene."
+},
+{
+"kind": "procedure",
+"text": "Mesečni popis radi se prvog ponedeljka: Dragan izvozi stanje iz servisa, broji police A do F i razlike unosi kao korekcije sa razlogom.",
+"rationale": "Korekcije sa razlogom ostavljaju trag zašto se stanje promenilo."
+},
+{
+"kind": "fact",
+"text": "Glavni magacin je u Zemunu, a pomoćni u Pančevu drži samo sezonsku robu, oko 140 artikala; web prodaja se šalje isključivo iz Zemuna.",
+"rationale": "Zaliha iz Pančeva ne sme se prikazivati kao dostupna kupcima."
+},
+{
+"kind": "decision",
+"text": "Svaka promena zalihe upisuje se kao novi red u stock_movements; trenutno stanje u stock_levels je samo zbir koji se održava uz to.",
+"rationale": "Istorija kretanja omogućava da se nađe uzrok neslaganja."
+},
+{
+"kind": "constraint",
+"text": "Magacinski softver dobavljača Tehnoplast šalje CSV jednom dnevno, najviše 2000 redova; veći asortiman deli se na više fajlova.",
+"rationale": "Uvoz mora da očekuje više fajlova istog dana."
+},
+{
+"kind": "failure_cause",
+"text": "Uvoz 18.05.2026. je udvostručio prijem od 320 komada jer je Marko isti CSV dobavljača pokrenuo dvaput, a uvoz nije proveravao heš fajla.",
+"rationale": "Zbog toga se heš svakog uvezenog fajla sada čuva i proverava."
+},
+{
+"kind": "procedure",
+"text": "Prijem robe: skenira se barkod, broj komada se poredi sa otpremnicom, pa tek onda knjiži; manjak preko 2 komada prijavljuje se Jeleni.",
+"rationale": "Knjiženje pre brojanja pravilo je fantomsku zalihu."
+},
+{
+"kind": "fact",
+"text": "Artikli sa varijantama vode zalihu po varijanti (veličina i boja), ne po proizvodu; 26.06.2026. katalog je imao 1.180 varijanti.",
+"rationale": "Zbir po proizvodu krije da je konkretna veličina rasprodata."
+},
+{
+"kind": "decision",
+"text": "Prag za upozorenje o niskoj zalihi je 5 komada po varijanti, a za ambalažu 100 kutija; Dragan dobija zbirni mejl svakog radnog jutra.",
+"rationale": "Jedan zbirni mejl se čita, a pojedinačna upozorenja su ignorisana."
+},
+{
+"kind": "constraint",
+"text": "Kompleti (npr. „Zimski paket”) nemaju sopstvenu zalihu; dostupnost je najmanji broj kompleta koji se može sastaviti od komponenti.",
+"rationale": "Odvojena zaliha kompleta bi brojala istu robu dvaput."
+},
+{
+"kind": "failure_cause",
+"text": "Od 02.07. do 05.07.2026. „Zimski paket” se prodavao bez rukavica: izračun dostupnosti je gledao samo prvu komponentu iz liste.",
+"rationale": "Test za komplete mora da pokrije nestašicu bilo koje komponente."
+},
+{
+"kind": "procedure",
+"text": "Vraćena roba ide na policu R i ne ulazi u raspoloživu zalihu dok je Sanja ne pregleda; ispravna se prebacuje, oštećena knjiži kao otpis.",
+"rationale": "Sprečava da se oštećen artikal ponovo proda."
+},
+{
+"kind": "fact",
+"text": "Barkod skener u Zemunu (Zebra DS2208) radi kao tastatura i dodaje Enter posle koda, pa forma za prijem odmah potvrđuje unos.",
+"rationale": "Polje za količinu mora biti ispred polja za barkod ili imati zaseban korak."
+},
+{
+"kind": "constraint",
+"text": "Tokom popisa u Zemunu zamrzava se knjiženje prijema, ali prodaja ostaje uključena; popis se zato radi policu po policu, najviše 30 min.",
+"rationale": "Vlasnica Mira ne želi da prodavnica stane zbog brojanja."
+},
+{
+"kind": "decision",
+"text": "15.09.2026. odlučeno je da nema prodaje unapred bez zalihe, osim za artikle sa oznakom preorder i unetim datumom dolaska robe.",
+"rationale": "Kupci su se žalili na čekanje duže od tri nedelje."
+},
+{
+"kind": "failure_cause",
+"text": "Negativna korekcija od -40 komada 21.10.2026. nastala je jer je kutija od 12 komada skenirana kao 1 komad pri prijemu i pri popisu.",
+"rationale": "Zbirni barkod kutije sada mora imati upisan faktor pakovanja."
+},
+{
+"kind": "procedure",
+"text": "Pre Black Friday akcije Jelena upoređuje stock_levels sa zbirom iz stock_movements; svako neslaganje rešava se pre otvaranja prodaje.",
+"rationale": "U špicu prodaje netačno stanje brzo vodi u prodaju nepostojeće robe."
+},
+{
+"kind": "decision",
+"text": "Od 3.11.2026. glavni kurir za Srbiju je D Express; BEX ostaje rezerva i uključuje se ručno u admin panelu.",
+"rationale": "Određuje kom kuriru servis podrazumevano šalje pošiljke."
+},
+{
+"kind": "constraint",
+"text": "D Express ne preuzima pakete teže od 30 kg; takve porudžbine Marija ručno prosleđuje paletnom prevozniku.",
+"rationale": "Teži paketi ne smeju u automatsko slanje."
+},
+{
+"kind": "fact",
+"text": "Kurir dolazi po pakete u magacin u Zemunu radnim danima između 14 i 16 časova; subotom nema preuzimanja.",
+"rationale": "Utiče na obećani rok isporuke kupcu."
+},
+{
+"kind": "procedure",
+"text": "Nalepnice se štampaju do 13:30 na Zebra GK420d, format 100x150 mm; posle toga Nikola zatvara dnevni manifest.",
+"rationale": "Paketi van manifesta ne bivaju preuzeti."
+},
+{
+"kind": "failure_cause",
+"text": "12.10.2026. odbijeno 14 nalepnica jer je adresa imala više od 50 znakova; D Express polje ulice se seklo bez upozorenja.",
+"rationale": "Dužinu adrese treba proveriti pre slanja."
+},
+{
+"kind": "decision",
+"text": "Besplatna dostava važi za korpe od 6000 dinara naviše; Branko je prag podigao sa 5000 od 1.12.2026.",
+"rationale": "Pravilo za obračun cene dostave."
+},
+{
+"kind": "constraint",
+"text": "Pouzeće je dozvoljeno do 200000 dinara po paketu; iznad toga nudimo samo uplatu karticom ili preko računa.",
+"rationale": "Ograničenje u ugovoru sa kurirom."
+},
+{
+"kind": "fact",
+"text": "Otkupnina od pouzeća stiže na račun firme utorkom i petkom, zbirno, uz CSV izvod koji Jelena ručno uparuje.",
+"rationale": "Objašnjava kašnjenje evidencije uplata."
+},
+{
+"kind": "failure_cause",
+"text": "Webhook BEX-a je 21.9.2026. stizao duplo, pa su kupci dobili po dva mejla o isporuci. Uzrok: nismo pamtili ID događaja.",
+"rationale": "Obrada kurirskih događaja mora biti idempotentna."
+},
+{
+"kind": "decision",
+"text": "Broj za praćenje šaljemo kupcu mejlom tek kad kurir skenira paket, a ne pri štampi nalepnice.",
+"rationale": "Smanjuje pozive kupaca zbog praznog praćenja."
+},
+{
+"kind": "constraint",
+"text": "Za Kosovo i Metohiju ne nudimo dostavu: poštanski brojevi 38000–38999 blokiraju se pri unosu adrese.",
+"rationale": "Ugovoreni kuriri trenutno ne pokrivaju to područje za nas."
+},
+{
+"kind": "procedure",
+"text": "Vraćeni paket magacin skenira istog dana, a Marija zove kupca u roku od 2 radna dana pre ponovnog slanja.",
+"rationale": "Ustaljen postupak za neuručene pošiljke."
+},
+{
+"kind": "fact",
+"text": "D Express naplaćuje povrat neuručenog paketa kao 100% cene slanja; u novembru 2026. to je bilo 37 paketa.",
+"rationale": "Važno za procenu troška neuručenih pošiljki."
+},
+{
+"kind": "failure_cause",
+"text": "5.11.2026. pola paketa za Niš otišlo na pogrešnu rutu: šifarnik mesta bio je star, Niška Banja spojena sa Nišom.",
+"rationale": "Šifarnik mesta treba redovno osvežavati."
+},
+{
+"kind": "procedure",
+"text": "Šifarnik mesta i ulica povlači se od D Express-a svakog prvog ponedeljka u mesecu, skriptom sync_places.py.",
+"rationale": "Sprečava greške u rutiranju."
+},
+{
+"kind": "constraint",
+"text": "Staklene tegle idu samo u duploj kutiji sa najmanje 3 cm punjenja; inače kurir ne priznaje reklamaciju za lom.",
+"rationale": "Uslov za naknadu štete."
+},
+{
+"kind": "fact",
+"text": "Reklamacija za oštećen paket mora kuriru stići u roku od 24 h od uručenja, sa fotografijom kutije i nalepnice.",
+"rationale": "Posle roka šteta se ne nadoknađuje."
+},
+{
+"kind": "decision",
+"text": "Od 15.12. do 10.1. na checkout-u pišemo rok 3–5 radnih dana umesto 1–2; dogovor Branka i Jelene.",
+"rationale": "Praznična gužva kod kurira."
+},
+{
+"kind": "procedure",
+"text": "Ako D Express API ne radi posle 12:00, Nikola pravi nalepnice na njihovom portalu i brojeve unosi ručno u admin.",
+"rationale": "Rezervni postupak da paketi ne propuste preuzimanje."
+},
+{
+"kind": "decision",
+"text": "Od 03.11.2026. potvrde porudžbine šaljemo preko Postmark-a umesto Gmail SMTP-a; Jelena je otvorila poseban stream „transactional”.",
+"rationale": "Gmail je ograničavao dnevni broj poruka i potvrde su kasnile."
+},
+{
+"kind": "failure_cause",
+"text": "14.10.2026. potvrde za yahoo adrese završavale su u spamu jer SPF zapis domena nije sadržao novog pošiljaoca. Dodat include u DNS.",
+"rationale": "Sledeća promena pošiljaoca mora da prati i DNS."
+},
+{
+"kind": "constraint",
+"text": "Postmark prima najviše 500 poruka u jednom batch pozivu; kampanju o popustu od 1.800 kupaca delimo na 4 grupe.",
+"rationale": "Veći batch API odbija u celini."
+},
+{
+"kind": "procedure",
+"text": "Pre izmene šablona mejla pokrenuti `python -m scripts.preview_email <sablon>` i proveriti prikaz u Gmail-u i Outlook-u na telefonu.",
+"rationale": "Outlook lomi raspored koji u pregledaču izgleda ispravno."
+},
+{
+"kind": "fact",
+"text": "Šabloni mejlova su u templates/email/ kao Jinja2 fajlovi; svaki ima HTML i .txt varijantu, a base.html drži logo i potpis.",
+"rationale": "Da se zna gde se menja tekst i da postoje dve verzije."
+},
+{
+"kind": "failure_cause",
+"text": "21.11.2026. kupci su dobili praznu tekstualnu verziju potvrde: shipping.txt je referencirao promenljivu `kupac` umesto `customer`.",
+"rationale": "Jinja tiho ispisuje prazno za nepoznatu promenljivu."
+},
+{
+"kind": "decision",
+"text": "Jinja okruženje za mejlove koristi StrictUndefined od 22.11.2026, pa nedostajuća promenljiva obara slanje umesto da ode prazan tekst.",
+"rationale": "Posledica kvara sa praznim mejlom o isporuci."
+},
+{
+"kind": "decision",
+"text": "Mejlovi se ne šalju iz web zahteva, već ih upisujemo u tabelu email_outbox, a worker je čita na svakih 30 sekundi.",
+"rationale": "Spor provajder ne sme da koči kupovinu."
+},
+{
+"kind": "failure_cause",
+"text": "Na Crni petak 27.11.2026. 62 kupca dobila su dve potvrde jer su radila dva outbox workera bez SELECT ... FOR UPDATE SKIP LOCKED.",
+"rationale": "Objašnjava zašto se redovi zaključavaju pri preuzimanju."
+},
+{
+"kind": "constraint",
+"text": "Marketinške poruke idu samo kupcima sa marketing_consent=true; potvrde i obaveštenja o isporuci šalju se svima.",
+"rationale": "Saglasnost važi za reklame, ne za transakcione poruke."
+},
+{
+"kind": "procedure",
+"text": "Kada Postmark webhook javi hard bounce, adresa dobija oznaku email_invalid i Marko je ručno proverava ponedeljkom.",
+"rationale": "Ponovno slanje na mrtve adrese kvari reputaciju pošiljaoca."
+},
+{
+"kind": "fact",
+"text": "Adresa pošiljaoca za potvrde je porudzbine@ domen prodavnice, a Reply-To je podrška; odgovore čita Ana radnim danima.",
+"rationale": "Da niko ne uvede no-reply adresu."
+},
+{
+"kind": "decision",
+"text": "SMS obaveštenja smo 08.12.2026. odbacili za ovu sezonu: oko 3.000 poruka mesečno nije vredno troška. Ponovo gledamo u martu.",
+"rationale": "Da se tema ne otvara pre roka bez novih podataka."
+},
+{
+"kind": "constraint",
+"text": "Naslov mejla držimo do 50 znakova i počinje brojem porudžbine, jer ga mobilni klijenti inače odseku.",
+"rationale": "Kupci traže poruku po broju porudžbine."
+},
+{
+"kind": "procedure",
+"text": "Na staging okruženju postaviti EMAIL_OVERRIDE_TO na timsko sanduče pre bilo kog testa slanja.",
+"rationale": "Staging baza sadrži adrese nalik pravim."
+},
+{
+"kind": "failure_cause",
+"text": "02.12.2026. outbox je stao 4 sata: jedna adresa sa razmakom na kraju obarala je worker na istom redu. Sada red dobija status failed i ide se dalje.",
+"rationale": "Jedan loš zapis ne sme da blokira ceo red."
+},
+{
+"kind": "fact",
+"text": "Obaveštenje magacinu o novoj porudžbini ide u Slack kanal #magacin preko webhooka, ne mejlom; adresa je u SLACK_WAREHOUSE_WEBHOOK.",
+"rationale": "Magacin ne prati mejl tokom smene."
+},
+{
+"kind": "decision",
+"text": "Podsetnik za napuštenu korpu šaljemo jednom, 24 sata posle poslednje izmene korpe; drugi podsetnik je Ana odbila 15.12.2026.",
+"rationale": "Više podsetnika donosilo je odjave."
+},
+{
+"kind": "procedure",
+"text": "Ako u email_outbox ima više od 100 neposlatih redova starijih od 10 minuta, alarm ide Branku; prvo proveriti da li worker radi.",
+"rationale": "Zastoj 02.12. primećen je tek po žalbama kupaca."
+},
+{
+"kind": "decision",
+"text": "Admin panel je od 14.09.2026. server-render sa Jinja2 i HTMX 1.9; React SPA je odbačen jer panel koriste samo 4 osobe.",
+"rationale": "Objašnjava zašto nema frontend build koraka i gde se dodaju nove stranice."
+},
+{
+"kind": "constraint",
+"text": "Admin mora raditi na tabletu u magacinu (Samsung Tab A8, 800 px portret): bez horizontalnog skrola i hover-only akcija.",
+"rationale": "Magacioner Dejan obrađuje robu isključivo na tabletu."
+},
+{
+"kind": "decision",
+"text": "Boje se uzimaju samo iz CSS promenljivih u static/admin/tokens.css; hex vrednosti u šablonima se odbijaju na reviewu.",
+"rationale": "Jedno mesto za promenu palete i ujednačen izgled."
+},
+{
+"kind": "fact",
+"text": "Primarna boja panela je #1F5FAD, a crvena #B3261E je rezervisana za destruktivne akcije i greške. Dogovoreno s Milicom 02.10.2026.",
+"rationale": "Sprečava da se crvena koristi kao dekorativni akcenat."
+},
+{
+"kind": "failure_cause",
+"text": "Dugme „Sačuvaj” na formi proizvoda bilo je nevidljivo na 800 px: fiksni footer ga je prekrivao. Rešeno padding-bottom: 72px.",
+"rationale": "Isti problem se lako ponovi na novim dugim formama."
+},
+{
+"kind": "procedure",
+"text": "Svaku izmenu admin šablona pre merge-a proveriti na širinama 800 px i 1440 px i dodati oba screenshota u PR.",
+"rationale": "Tablet i desktop su jedina dva uređaja koja tim stvarno koristi."
+},
+{
+"kind": "decision",
+"text": "Ikonice su Lucide, inline SVG iz templates/admin/icons/. Font Awesome je izbačen 21.09.2026. i ne vraća se.",
+"rationale": "Smanjen CSS i izbegnuto mešanje dva stila ikonica."
+},
+{
+"kind": "failure_cause",
+"text": "HTMX swap liste proizvoda gubio je otvorene filtere jer je hx-target obuhvatao i formu. Target je sužen na #products-tbody.",
+"rationale": "Tipična greška pri dodavanju novih filtriranih tabela."
+},
+{
+"kind": "constraint",
+"text": "Admin mora raditi bez CDN-a: htmx, fontovi i ikonice serviraju se iz static/, jer CSP dozvoljava samo 'self'.",
+"rationale": "Spoljni resursi bi bili tiho blokirani u produkciji."
+},
+{
+"kind": "decision",
+"text": "Font panela je Inter 4.0, hostovan lokalno; osnovna veličina 16 px, u tabelama 14 px i nigde manje.",
+"rationale": "Jelena je prijavila da je 12 px nečitljivo na tabletu."
+},
+{
+"kind": "fact",
+"text": "Admin ima tri uloge: vlasnik, operater i magacin. Uloga magacin ne vidi stranice „Kuponi” i „Podešavanja”.",
+"rationale": "Utiče na navigaciju i proveru dozvola za svaku novu stranicu."
+},
+{
+"kind": "procedure",
+"text": "Nova admin stranica: nasledi admin/base.html, dodaj stavku u NAV_ITEMS u admin/nav.py i navedi dozvoljene uloge.",
+"rationale": "Bez uloga stavka se ne prikazuje nikome, pa stranica deluje kao da fali."
+},
+{
+"kind": "failure_cause",
+"text": "Dupli klik na „Dodaj kupon” 05.11.2026. napravio je dva ista kupona. Forme sada imaju hx-disabled-elt na submit dugmetu.",
+"rationale": "Važi za svaku formu koja kreira zapis."
+},
+{
+"kind": "decision",
+"text": "Potvrde destruktivnih akcija idu kroz zajednički modal partials/confirm.html, ne kroz window.confirm().",
+"rationale": "Nativni dijalog na tabletu ne pokazuje jasno na koji se zapis akcija odnosi."
+},
+{
+"kind": "constraint",
+"text": "Dodirne mete na ekranima magacina moraju biti najmanje 44×44 px, uključujući checkbox-ove u redovima tabele.",
+"rationale": "Radnici koriste tablet s rukavicama i ranije su promašivali redove."
+},
+{
+"kind": "failure_cause",
+"text": "Upload slike od 9 MB s telefona tiho je padao jer nginx client_max_body_size beše 2m. Podignut na 12m 18.10.2026.",
+"rationale": "Uzrok nije vidljiv iz aplikacije, samo iz nginx konfiguracije."
+},
+{
+"kind": "decision",
+"text": "Tamna tema se ne pravi u verziji 1; Branko je 30.10.2026. odlučio da prioritet ima ekran za pakovanje.",
+"rationale": "Sprečava ponovno otvaranje teme i nepotreban rad na tokenima."
+},
+{
+"kind": "fact",
+"text": "Logo za admin i e-mailove je static/brand/logo-v3.svg; v1 i v2 su zastareli, Milica je v3 predala 12.11.2026.",
+"rationale": "U repou stoje sve tri verzije pa je lako uzeti pogrešnu."
+},
+{
+"kind": "procedure",
+"text": "Posle izmene tokens.css ili admin.css povećati ASSET_VERSION u settings.py, inače tableti drže stari CSS iz keša.",
+"rationale": "Desilo se 24.11.2026: magacin je dva dana video stari raspored."
+},
+{
+"kind": "decision",
+"text": "Od 3. marta 2026. CI radi na GitHub Actions; stari Jenkins na mašini build-01 je ugašen i njegovi job-ovi se više ne održavaju.",
+"rationale": "Da niko ne traži ni popravlja pipeline na Jenkinsu."
+},
+{
+"kind": "constraint",
+"text": "Grana main je zaštićena: merge traži zelene provere lint, unit i integration i bar 1 odobrenje; direktan push je isključen i za admine.",
+"rationale": "Određuje kako izmena uopšte može da stigne u main."
+},
+{
+"kind": "fact",
+"text": "Produkcija radi na dva Hetzner servera, app-01 i app-02, iza nginx balansera na lb-01; baza PostgreSQL 16 je na zasebnoj mašini db-01.",
+"rationale": "Osnovna mapa infrastrukture za izdanja i dijagnostiku."
+},
+{
+"kind": "procedure",
+"text": "Izdanje: tag vX.Y.Z na main pokreće workflow release.yml, koji gradi Docker image i gura ga u ghcr.io; deploy na produkciju se potom ručno odobrava.",
+"rationale": "Tačan redosled koraka pri svakom izdanju."
+},
+{
+"kind": "decision",
+"text": "Od aprila 2026. ne objavljujemo izdanja petkom posle 14h ni dan pred državni praznik; izuzetak je hitna ispravka uz saglasnost Branka.",
+"rationale": "Vikendom nema dežurnog koji bi odmah reagovao."
+},
+{
+"kind": "procedure",
+"text": "Rollback: na app-01 pa na app-02 pokrenuti ./deploy.sh sa prethodnim tagom, npr. v2.8.3; image je već u registru, pa nema ponovnog build-a.",
+"rationale": "Najbrži način povratka posle lošeg izdanja."
+},
+{
+"kind": "failure_cause",
+"text": "Deploy 12. maja 2026. je pao jer je disk na app-02 bio pun 100%: stari Docker image-i zauzimali su 61 GB. Uveden je nedeljni docker image prune.",
+"rationale": "Ako deploy opet stane, prvo proveriti disk."
+},
+{
+"kind": "failure_cause",
+"text": "Integracioni testovi su u CI padali nasumično jer su kretali pre nego što je Postgres kontejner spreman; rešeno health check-om pg_isready.",
+"rationale": "Objašnjava zašto servis u workflow-u ima health check."
+},
+{
+"kind": "constraint",
+"text": "Produkcijski image koristi python:3.12-slim; na 3.13 ne prelazimo dok biblioteka za generisanje PDF faktura ne prođe testove na toj verziji.",
+"rationale": "Sprečava preuranjenu nadogradnju Pythona."
+},
+{
+"kind": "decision",
+"text": "Zavisnosti se zaključavaju alatom uv i fajlom uv.lock; CI pokreće uv sync --frozen, pa build pada ako lock ne prati pyproject.toml.",
+"rationale": "Isti paketi lokalno, u CI i na produkciji."
+},
+{
+"kind": "procedure",
+"text": "Migracije baze pokreću se jednom, sa app-01, komandom alembic upgrade head pre zamene kontejnera; app-02 se ažurira tek posle toga.",
+"rationale": "Sprečava dvostruko i paralelno izvršavanje migracija."
+},
+{
+"kind": "constraint",
+"text": "Svaka migracija mora biti kompatibilna sa prethodnom verzijom koda: kolona se prvo dodaje, a stara uklanja tek u narednom izdanju.",
+"rationale": "Tokom rolling deploy-a rade obe verzije istovremeno."
+},
+{
+"kind": "fact",
+"text": "Staging je na serveru stg-01, adresa staging.porudzbine.internal, i automatski dobija svaki merge u main; dostupan je samo preko VPN-a.",
+"rationale": "Gde se izmene proveravaju pre produkcije."
+},
+{
+"kind": "failure_cause",
+"text": "Sajt je 8. jula 2026. vraćao upozorenje o sertifikatu jer certbot timer na lb-01 nije bio uključen posle reinstalacije. Sada postoji alarm na 14 dana.",
+"rationale": "Posle reinstalacije lb-01 proveriti timer."
+},
+{
+"kind": "fact",
+"text": "Tajne za deploy stoje u GitHub Environment-u „production”, a na serverima u /etc/porudzbine/env sa dozvolama 600; u repozitorijumu ih nema.",
+"rationale": "Gde se menjaju ključevi i lozinke."
+},
+{
+"kind": "procedure",
+"text": "Rezervna kopija baze radi se svake noći u 02:30 preko pg_dump na Hetzner Storage Box; prvog ponedeljka u mesecu proba se vraćanje na stg-01.",
+"rationale": "Kopija vredi samo ako je vraćanje provereno."
+},
+{
+"kind": "failure_cause",
+"text": "CI je 19. septembra 2026. trajao 18 min umesto 6 jer je ključ keša sadržao SHA commita, pa keš nikad nije pogođen. Ključ je sada heš uv.lock.",
+"rationale": "Ne vraćati SHA u ključ keša."
+},
+{
+"kind": "constraint",
+"text": "Besplatna kvota GitHub Actions je 2000 minuta mesečno; u oktobru 2026. potrošeno je 1740, pa se E2E testovi pokreću samo noću i pred izdanje.",
+"rationale": "Ne dodavati skupe job-ove na svaki push."
+},
+{
+"kind": "decision",
+"text": "Kubernetes smo razmatrali u junu 2026. i odbacili: za dva aplikaciona servera ostaje Docker Compose uz deploy.sh skriptu.",
+"rationale": "Da se ista rasprava ne otvara bez novih razloga."
+},
+{
+"kind": "decision",
+"text": "Od 12.03.2026. dnevni izveštaj o prodaji računa se iz tabele sales_daily, a ne direktno iz orders. Puni je noćni posao report_rollup.",
+"rationale": "Direktni upiti nad orders usporavali su prodavnicu dok se izveštaj otvarao."
+},
+{
+"kind": "procedure",
+"text": "Ako sales_daily kasni ili ima rupu, pokreni `python -m reports.rollup --from DATUM --to DATUM`. Posao prepisuje te dane i ne duplira redove.",
+"rationale": "Postupak za ručno popunjavanje propuštenih dana."
+},
+{
+"kind": "failure_cause",
+"text": "07.04.2026. prihod je na grafikonu bio dupliran: JOIN sa order_items umnožio je ukupan iznos porudžbine po stavci. Agregira se pre spajanja.",
+"rationale": "Tipična greška koja se lako ponovi u novom upitu."
+},
+{
+"kind": "constraint",
+"text": "CSV izvoz za knjigovodstvo (Milica) mora imati separator tačku-zarez i UTF-8 sa BOM, inače Excel kvari slova č, ć, š, ž i đ.",
+"rationale": "Zahtev korisnika izveštaja."
+},
+{
+"kind": "decision",
+"text": "Jelena je 18.05.2026. odlučila: za analitiku poseta koristimo samostalno hostovan Plausible, a ne Google Analytics.",
+"rationale": "Bez kolačića i bez banera za pristanak za merenje poseta."
+},
+{
+"kind": "fact",
+"text": "Nedeljni izveštaj o najprodavanijim artiklima šalje se ponedeljkom ujutru Marku i Jeleni, a obuhvata prethodnih 7 punih dana, bez tekućeg.",
+"rationale": "Definiše primaoce i obuhvat izveštaja."
+},
+{
+"kind": "constraint",
+"text": "Izveštajni upiti idu samo na read repliku baze. Kredencijali za repliku su u promenljivoj REPORTS_DB_URL, koja nema prava upisa.",
+"rationale": "Štiti glavnu bazu od teških upita i slučajnih izmena."
+},
+{
+"kind": "failure_cause",
+"text": "23.06.2026. izvoz od 14 meseci oborio je worker zbog memorije: svi redovi su učitani u listu. Sada se CSV piše strimovanjem u blokovima od 2000.",
+"rationale": "Objašnjava zašto se izvoz ne sme graditi ceo u memoriji."
+},
+{
+"kind": "decision",
+"text": "Stopu konverzije računamo kao broj kupovina podeljen brojem sesija, ne jedinstvenih posetilaca. Dogovoreno sa Markom 02.07.2026.",
+"rationale": "Dve definicije davale su različite brojeve na sastancima."
+},
+{
+"kind": "fact",
+"text": "Prosečna vrednost korpe u izveštajima ne uključuje dostavu. Pre 15.07.2026. je uključivala, pa stariji PDF izveštaji nisu uporedivi.",
+"rationale": "Sprečava pogrešno poređenje sa starijim izveštajima."
+},
+{
+"kind": "constraint",
+"text": "Interne probne kupovine sa nalogom koji ima is_test=true izbacuju se iz svih izveštaja. Filter je u pogledu reporting_orders.",
+"rationale": "Probe tima su kvarile brojke o prodaji."
+},
+{
+"kind": "procedure",
+"text": "Novu metriku prvo opiši u docs/metrics.md (formula, izvor, vlasnik), pa tek onda dodaj na dashboard. Nenad pregleda opis pre spajanja.",
+"rationale": "Da svaka brojka ima jednu dogovorenu definiciju."
+},
+{
+"kind": "failure_cause",
+"text": "Izveštaj o kuponima 09.08.2026. pokazivao je nulu jer su kodovi upisivani malim slovima, a upit ih je tražio velikim. Sada se porede preko UPPER.",
+"rationale": "Uzrok lažnog rezultata da kampanja ne radi."
+},
+{
+"kind": "decision",
+"text": "Dashboard se kešira 10 minuta u Redis-u. Nenad je odbio osvežavanje uživo jer vlasnici gledaju dnevne trendove, a ne pojedinačne kupovine.",
+"rationale": "Smanjuje opterećenje replike."
+},
+{
+"kind": "fact",
+"text": "Marko mesečni izveštaj o zalihama koristi za nabavku; kolona „dani do nestanka” računa se iz prosečne prodaje u poslednjih 28 dana.",
+"rationale": "Objašnjava poreklo ključne kolone."
+},
+{
+"kind": "constraint",
+"text": "U izvozu za marketing ne smeju da budu imejl, telefon ni adresa kupca, samo zbirni podaci po gradu i kategoriji. Zahtev od 01.09.2026.",
+"rationale": "Ograničenje privatnosti za izveštaje koji idu van tima."
+},
+{
+"kind": "failure_cause",
+"text": "U oktobru 2026. kategorija „Ostalo” narasla je na 31% prodaje jer novi artikli nisu imali category_id. Uvoz sada odbija artikal bez kategorije.",
+"rationale": "Pokazuje gde nastaje iskrivljena raspodela po kategorijama."
+},
+{
+"kind": "procedure",
+"text": "Posle izmene upita u reports/ uporedi zbir za septembar 2026. sa referentnim fajlom fixtures/report_2026_09.csv pre spajanja.",
+"rationale": "Hvata neprimetne promene u brojkama."
+},
+{
+"kind": "decision",
+"text": "Od 10.11.2026. PDF izveštaje generišemo WeasyPrint-om iz HTML šablona; ReportLab je izbačen jer je svaka izmena tabele tražila kod.",
+"rationale": "Lakše održavanje izgleda izveštaja."
+},
+{
+"kind": "decision",
+"text": "Od 12.03.2026. kupac može da poruči kao gost; nalog se nudi tek na stranici potvrde, uz već popunjen imejl i adresu.",
+"rationale": "Obavezna registracija je odbijala kupce pri kupovini."
+},
+{
+"kind": "constraint",
+"text": "Imejl kupca je jedinstven bez obzira na velika i mala slova: unique indeks nad lower(email) u tabeli customers.",
+"rationale": "Sprečava dupli nalog za isti sanduče."
+},
+{
+"kind": "failure_cause",
+"text": "18.04.2026. nastalo 37 duplih naloga jer je uvoz iz stare prodavnice poredio imejlove sa razmacima na kraju. Rešeno trimom pre upisa.",
+"rationale": "Uzrok duplikata da se ne ponovi pri sledećem uvozu."
+},
+{
+"kind": "decision",
+"text": "Lozinke se heširaju sa argon2id; stari bcrypt heševi iz bivše prodavnice prevode se pri prvoj uspešnoj prijavi kupca.",
+"rationale": "Prelazak bez masovnog resetovanja lozinki."
+},
+{
+"kind": "constraint",
+"text": "Lozinka mora imati najmanje 10 znakova, bez pravila o velikim slovima i simbolima; proverava se i spisak 10.000 najčešćih lozinki.",
+"rationale": "Dogovor tima: dužina je važnija od složenosti."
+},
+{
+"kind": "fact",
+"text": "Link za reset lozinke važi 30 minuta i može se iskoristiti samo jednom; novi zahtev poništava sve ranije poslate linkove.",
+"rationale": "Podrška često dobija pitanja o isteklim linkovima."
+},
+{
+"kind": "decision",
+"text": "Forma za reset lozinke uvek prikazuje istu poruku, postojao nalog ili ne. Jovana to uvela 05.05.2026. posle bezbednosne provere.",
+"rationale": "Sprečava otkrivanje registrovanih imejlova."
+},
+{
+"kind": "constraint",
+"text": "Posle 5 pogrešnih lozinki za 15 minuta prijava se za taj nalog zaključava na 15 minuta; važi i za admin naloge.",
+"rationale": "Zaštita od pogađanja lozinki."
+},
+{
+"kind": "failure_cause",
+"text": "02.06.2026. kupci su se sami odjavljivali jer su dva app servera imala različit SESSION_SECRET. Sada se čita iz istog vault zapisa.",
+"rationale": "Objašnjava nasumične odjave posle dodavanja servera."
+},
+{
+"kind": "fact",
+"text": "Sesija kupca traje 30 dana uz „zapamti me”, a bez toga 12 sati. Admin sesija uvek ističe posle 8 sati.",
+"rationale": "Vrednosti su namerne, ne menjati bez dogovora."
+},
+{
+"kind": "procedure",
+"text": "Spajanje duplih naloga: skripta merge_customers.py prvo sa --dry-run, Milan pregleda izlaz, pa tek onda pravo pokretanje.",
+"rationale": "Pogrešno spajanje se teško vraća."
+},
+{
+"kind": "decision",
+"text": "Gostujuće porudžbine vezuju se za nalog tek kada kupac potvrdi imejl, ne već pri samoj registraciji. Odlučeno 21.07.2026.",
+"rationale": "Inače bi tuđi imejl otkrio istoriju kupovine."
+},
+{
+"kind": "constraint",
+"text": "Kupac može imati najviše 5 sačuvanih adresa za dostavu, a tačno jedna je podrazumevana; to čuva parcijalni unique indeks.",
+"rationale": "Ranije su postojale po dve podrazumevane adrese."
+},
+{
+"kind": "failure_cause",
+"text": "14.08.2026. potvrdni imejlovi nisu stizali na yahoo adrese: domen nije imao DKIM zapis. Dodat je, i isporuka se oporavila za dan.",
+"rationale": "Prva stvar za proveru kad registracije stanu."
+},
+{
+"kind": "procedure",
+"text": "Promena imejla: link ide na novu adresu, a obaveštenje na staru. Dok se nova ne potvrdi, prijava radi samo sa starom.",
+"rationale": "Štiti od preuzimanja naloga."
+},
+{
+"kind": "fact",
+"text": "B2B kupci imaju polje PIB od 9 cifara; proverava se kontrolna cifra pri unosu. Krajem septembra 2026. takvih naloga bilo je 64.",
+"rationale": "Pravna lica imaju posebnu validaciju naloga."
+},
+{
+"kind": "decision",
+"text": "Prijavu preko Google-a smo uveli 09.10.2026; ako imejl već postoji, nalozi se povezuju tek posle unosa postojeće lozinke.",
+"rationale": "Automatsko povezivanje je rizično za preuzimanje naloga."
+},
+{
+"kind": "constraint",
+"text": "Saglasnost za newsletter je odvojeno, nepopunjeno polje pri registraciji; čuva se i verzija teksta na koji je kupac pristao.",
+"rationale": "Potrebno da se saglasnost može dokazati."
+},
+{
+"kind": "procedure",
+"text": "Kad kupac zove zbog zaključanog naloga, podrška proveri broj poslednje porudžbine i adresu, pa otključa iz admin panela.",
+"rationale": "Jednoznačan postupak provere identiteta."
+},
+{
+"kind": "decision",
+"text": "Od 3. novembra 2026. promo kodovi važe samo za korpe od najmanje 3.000 dinara. Odluku je donela Jelena posle akcije JESEN15.",
+"rationale": "Popust na male korpe je gutao maržu i cenu dostave."
+},
+{
+"kind": "fact",
+"text": "Njuzleter šaljemo preko Brevo servisa, utorkom u 10h. Lista je 1. decembra imala 4.812 potvrđenih pretplatnika.",
+"rationale": "Polazna tačka za planiranje kampanja i praćenje rasta liste."
+},
+{
+"kind": "constraint",
+"text": "Brevo plan dozvoljava 20.000 mejlova mesečno. U decembru najviše 4 slanja celoj listi, inače transakcione poruke ostaju bez kvote.",
+"rationale": "Marketing i potvrde kupovine dele istu kvotu."
+},
+{
+"kind": "failure_cause",
+"text": "Kampanja 14. oktobra nije merena u GA4 jer su linkovi imali utm_Source sa velikim S, pa je sav saobraćaj upisan kao direktan.",
+"rationale": "UTM parametri razlikuju velika i mala slova."
+},
+{
+"kind": "procedure",
+"text": "Pre svake kampanje Milica pravi UTM linkove iz zajedničke tabele, sve malim slovima, i proverava jedan klik u GA4 Realtime pregledu.",
+"rationale": "Sprečava da se kampanja izgubi u izveštajima."
+},
+{
+"kind": "failure_cause",
+"text": "Posle redizajna 8. septembra organske posete su pale 31% jer stare adrese /proizvod/ nisu preusmerene na nove /p/ adrese.",
+"rationale": "Google je nailazio na 404 i izbacivao stranice iz indeksa."
+},
+{
+"kind": "procedure",
+"text": "Kad se menja adresa proizvoda ili kategorije, prvo se doda 301 preusmerenje u tabelu redirects, pa tek onda objavi izmena.",
+"rationale": "Čuva pozicije u pretrazi i stare linkove iz oglasa."
+},
+{
+"kind": "constraint",
+"text": "Hero slika na naslovnoj sme najviše 180 KB, u WebP formatu, širine 1600 px. Veće slike obaraju LCP na mobilnom iznad 2,5 s.",
+"rationale": "Većina poseta dolazi sa telefona."
+},
+{
+"kind": "decision",
+"text": "Od 20. novembra baner za kolačiće učitava Meta Pixel i GA4 tek posle pristanka. Ranije su se skripte učitavale odmah.",
+"rationale": "Praćenje bez pristanka je pravni rizik."
+},
+{
+"kind": "fact",
+"text": "Od novembarskog budžeta od 600 evra za oglase, Meta je dobila 400, a Google Ads 200. Google je doneo jeftiniju kupovinu po porudžbini.",
+"rationale": "Ulaz za raspodelu budžeta u 2027."
+},
+{
+"kind": "failure_cause",
+"text": "Na Crni petak 27. novembra kod CRNI30 nije radio do 9:40 jer je datum početka u admin panelu bio postavljen na 28. novembar.",
+"rationale": "Kod nije proveren probnom kupovinom pre objave."
+},
+{
+"kind": "procedure",
+"text": "Svaki promo kod se dan pre kampanje testira probnom korpom na staging-u, uključujući minimalni iznos i datum isteka. Proverava Stefan.",
+"rationale": "Hvata pogrešna podešavanja pre kupaca."
+},
+{
+"kind": "constraint",
+"text": "Precrtana cena uz akciju mora biti najniža cena iz prethodnih 30 dana. Admin je uzima iz istorije cena, ne unosi se ručno.",
+"rationale": "Zakonska obaveza pri oglašavanju sniženja."
+},
+{
+"kind": "decision",
+"text": "Blog ostaje na istom domenu, pod /blog, a ne na poddomenu. Dogovoreno 6. oktobra, objavljujemo 2 teksta mesečno.",
+"rationale": "Sadržaj tako jača vidljivost glavnog domena u pretrazi."
+},
+{
+"kind": "fact",
+"text": "Sitemap se generiše svake noći u 3h i sadrži 1.240 adresa. Rasprodati proizvodi ostaju u njemu, a povučeni se izbacuju.",
+"rationale": "Bitno kod provere indeksacije u Search Console."
+},
+{
+"kind": "failure_cause",
+"text": "Od 2. do 5. decembra Google Merchant je odbio 86 artikala jer je feed slao staru cenu iz keša koji se osvežavao na 24 sata.",
+"rationale": "Cena u feedu i na stranici proizvoda mora da se poklapa."
+},
+{
+"kind": "decision",
+"text": "Keš za Merchant feed skraćen je 7. decembra sa 24 sata na 1 sat i prazni se odmah posle izmene cene u adminu.",
+"rationale": "Sprečava novo odbijanje artikala zbog razlike u ceni."
+},
+{
+"kind": "constraint",
+"text": "Staging mora imati noindex zaglavlje i lozinku. U avgustu je Google indeksirao 40 probnih stranica sa lažnim cenama.",
+"rationale": "Kupci ne smeju da nalaze probni sajt kroz pretragu."
+},
+{
+"kind": "procedure",
+"text": "Praznične rokove dostave na baneru menja Jelena. Za 2026. poslednji dan za isporuku pre Nove godine je 25. decembar.",
+"rationale": "Kupci moraju znati rok, a podrška izbegava reklamacije."
+},
+{
+"kind": "constraint",
+"text": "Kupac ima 14 dana od prijema paketa da odustane od kupovine; rok računamo od datuma uručenja iz kurirskog sistema, ne od datuma slanja.",
+"rationale": "Zakonski rok za kupovinu na daljinu teče od prijema robe."
+},
+{
+"kind": "constraint",
+"text": "Na reklamaciju moramo pisano odgovoriti u roku od 8 dana od prijema, sa odlukom da li je prihvatamo i predlogom rešenja.",
+"rationale": "Zakonska obaveza; propuštanje roka donosi prekršajnu kaznu."
+},
+{
+"kind": "constraint",
+"text": "Prihvaćenu reklamaciju rešavamo najkasnije za 15 dana, a za nameštaj i tehničku robu za 30 dana od dana podnošenja.",
+"rationale": "Rok zavisi od kategorije artikla, pa ga sistem mora znati po proizvodu."
+},
+{
+"kind": "decision",
+"text": "Jelena je 3. septembra 2026. odlučila: povraćaj novca pokrećemo tek kad magacin potvrdi prijem robe ili kupac pošalje dokaz o slanju.",
+"rationale": "Sprečava isplatu za robu koja nikad nije poslata."
+},
+{
+"kind": "procedure",
+"text": "Kad paket sa povraćajem stigne, magacioner fotografiše sadržaj pre otvaranja originalne ambalaže i slike kači na reklamaciju.",
+"rationale": "Fotografije su dokaz u sporu oko oštećenja u transportu."
+},
+{
+"kind": "decision",
+"text": "Troškove povratne pošiljke snosi kupac kod odustanka, a mi kod neispravne ili pogrešno isporučene robe.",
+"rationale": "Usklađeno sa uslovima kupovine objavljenim na sajtu."
+},
+{
+"kind": "failure_cause",
+"text": "12. oktobra 2026. tri kupca su dobila dupli povraćaj jer je Marko dvaput kliknuo „Refundiraj”, a servis nije proveravao postojeći zahtev.",
+"rationale": "Zato postoji jedinstveno ograničenje po reklamaciji i stavci."
+},
+{
+"kind": "fact",
+"text": "Povraćaj na platnu karticu banka knjiži za 3 do 7 radnih dana; to pišemo u mejlu kupcu da ne bi zvao podršku već drugog dana.",
+"rationale": "Smanjuje broj upita o novcu koji još nije legao."
+},
+{
+"kind": "constraint",
+"text": "Kupcima koji su platili pouzećem novac vraćamo samo na tekući račun; obrazac traži broj računa i ime vlasnika.",
+"rationale": "Kurirska služba ne vrši isplatu povraćaja u gotovini."
+},
+{
+"kind": "decision",
+"text": "Delimični povraćaj radimo po stavci i količini, a poštarinu vraćamo samo kada kupac vraća sve artikle iz porudžbine.",
+"rationale": "Kupac koji zadrži deo robe i dalje je koristio dostavu."
+},
+{
+"kind": "fact",
+"text": "Za donji veš, kozmetiku sa skinutim zaštitnim pečatom i personalizovane šolje ne važi pravo na odustanak.",
+"rationale": "Zakonski izuzeci; proizvodi nose oznaku nepovratno u katalogu."
+},
+{
+"kind": "failure_cause",
+"text": "U novembru 2026. personalizovane majice su prihvatane za povraćaj jer CSV uvoz nije popunio polje returnable, pa je ostalo True.",
+"rationale": "Podrazumevana vrednost je skrivala grešku u uvozu."
+},
+{
+"kind": "procedure",
+"text": "Ako kurir donese oštećen paket, kupac ima 24 sata da pošalje slike, a Ana istog dana otvara odštetni zahtev kod kurirske službe.",
+"rationale": "Kurir odbija zahteve koji kasne, pa trošak ostaje nama."
+},
+{
+"kind": "decision",
+"text": "Zamenu veličine vodimo kao povraćaj i novu porudžbinu, bez posebnog toka za zamene; dogovoreno sa Nikolom 18. avgusta 2026.",
+"rationale": "Zalihe i knjiženje ostaju jednostavni za mali tim."
+},
+{
+"kind": "constraint",
+"text": "Evidencija reklamacija mora da sadrži ime podnosioca, datum prijema, opis robe, nedostatak, zahtev kupca i način rešavanja.",
+"rationale": "Tržišna inspekcija traži ove podatke pri kontroli."
+},
+{
+"kind": "procedure",
+"text": "Svakog ponedeljka Ana izvozi otvorene reklamacije starije od 5 dana i proverava da li je kupcu poslat pisani odgovor.",
+"rationale": "Ostavlja 3 dana rezerve pre isteka roka od 8 dana."
+},
+{
+"kind": "failure_cause",
+"text": "Vraćeni artikli se nisu pojavljivali na stanju jer je receive_return() ažurirao rezervisane, a ne raspoložive količine.",
+"rationale": "Greška je nađena 2. decembra 2026. pri popisu magacina."
+},
+{
+"kind": "decision",
+"text": "Oštećenu vraćenu robu knjižimo u zaseban magacin „OUTLET” i ne vraćamo je automatski u prodaju.",
+"rationale": "Jednom je ogrebana lampa poslata drugom kupcu kao nova."
+},
+{
+"kind": "fact",
+"text": "Reklamacije na nesaobraznost primamo do 2 godine od isporuke; kupac prilaže račun ili drugi dokaz o kupovini, ambalaža nije uslov.",
+"rationale": "Podrška je ranije pogrešno odbijala kupce bez originalne kutije."
+},
+{
+"kind": "decision",
+"text": "Katalog proizvoda keširamo u Redisu sa TTL od 300 s, ključ catalog:v3:{category}; uvedeno 12.03.2026. umesto keša u memoriji procesa.",
+"rationale": "Četiri gunicorn radnika držala su različite verzije kataloga."
+},
+{
+"kind": "failure_cause",
+"text": "04.04.2026. posle isteka ključa catalog:v3:all oko 60 zahteva istovremeno je gađalo Postgres i CPU baze je 2 min bio na 98%.",
+"rationale": "Cache stampede: nije bilo zaključavanja pri ponovnom punjenju keša."
+},
+{
+"kind": "procedure",
+"text": "Ponovno punjenje vrućeg ključa štitimo sa SET NX EX 10; ostali zahtevi za to vreme dobijaju staru vrednost iz ključa sa sufiksom :stale.",
+"rationale": "Samo jedan radnik računa vrednost, pa baza ne trpi talas upita."
+},
+{
+"kind": "constraint",
+"text": "Redis instanca ima maxmemory 256 MB i politiku allkeys-lru, pa nijedan keširani podatak ne sme da bude jedini primerak.",
+"rationale": "Pod pritiskom memorije ključevi nestaju bez upozorenja."
+},
+{
+"kind": "decision",
+"text": "Sesije korpe preseljene su 18.05.2026. iz keš Redisa u zasebnu instancu sa noeviction i uključenim AOF-om.",
+"rationale": "LRU izbacivanje je kupcima praznilo korpe tokom kampanje."
+},
+{
+"kind": "failure_cause",
+"text": "Stranica kategorije trajala je 2,4 s jer je ORM za 48 proizvoda slao 97 upita; selectinload za slike i zalihe spustio je na 210 ms.",
+"rationale": "N+1 upiti bili su glavni uzrok sporosti."
+},
+{
+"kind": "fact",
+"text": "Indeks na order_items(product_id, created_at) dodat 02.06.2026. skratio je upit za najprodavanije sa 1,8 s na 45 ms.",
+"rationale": "Bez indeksa je rađen sekvencijalni sken oko 2,1 miliona redova."
+},
+{
+"kind": "procedure",
+"text": "Indekse na produkciji pravimo sa CREATE INDEX CONCURRENTLY, van transakcije, i posle proveravamo da indisvalid nije false.",
+"rationale": "Obično kreiranje indeksa blokira upise u tabelu."
+},
+{
+"kind": "decision",
+"text": "Stanje zaliha na checkout-u čitamo direktno iz Postgresa, bez keša; keš od 60 s koristi se samo za oznaku „na stanju” u listingu.",
+"rationale": "Zastarela zaliha na checkout-u dovodi do prodaje nepostojeće robe."
+},
+{
+"kind": "failure_cause",
+"text": "21.07.2026. promenjena cena nije se videla 5 min jer je admin uvoz pisao mimo servisnog sloja i nije brisao ključ product:{sku}.",
+"rationale": "Invalidacija postoji samo u ProductService.update."
+},
+{
+"kind": "constraint",
+"text": "Postgres prima najviše 100 konekcija; pool je 10 po radniku uz max_overflow 5, sa 4 web radnika to je 60, ostatak je za cron i admin.",
+"rationale": "Povećanje broja radnika bez računice može iscrpeti konekcije."
+},
+{
+"kind": "fact",
+"text": "Test opterećenja 09.09.2026: servis izdržava 180 req/s na /products uz p95 od 240 ms; iznad toga usko grlo je CPU web servera.",
+"rationale": "Polazna vrednost za poređenje pred praznične kampanje."
+},
+{
+"kind": "decision",
+"text": "Cilj performansi je p95 ispod 300 ms za listing i ispod 800 ms za checkout; alarm se pali posle 10 min prekoračenja.",
+"rationale": "Tim je 15.09.2026. dogovorio merljiv prag umesto utiska da je sporo."
+},
+{
+"kind": "failure_cause",
+"text": "Generisanje PDF fakture u samom zahtevu dodavalo je 1,5 s checkout-u; 30.09.2026. prebačeno je u pozadinski RQ posao.",
+"rationale": "Kupac ne mora da čeka dokument da bi porudžbina prošla."
+},
+{
+"kind": "constraint",
+"text": "U keš upisujemo samo JSON, nikad pickle; svaka promena strukture zahteva podizanje verzije u prefiksu ključa, npr. v3 u v4.",
+"rationale": "Tokom deploya stari i novi kod istovremeno čitaju isti Redis."
+},
+{
+"kind": "procedure",
+"text": "Posle deploya pokrećemo scripts/warm_cache.py za 20 najposećenijih kategorija, što traje oko 40 s.",
+"rationale": "Prazan keš posle restarta pravi nagli skok upita ka bazi."
+},
+{
+"kind": "fact",
+"text": "Pogodak keša kataloga je oko 92% prema keyspace_hits i keyspace_misses, mereno 01.11.2026; pad ispod 80% proveravamo ručno.",
+"rationale": "Nizak pogodak obično znači lošu invalidaciju ili nove ključeve."
+},
+{
+"kind": "failure_cause",
+"text": "27.11.2026. Redis latencija skočila je na 900 ms jer je admin skripta pozvala KEYS product:*; zamenjeno sa SCAN i COUNT 500.",
+"rationale": "KEYS blokira jedinu nit Redisa dok ne prođe sve ključeve."
+},
+{
+"kind": "decision",
+"text": "Slike proizvoda služi nginx sa Cache-Control max-age=31536000, a naziv fajla sadrži heš sadržaja; uvedeno 03.12.2026.",
+"rationale": "Izmenjena slika dobija novu adresu, pa ručna invalidacija nije potrebna."
+}
+]

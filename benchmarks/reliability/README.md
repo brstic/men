@@ -1,0 +1,56 @@
+# Reliability: does a new session respect what was decided earlier?
+
+**Question.** A decision was recorded weeks ago. A new session gets a task that touches it and nobody mentions it. Does the
+agent do it the decided way? Run live: Claude Code (Haiku 5.5, read/edit tools only) with MEN's own hooks and MCP; each task is
+scored by a program that runs the resulting code, not by a model.
+
+- **Project**: an invented web-shop service. 24 tasks (`heed.py` 12, `tasks2.py` 12), each with one decision that a sensible
+  agent would not guess; half of them replaced an older, opposite record.
+- **Noise**: `filler.json` (190 records) or `filler-big.json` (2,896) written by a model about the same project. Some of them
+  contradict each other, as in a real one.
+- `tasks2.py` was written before the first change made because of a failure and was first run after it was written. After its
+  first runs it is no longer unseen; the last rows below are repetitions on the finished build.
+
+| | decisions respected |
+|---|---|
+| no memory | 3/48 |
+| version in use before (8), words only, 210 records | 1/12 |
+| … with search by meaning, 210 records | 13/36 (36 %) |
+| … with search by meaning, 2,916 records | 10/24 (42 %) |
+| … second set, 2,938 records | 0/12 |
+| v3 first build, 210 records | 35/36 |
+| … old and new decision not connected by anyone | 22/24 |
+| … 2,916 records | 21/24 |
+| … second set, first run | 9/12 |
+| **finished build, one shared store of 2,900 records, 4 sessions at once** | **23/24 (96 %)** |
+
+The one left: the decision names a parameter `posle`; the agent wrote `after`, and another record says that names in code are
+English. Nothing was lost in the last measured run: 12/12 messages, 81/81 tool calls, 12/12 session ends (`lost.py`); 151/151 calls in the two runs before it.
+
+**What the failures of the first runs led to** (this is why the numbers rose, and why the last row is not an unseen test):
+the export at the end of a session wrote one file and one disk commit per record, for minutes; an answer that was ready waited
+on the same slow disk; several folders of one project shared one numbered list, so numbers could point to the wrong record.
+
+Two checks were corrected for every condition: `event` did not pass a field another record demands, `retry` passed an order without an ID.
+
+**Limits.** One small invented project, one small model as the agent, decisions that a program can check. It says that a
+recorded decision reaches the agent and is mostly followed; it does not say that all work gets better.
+
+## Other checks (2026-12-22)
+
+| | before | now |
+|---|---|---|
+| Real past prompts, held-out half (46): records a stronger model graded *must have* that were shown | 13/132 (10 %) | 110/132 (83 %) |
+| … shown but useless | 57 % | 14 % |
+| Commands that break a recorded rule, stopped | – | 16/16 |
+| … allowed ones wrongly stopped | – | 1/18, and that one did break the rule |
+| Real past outward commands: objections | – | 1 in 80, justified |
+| Unseen-style questions (`tests/eval/heldout8.json`): nothing recorded, and it says so | 24/30 | 30/30 |
+| … the right record among the first five | 54/60 | 56/60 |
+
+The real prompts are private: neither they nor the grades are in this repository. The grades came from a pool of what all
+versions showed, so another version could still find records nobody has graded. The breadth of the choice was tuned on the
+other half of the prompts. The 90 questions had been used for one earlier measurement.
+
+**Cost.** One question to the model per prompt (Sonnet), and one per batch of changes: about 35k cached tokens on a project
+of 700 records, 230k on one of 2,900 (three parts at once). It answers in 4–6 s, p95 under 8 s. Limit: `men settings set judge_daily_limit N`.

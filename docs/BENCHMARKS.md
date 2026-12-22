@@ -5,6 +5,11 @@
 **Does it make an agent solve more?** Not shown: 77.2 % solved without memory, 77.2 % with v3, 78.9 % with v2 (19 repository tasks,
 3 runs each, all differences within chance). See [benchmarks/vibemem/RESULTS.md](../benchmarks/vibemem/RESULTS.md).
 
+## 2026-12-22 — reliability
+
+Are earlier decisions respected by a new session: 23/24 on a project of 2,900 records (the version before: 10/24 and 0/12, no memory: 3/48).
+Method, all runs and limits: [benchmarks/reliability](../benchmarks/reliability/README.md).
+
 ## 2026-12-22 — MEN v3: search
 
 ### Unseen questions, first run

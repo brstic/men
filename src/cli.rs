@@ -1865,6 +1865,8 @@ pub fn status(c: &Option<PathBuf>, all: bool) -> Result<Value> {
         let rows: Vec<Value> = s.query_map([], |r| Ok(json!({"project": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "worktree": r.get::<_, String>(2)?})))?.collect::<Result<Vec<_>, _>>()?;
         v["projects"] = json!(rows);
     }
+    let m = |k: &str| st.meta_get(k).ok().flatten();
+    v["judge"] = json!({"on": crate::judge::enabled(&st), "model": crate::judge::model(&st), "calls_today": crate::judge::calls_today(&st), "daily_limit": crate::judge::daily_limit(&st), "last_answer": m("judge_ok"), "last_error": m("judge_error")});
     Ok(v)
 }
 
@@ -1928,6 +1930,15 @@ fn render_status(v: &Value) -> String {
             ),
         }
     ));
+    let g = &v["judge"];
+    if g.is_object() {
+        let when = |k: &str| g[k].as_str().and_then(|t| t.split(' ').next()).and_then(crate::util::parse_iso);
+        let why = if g["calls_today"].as_i64() >= g["daily_limit"].as_i64() { " (the daily limit is reached: men settings set judge_daily_limit N)" } else if g["on"] == true { "" } else { " (men feature judge on)" };
+        s.push_str(&format!("decisions chosen by a model: {}{why} · {} of {} calls today\n", if g["on"] == true { "on" } else { "OFF, words only" }, g["calls_today"], g["daily_limit"]));
+        if when("last_error") > when("last_answer") {
+            s.push_str(&format!("WARNING the last question to it failed, search answered instead: {}\n", g["last_error"].as_str().unwrap_or("")));
+        }
+    }
     if let Some(d) = v["degraded"].as_str() {
         s.push_str(&format!("WARNING degraded: {d}\n"));
     }
