@@ -151,6 +151,17 @@ pub fn inward(agent: &str, event: &str, inp: &Value) -> Option<(String, Value)> 
                 "read_file" | "Read" => ("Read".into(), ti.clone()),
                 t => (t.to_string(), ti.clone()),
             };
+            if ev != "PreToolUse" && name != "Bash" {
+                // what was written, only for the check against earlier decisions (it is not recorded)
+                let t: Vec<&str> = if theirs == "apply_patch" {
+                    ["command", "patch", "input"].iter().find_map(|k| ti[*k].as_str()).into_iter().flat_map(|p| p.lines()).filter_map(|l| l.strip_prefix('+')).collect()
+                } else {
+                    ["content", "contents", "new_string"].iter().filter_map(|k| ti[*k].as_str()).collect()
+                };
+                if !t.is_empty() && matches!(name.as_str(), "Edit" | "Write") {
+                    o["change"] = json!(t.join("\n"));
+                }
+            }
             if name != "Bash" {
                 // contents of files do not belong in the journal, only their paths
                 for k in ["content", "contents", "old_string", "new_string", "patch"] {

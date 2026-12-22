@@ -24,7 +24,7 @@ pub fn put(home: &Path, scope: &str, data: &[u8]) -> Result<String> {
     put_opts(home, scope, data, true)
 }
 
-fn plain_fsync(f: &File) -> Result<()> {
+pub fn plain_fsync(f: &File) -> Result<()> {
     use std::os::fd::AsRawFd;
     if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
         bail!("fsync: {}", std::io::Error::last_os_error());

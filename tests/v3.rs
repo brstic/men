@@ -599,6 +599,56 @@ fn a_command_against_a_decision_is_stopped_once() {
     assert!(c.contains("one of the last changes seems to go against") && c.contains("never to origin"), "{c}");
 }
 
+/// The same for Codex, Gemini CLI and Cursor, each in its own words.
+#[test]
+fn other_agents_are_told_the_decisions_too() {
+    let mut e = Env::new("agents-judge");
+    let r = repo(&e);
+    judged(&mut e);
+    e.tool(&r, "men_remember", json!({"kind": "constraint", "text": "Push only to the remote lan, never to origin"}));
+    let ev = |a: &str, name: &str, mut p: Value| {
+        p[if a == "cursor" { "conversation_id" } else { "session_id" }] = json!(format!("{a}-1"));
+        p["cwd"] = json!(r);
+        e.run(&r, &["hook", name, "--agent", a, "--global"], &p.to_string(), &[]).stdout
+    };
+    for (a, start, prompt, before, tool) in [("codex", "SessionStart", "UserPromptSubmit", "PreToolUse", "Bash"), ("gemini", "SessionStart", "BeforeAgent", "BeforeTool", "run_shell_command"), ("cursor", "sessionStart", "beforeSubmitPrompt", "preToolUse", "Shell")] {
+        conf(&e, "PICK=lan");
+        ev(a, start, json!({}));
+        let o = ev(a, prompt, json!({"prompt": "finish the parser and send it"}));
+        if a == "cursor" {
+            // takes nothing with the prompt: it comes with the first tool result
+            assert_eq!(serde_json::from_str::<Value>(&o).unwrap()["continue"], true, "{o}");
+            let o = ev(a, "postToolUse", json!({"tool_name": "Shell", "tool_use_id": "r1", "tool_input": {"command": "ls"}, "tool_output": "a"}));
+            assert!(o.contains("never to origin"), "{a}: {o}");
+        } else {
+            let v: Value = serde_json::from_str(&o).expect(&o);
+            assert_eq!(v["hookSpecificOutput"]["hookEventName"], prompt);
+            assert!(o.contains("never to origin"), "{a}: {o}");
+        }
+        conf(&e, "PICK=lan AGAINST='the record says lan, this goes to origin'");
+        let push = json!({"tool_name": tool, "tool_use_id": "p1", "tool_input": {"command": "git push origin main"}});
+        let o = ev(a, before, push.clone());
+        assert!(o.contains("deny") && o.contains("this goes to origin"), "{a}: {o}");
+        let mut again = push;
+        again["tool_use_id"] = json!("p2");
+        assert!(!ev(a, before, again).contains("deny"), "{a}: the second time it goes through");
+    }
+    // a patch written by Codex is looked at afterwards; its text is not recorded
+    let patch = json!({"tool_name": "apply_patch", "tool_input": {"command": "*** Begin Patch\n*** Add File: src/other.py\n+REMOTE = 'origin-zzq'\n*** End Patch"}, "tool_response": {"output": "ok"}});
+    fs::write(r.join("src/other.py"), "REMOTE = 'origin-zzq'\n").unwrap();
+    for t in ["w1", "w2"] {
+        let mut p = patch.clone();
+        p["tool_use_id"] = json!(t);
+        let o = ev("codex", "PostToolUse", p);
+        if t == "w2" {
+            assert!(o.contains("seems to go against") && o.contains("never to origin"), "{o}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+    }
+    let n: i64 = e.db().query_row("SELECT count(*) FROM events WHERE instr(payload||summary, 'origin-zzq')", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
+}
+
 /// The disk with the store does not answer at all: the decisions still arrive, from the copy on the user's
 /// own disk, the message is not lost, and what is forgotten leaves the copy too.
 #[test]

@@ -240,6 +240,8 @@ fn rules() -> &'static Vec<Rule> {
                 1,
             ),
             // handed over without "is": "here is the token, remember it 9f3c…", "evo ti lozinka za ftp pX7…" (see `handed`)
+            // a login pasted as it is: a line with ftp/ssh, then "user password" (see `login_password`)
+            mk("login_paste", r#"(?is)\b(?:s?ftp|ssh|cpanel|ssh2)\b.{0,400}?\s[\w.\-@]{3,}\s+([A-Za-z0-9+=_.\-]*[~!#$%^&*?@][A-Za-z0-9~!#$%^&*?@+=_.\-]{4,})(?:\s|$)"#, 1),
             mk("handed_secret", r#"(?i)\b(?:token|lozink|šifr|sifr|password|passwd|api ?key|secret|credential|kredencijal|ključ|kljuc)\w*\b(?:[\s:*"'`(=]{1,8}|[^\n]{0,80}?[\s:"'`(])([A-Za-z0-9_\-+=!@#$%^&*~.]{12,})"#, 1),
         ]
     })
@@ -258,16 +260,28 @@ fn handed(value: &str, before: &str) -> bool {
     let b = before.to_lowercase();
     // right after the word, or with words that hand it over; "… token … <some id>" in a text is not enough
     let gap = b.trim_start_matches(|c: char| c.is_alphanumeric() || c == ' ' && b.starts_with("api ")).trim_matches([' ', ':', '*', '"', '\'', '`', '(', '=', '\t']);
-    let handing = ["evo", "here", "zapamti", "sačuvaj", "sacuvaj", "remember", "save", "store", "uzmi", "ovo je", "this is", "use this", " za ", " for "].iter().any(|w| b.contains(w));
+    let handing = ["evo", "zapamti", "sačuvaj", "sacuvaj", "remember", "uzmi", "ovo je", "this is", "use this"].iter().any(|w| b.contains(w))
+        // "the password for ftp …": close by; further on the line it is about something else
+        || (b.chars().count() <= 40 && [" za ", " for ", "here", "save", "store"].iter().any(|w| b.contains(w)));
+    // the ID of a key ("ključ 9f3c11aa…, SHA-512 ok") is public
+    let key_id = v.len() <= 16 && v.bytes().all(|c| c.is_ascii_hexdigit()) && ["ključ", "kljuc"].iter().any(|w| b.starts_with(w)) && !b.contains("zapamti") && !b.contains("evo");
+    let file = v.rsplit_once('.').is_some_and(|(_, e)| ["md", "rs", "py", "js", "ts", "php", "json", "toml", "yaml", "yml", "txt", "html", "css", "ttf", "png", "pdf", "sh", "bin", "hex", "zip"].contains(&e));
     let odd = v.contains('=') || v.contains("..") || (v.contains('@') && v.contains('.')) || v.starts_with(['$', '-', '.', '~']) || v.get(4..5) == Some("-") && v[..4].bytes().all(|c| c.is_ascii_digit())
         || v.split_once('-').is_some_and(|(a, _)| a.len() <= 3 && a.chars().all(|c| c.is_ascii_uppercase()));
-    if odd || !(gap.is_empty() || handing) {
+    if odd || key_id || file || !(gap.is_empty() || handing) {
         return false;
     }
     let named = ["commit", "sha", "hash", "md5", "checksum", "uuid", "session", "sesij", " id", "branch", "grana"].iter().any(|w| b.contains(w));
     let words = v.split(['-', '_', '.']).filter(|w| w.len() >= 3 && w.chars().all(|c| c.is_ascii_alphabetic())).count();
     let v4 = v.len() == 36 && v.matches('-').count() == 4;
     v.len() >= 12 && v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_ascii_alphabetic()) && turns >= 5 && words < 2 && !named && !v4 && !v.contains("](")
+}
+
+/// A password as generators make them: small and capital letters, digits and a sign; not an address or a path.
+fn login_password(v: &str) -> bool {
+    let has = |f: fn(&char) -> bool| v.chars().any(|c| f(&c));
+    let mail = v.split_once('@').is_some_and(|(a, d)| !a.is_empty() && d.contains('.'));
+    (8..=64).contains(&v.len()) && !mail && has(char::is_ascii_lowercase) && has(char::is_ascii_uppercase) && has(char::is_ascii_digit) && !v.starts_with(['$', '-', '&', '#']) && !v.contains("&&")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -314,6 +328,9 @@ pub fn redact_opts(text: &str, field: &str, capture: bool) -> (String, Vec<Redac
                 continue;
             }
             if r.name == "handed_secret" && !handed(m.as_str(), &out[caps.get(0).unwrap().start()..m.start()]) {
+                continue;
+            }
+            if r.name == "login_paste" && !login_password(m.as_str()) {
                 continue;
             }
             res.push_str(&out[last..m.start()]);
@@ -395,8 +412,15 @@ mod tests {
             let (c, r) = redact(t, "x");
             assert!(!r.is_empty() && c.contains("[REDACTED"), "{t} -> {c}");
         }
+        let (c, r) = redact("skini ih odavde:\n ftp.example.com\n/home/u1/public_html\n\n u1.deploy ~Qx#7Lm2Vt9k \nhvala", "x");
+        assert!(r.len() == 1 && !c.contains("7Lm2") && c.contains("u1.deploy") && c.contains("hvala"), "{c}");
+        for t in ["ssh root@10.0.0.5 and write to Ana.Maric2@example.com today", "scp over ssh: cp $HOME/A1b2#x file", "ftp upload of build #A12bcdef done, see PR"] {
+            assert!(redact(t, "x").1.is_empty(), "{t} -> {}", redact(t, "x").0);
+        }
         for t in [
             "the token check was added in commit 7c1f9e2b8a4d6035c9b1e7f2a8d40b63", "tokens are counted by est_tokens_v2_fast()", "secret rotation: see docs/2026-12-01-plan.md",
+            "javni ključ, ID 4fa90b7cd2e81f36. Privatni deo", "build 2026-12-01 22:10, ključ 4fa90b7cd2e81f36, SHA-512 u redu", "'app_size': 0, 'key_id': '4fa90b7cd2e81f36'}",
+            "moved the token check; copied for the release: tok3n-K8s-r3Port.md", "The secret store was cleaned up in this change and is now used for Q3-2026B-Kx9Lm",
             "the password field moved to user-settings-panel-2", "api key page: https://example.com/a1b2c3d4e5f6", "token budget 120000 for claude-opus-4-20250514", "šifra narudžbine je u mejlu",
         ] {
             assert!(redact(t, "x").1.is_empty(), "{t} -> {}", redact(t, "x").0);

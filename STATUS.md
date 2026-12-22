@@ -10,9 +10,11 @@ Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `
   (verified database + objects, `men-v8-binary`). What is recorded after the installation would be lost on the way back.
 - `men audit --mask --apply` (`src/mask.rs`) run with the user's consent: 14 secrets left in old records replaced by their
   reference. 15 more entries the broad `handed_secret` rule had put into the vault were file names, key IDs and code: skipped.
-  **Older backups still hold the clear text.** To do: a narrower rule.
+  Older backups are not rewritten. The rule is narrower now, and a login pasted without the word "password" is recognized.
 - 20 test keys removed from the Keychain. Hold-back (A/B) stays at 0: it would withhold memory from some prompts.
-- Not done: `men compact`, `men integrate codex`, push of `men-v3`.
+- The model that chooses records works for Codex, Gemini CLI and Cursor too (`other_agents_are_told_the_decisions_too`).
+- A backup or restore flushes the drive once, not once per file.
+- Not tried live: Gemini CLI and Cursor (not installed here).
 
 ## Changes 2026-12-22 (2): reliability first (branch `men-v3`)
 
@@ -35,7 +37,7 @@ The user's measure is reliability on large projects, not speed. Results and how 
   v8 does not have this guard: clear `auto_backup_dest` in a clone. A full trial restore was stopped unfinished after
   ~18 minutes (slow disk): the database and vault copies were checked, the objects were not.
 - Off by default, unproven: `habits`, `paths`, `desk`.
-- Open: the judge works only in Claude Code sessions (Codex, Gemini, Cursor get word search); beyond 8,000 records per
+- Open: beyond 8,000 records per
   project the oldest facts are reached by search only.
 
 ## Changes 2026-12-22: MEN v3 (branch `men-v3`)

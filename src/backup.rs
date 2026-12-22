@@ -13,6 +13,7 @@ fn copy_tree_objects(src: &Path, dst: &Path) -> Result<(usize, u64, Vec<String>)
     let mut n = 0;
     let mut bytes = 0;
     let mut bad = vec![];
+    let mut last = None;
     let Ok(scopes) = fs::read_dir(src) else { return Ok((0, 0, bad)) };
     for sc in scopes.flatten() {
         let Ok(pres) = fs::read_dir(sc.path()) else { continue };
@@ -25,7 +26,8 @@ fn copy_tree_objects(src: &Path, dst: &Path) -> Result<(usize, u64, Vec<String>)
             for o in objs.flatten() {
                 let rel = o.path().strip_prefix(src).unwrap().to_path_buf();
                 let target = dst.join(&rel);
-                if target.exists() {
+                // (a copy cut short by a power failure has another length and is written again)
+                if fs::metadata(&target).is_ok_and(|t| o.metadata().is_ok_and(|s| s.len() == t.len())) {
                     continue;
                 }
                 let data = fs::read(o.path())?;
@@ -37,12 +39,17 @@ fn copy_tree_objects(src: &Path, dst: &Path) -> Result<(usize, u64, Vec<String>)
                 fs::create_dir_all(target.parent().unwrap())?;
                 let tmp = target.with_extension("tmp");
                 fs::write(&tmp, &data)?;
-                fs::File::open(&tmp)?.sync_all()?;
+                objects::plain_fsync(&fs::File::open(&tmp)?)?;
                 fs::rename(&tmp, &target)?;
+                last = Some(target);
                 n += 1;
                 bytes += data.len() as u64;
             }
         }
+    }
+    // one flush of the drive for all of them: one per file takes 20 minutes for 37,000 files on a USB disk
+    if let Some(l) = last {
+        fs::File::open(l)?.sync_all()?;
     }
     Ok((n, bytes, bad))
 }

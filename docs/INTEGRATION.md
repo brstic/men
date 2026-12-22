@@ -31,6 +31,9 @@ exactly what it added. Events are translated into one form, so a decision made i
 | Gemini CLI | `~/.gemini/settings.json`, `GEMINI.md` | by tests against the documented format only, **not live** |
 | Cursor | `~/.cursor/hooks.json`, `mcp.json` | by tests against the documented format only, **not live** |
 
+The model that chooses records and checks commands and changes (`src/judge.rs`) works for all of them; it runs through the
+`claude` command, so without it these agents get word and meaning search.
+
 ## Matrix: event → input/output → behavior → fallback
 
 | Hook (matcher) | Input fields used | MEN output | Behavior | Fallback |

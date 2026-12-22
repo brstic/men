@@ -334,28 +334,27 @@ fn watchdog(event: &str, agent: &str, home: PathBuf, raw: String, started: i64) 
         if let Some(what) = cmd {
             let deny = json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": format!("MEN: {what} — only the user can do this, personally, {}. Do not try any other way.", crate::cli::USER_ONLY_HINT)}}).to_string();
-            println!("{}", if agent == "claude" { deny } else { crate::agents::outward(&agent, &theirs, &home, "", deny) });
+            println!("{}", theirs_form(&agent, &theirs, &home, "", deny));
         } else {
             let sid = json_str(&inp, "session_id").unwrap_or_default();
             let mut out = json!({});
-            if agent == "claude" {
-                // Claude Code waits 15 s for a prompt's hook and 10 s for the others
-                let near = crate::near::exists(&home) && !sid.is_empty();
-                if event == "PreToolUse" {
-                    if let Some(t) = near.then(|| crate::judge::objection_within(&home, &sid, started, &json_str(&inp, "tool_use_id").unwrap_or_default(), 8_500)).flatten() {
-                        out["hookSpecificOutput"] = json!({"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": format!("{t}{RUN_AGAIN}")});
-                    }
-                } else if near && matches!(event.as_str(), "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure") {
-                    let t = crate::judge::collect_within(&home, &sid, started, if event == "UserPromptSubmit" { 13_000 } else { 0 });
-                    if !t.is_empty() {
-                        out["hookSpecificOutput"] = json!({"hookEventName": event, "additionalContext": t});
-                    }
+            // every agent waits 15 s for a prompt's hook and 10 s for the others (integrate.rs, agents.rs)
+            let near = crate::near::exists(&home) && !sid.is_empty();
+            if event == "PreToolUse" {
+                if let Some(t) = near.then(|| crate::judge::objection_within(&home, &sid, started, &json_str(&inp, "tool_use_id").unwrap_or_default(), 8_500)).flatten() {
+                    out["hookSpecificOutput"] = json!({"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": format!("{t}{RUN_AGAIN}")});
+                }
+            } else if near && matches!(event.as_str(), "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure") {
+                let t = crate::judge::collect_within(&home, &sid, started, if event == "UserPromptSubmit" { 13_000 } else { 0 });
+                if !t.is_empty() {
+                    out["hookSpecificOutput"] = json!({"hookEventName": event, "additionalContext": t});
                 }
             }
             if let Some(m) = msg {
                 out["systemMessage"] = json!(m);
             }
-            if out != json!({}) {
+            let out = theirs_form(&agent, &theirs, &home, &sid, if out == json!({}) { String::new() } else { out.to_string() });
+            if !out.is_empty() {
                 println!("{out}");
             }
         }
@@ -377,6 +376,11 @@ pub fn run(event: &str, global: bool, agent: &str) -> (String, i32) {
     r
 }
 
+/// Our answer in the form this agent reads.
+fn theirs_form(agent: &str, theirs: &str, home: &std::path::Path, sid: &str, out: String) -> String {
+    if agent == "claude" { out } else { crate::agents::outward(agent, theirs, home, sid, out) }
+}
+
 /// Another process is upgrading the store right now.
 fn upgrading(home: &std::path::Path) -> bool {
     matches!(store::FileLock::try_lock(&home.join("locks").join("upgrade.lock"), true), Ok(None))
@@ -393,25 +397,36 @@ fn run_inner(event: &str, global: bool, agent: &str) -> (String, i32) {
     let _ = std::io::stdin().take(8 * 1024 * 1024).read_to_string(&mut raw);
     let home = store::home();
     let started = now_ms();
-    if agent == "claude" && matches!(event, "UserPromptSubmit" | "PreToolUse" | "Stop" | "SessionStart") && crate::near::exists(&home) {
-        let inp: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        let sid = json_str(&inp, "session_id").unwrap_or_default();
+    let theirs = event;
+    let mut inp: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let mut event = event.to_string();
+    if agent != "claude" {
+        let Some(x) = crate::agents::inward(agent, theirs, &inp) else { return (String::new(), 0) };
+        (event, inp) = x;
+    }
+    let event = event.as_str();
+    let sid = json_str(&inp, "session_id").unwrap_or_default();
+    if matches!(event, "UserPromptSubmit" | "PreToolUse" | "Stop" | "SessionStart") && crate::near::exists(&home) {
         match event {
             "Stop" => crate::near::heard(&home, &sid, inp["last_assistant_message"].as_str().unwrap_or("")),
             "SessionStart" => crate::near::anew(&home, &sid),
             _ => { crate::near::early(&home, event, &inp); }
         }
     }
-    let (out, code) = record(event, global, agent, &home, raw.clone(), started);
-    let before_command = event == "PreToolUse" && out.is_empty() && raw.contains("\"Bash\"");
-    if agent != "claude" || !(before_command || matches!(event, "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure")) {
+    let (out, code) = record(theirs, global, agent, &home, raw, started);
+    let (out, code) = with_judge(event, &home, &inp, &sid, started, out, code);
+    (theirs_form(agent, theirs, &home, &sid, out), code)
+}
+
+/// The event is recorded and answered; what the judge says is added, as long as the agent waits.
+fn with_judge(event: &str, home: &std::path::Path, inp: &Value, sid: &str, started: i64, out: String, code: i32) -> (String, i32) {
+    let before_command = event == "PreToolUse" && out.is_empty() && inp["tool_name"] == "Bash";
+    if !(before_command || matches!(event, "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure")) {
         return (out, code);
     }
     SAVED.store(true, std::sync::atomic::Ordering::SeqCst);
-    let inp: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-    let sid = json_str(&inp, "session_id").unwrap_or_default();
     if before_command {
-        return match crate::judge::objection(&home, &sid, started, &json_str(&inp, "tool_use_id").unwrap_or_default()) {
+        return match crate::judge::objection(home, sid, started, &json_str(inp, "tool_use_id").unwrap_or_default()) {
             Some(t) => (
                 json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                     "permissionDecisionReason": format!("{t}{RUN_AGAIN}")}}).to_string(),
@@ -420,7 +435,7 @@ fn run_inner(event: &str, global: bool, agent: &str) -> (String, i32) {
             None => (out, code),
         };
     }
-    let late = if sid.is_empty() { String::new() } else { crate::judge::collect(&home, &sid, started, event == "UserPromptSubmit") };
+    let late = if sid.is_empty() { String::new() } else { crate::judge::collect(home, sid, started, event == "UserPromptSubmit") };
     (add_context(out, event, &late), code)
 }
 
@@ -479,12 +494,11 @@ pub fn handle(home: &std::path::Path, store: &mut Option<Store>, event: &str, gl
         let Some((e, i)) = crate::agents::inward(agent, theirs, &inp) else { return (String::new(), 0) };
         (event, inp) = (e, i);
     }
-    let sid = json_str(&inp, "session_id").unwrap_or_default();
     let cwd = json_str(&inp, "cwd").map(PathBuf::from).or_else(|| project_dir.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let mut c = Ctx { home: home.to_path_buf(), st: store.take(), id: None, inp, raw, event, started, agent: agent.to_string() };
     let (out, code) = handle_event(&mut c, &cwd, global, project_dir);
     *store = c.st.take();
-    if agent == "claude" { (out, code) } else { (crate::agents::outward(agent, theirs, home, &sid, out), code) }
+    (out, code)
 }
 
 fn handle_event(c: &mut Ctx, cwd: &std::path::Path, global: bool, project_dir: Option<PathBuf>) -> (String, i32) {
@@ -835,7 +849,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
     ev.payload = json!({"chars": prompt.len(), "continue": cont});
     let d = append_or_spool(&home, Some(st), &mut ev);
     crate::util::mark("user_prompt: event appended");
-    let judged = c.agent == "claude" && matches!(d, Durability::Committed(_)) && !prompt.trim_start().to_lowercase().starts_with("men ") && crate::judge::start(st, &id, &sid, &ev.id, &crate::policy::redact(&prompt, "prompt").0);
+    let judged = matches!(d, Durability::Committed(_)) && !prompt.trim_start().to_lowercase().starts_with("men ") && crate::judge::start(st, &id, &sid, &ev.id, &crate::policy::redact(&prompt, "prompt").0);
     // A task named after a trivial first prompt ("does it work?") takes the first substantive request as its title.
     if let (Some(t), false) = (&task_id, crate::cmdclass::is_trivial_prompt(&prompt)) {
         let cur: Option<String> = st.conn.query_row("SELECT title FROM tasks WHERE id=?", [t], |r| r.get(0)).ok();
@@ -1188,7 +1202,7 @@ fn pre_tool(c: &mut Ctx) -> Result<(String, i32)> {
             ));
         }
     }
-    if c.agent == "claude" && tool == "Bash" {
+    if tool == "Bash" {
         if let (Some(st), Some(cmd)) = (c.st.as_ref(), cmd.as_deref()) {
             crate::judge::start_action(st, &id, &sid, &tuid, cmd);
         }
@@ -1492,8 +1506,8 @@ fn post_tool(c: &mut Ctx) -> Result<(String, i32)> {
         // Unknown set of files may have changed: background reconciliation scan attributes with uncertainty.
         spawn_background(&["drain", "--scan", "--cwd", &id.loc.root.to_string_lossy(), "--budget-ms", "15000", "--session", &sid, "--tool-use-id", &tuid]);
     }
-    if c.agent == "claude" && kind != "tool_fail" {
-        if let (Some(st), Some(t)) = (c.st.as_ref(), crate::judge::change_text(&tool, &c.inp["tool_input"])) {
+    if kind != "tool_fail" {
+        if let (Some(st), Some(t)) = (c.st.as_ref(), c.inp["change"].as_str().map(String::from).or_else(|| crate::judge::change_text(&tool, &c.inp["tool_input"]))) {
             let what = if files_changed.is_empty() { "files, through the shell".to_string() } else { files_changed.join(", ") };
             crate::judge::changed(st, &id, &sid, &tuid, &what, &t, false);
         }
@@ -1689,10 +1703,8 @@ fn stop(c: &mut Ctx) -> Result<(String, i32)> {
         spawn_background(&["consolidate", "--session", &sid]);
     }
     let Some(st) = c.st.as_mut() else { return Ok((String::new(), 0)) };
-    if c.agent == "claude" {
-        // what was changed since the last look; an objection comes with the next message
-        crate::judge::changed(st, &id, &sid, &format!("stop{}", now_ms()), "", "", true);
-    }
+    // what was changed since the last look; an objection comes with the next message
+    crate::judge::changed(st, &id, &sid, &format!("stop{}", now_ms()), "", "", true);
     let task: Option<String> = st.conn.query_row("SELECT active_task FROM sessions WHERE id=?", [&sid], |r| r.get(0)).ok().flatten();
     let Some(task) = task else { return Ok((String::new(), 0)) };
     let last_cp: i64 = st.conn.query_row("SELECT COALESCE(MAX(created_ms),0) FROM checkpoints WHERE task_id=?", [&task], |r| r.get(0)).unwrap_or(0);

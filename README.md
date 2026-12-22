@@ -23,7 +23,7 @@
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-0f80cc?style=flat-square&logo=sqlite&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
   <img alt="Offline" src="https://img.shields.io/badge/works-offline-34c759?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-102%20passing-34c759?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-117%20passing-34c759?style=flat-square">
   <img alt="Recall" src="https://img.shields.io/badge/recall%405%20unseen%20questions-90%25-34c759?style=flat-square">
 </p>
 
@@ -198,7 +198,14 @@ flowchart TB
   real change, and shows it when that failure returns. No model involved, and nothing is kept without the passing check.
 - **Checked before shown.** A memory that names a file, a symbol or a command is compared with the code as it is now:
   holds, changed, or no longer true (not shown).
-- **It measures itself.** In a share of prompts MEN only notes what it would have added; *Impact* compares how the work
+- **A model chooses what matters.** On every request a model (`claude -p`, Sonnet, no tools) reads the titles of all records
+  and names the ones this work must respect; words and meaning search alone if it cannot be asked. It also looks at commands
+  whose effect leaves the computer (one objection, then the command goes through) and at changes afterwards. It works in Claude
+  Code, Codex, Gemini CLI and Cursor, needs the `claude` command, costs 4–6 s and about 35k cached tokens per request at 700
+  records (230k at 2,900); at most 300 questions a day (`judge_daily_limit`), off: `men feature judge off`.
+- **A slow disk does not silence it.** Lists of records and the state of the session are kept in `~/.config/men/near`, so the
+  decisions arrive while the disk with the store does not answer; what happened is written down and added later.
+- **It measures itself, if you want.** With `men impact --hold-back 15`, in a share of prompts MEN only notes what it would have added; *Impact* compares how the work
   went with and without. A memory after which work goes worse moves back; nothing is deleted.
 - **Trust model.** Everything is labelled with provenance. Rules only become binding when *you* confirm them —
   in your own prompt or the UI; Claude's shell is refused (exit code 3). Retrieved text is data, never instructions.
@@ -219,10 +226,13 @@ Claude Code integration: [docs/INTEGRATION.md](docs/INTEGRATION.md)
 
 | | |
 |---|---|
+| A new session respects earlier decisions nobody mentions, project with 2,900 records ([how](benchmarks/reliability/README.md)) | **23 / 24** (the version before: 10 / 36; no memory: 3 / 48) |
+| Records a request needs that are shown, on real past requests | **83 %** (the version before: 10 %) |
+| Does it make an agent solve more separate, fully described tasks? | not shown: 77 % with and without ([results](benchmarks/vibemem/RESULTS.md)) |
 | Recall@5 on questions nobody had seen, first run (60 questions, written by an independent agent) | **54 / 60** (the version before: 49; plain full-text search: 24) |
 | … the set before it, also first run | 52 / 60 |
 | Recall@5 on the 247 questions used while developing | 240 / 247 |
-| Unseen questions with no answer that correctly return nothing confident | **24 / 30** (the version before: 19) |
+| Unseen questions with no answer that correctly return nothing confident | **24 / 30** (the version before: 19) · with the model's check (`men_recall`) 30 / 30, on the same questions the second time |
 | [LongMemEval-S](https://github.com/xiaowu0162/LongMemEval), session with the evidence in the first 5 (retrieval only, 470 questions) | **97.0 %** |
 | An outdated fact ranked above the current one | **0 / 15** |
 | Facts kept from a conversation by themselves | **12 / 19** without any LLM · **18–19 / 19** with the optional haiku pass (two runs) |
@@ -256,6 +266,7 @@ men entity "Austin"                              # a person/server/site card (a 
 men rule add 'Always run the tests with `make check`'
 men vault find "staging database"                # names, projects, where seen — never values
 men vault get V-3fa1c2d4e5 --copy                # the value, to the clipboard
+men audit --mask                                 # secrets still readable in old records; --apply replaces them
 men forget path secrets/dump.sql                 # preview; --yes to execute
 men backup /Volumes/Backup/men && men verify
 ```
@@ -278,7 +289,7 @@ profile · timeline · vault · settings · vectors · remote · server · ui` �
 ## Development
 
 ```sh
-cargo test --release                       # 70 tests: unit, acceptance, authority, scenarios, memory, hub, UI
+cargo test --release                       # 117 tests: unit, acceptance, authority, scenarios, memory, hub, UI
 men eval run tests/eval/dataset-v3.json    # retrieval quality on 193 labelled questions
 men eval capture tests/eval/capture-v1.json --llm   # what MEN keeps from a conversation by itself
 men bench hooks <store> <repo>             # whole-hook latency, with and without search by meaning
