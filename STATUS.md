@@ -13,7 +13,10 @@ Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `
   Older backups are not rewritten. The rule is narrower now, and a login pasted without the word "password" is recognized.
 - 20 test keys removed from the Keychain. Hold-back (A/B) stays at 0: it would withhold memory from some prompts.
 - The model that chooses records works for Codex, Gemini CLI and Cursor too (`other_agents_are_told_the_decisions_too`).
-- A backup or restore flushes the drive once, not once per file.
+- A backup or restore flushes the drive once, not once per file. Full trial restore of the real backup: verified, 25 minutes
+  (37,000 files on a slow USB disk).
+- `men compact` on the real store: 1,132 → 865 MB in 5 minutes. Two sessions were working meanwhile: 71 of 71 of their tool calls
+  were recorded. Codex connected (`men integrate codex`); its hooks run after the user trusts them with `/hooks`.
 - **Claude's answers are kept whole** (`answer_event` in `src/hooks.rs`; until now 300 characters, although the README said
   otherwise) and messages up to 16,000 characters (was 4,000). A short "da" is read with the question it answers.
   Earlier answers: `men import-transcript --answers ~/.claude/projects`.
@@ -38,7 +41,7 @@ The user's measure is reliability on large projects, not speed. Results and how 
   Put back the same hour from the real store; no real snapshot was lost. Now a copied store refuses
   (`belongs_to_another` in `src/backup.rs`, test `a_copied_store_does_not_overwrite_the_backup_of_the_original`). The installed
   v8 does not have this guard: clear `auto_backup_dest` in a clone. A full trial restore was stopped unfinished after
-  ~18 minutes (slow disk): the database and vault copies were checked, the objects were not.
+  ~18 minutes (slow disk): the database and vault copies were checked, the objects were not (done later that day, see above).
 - Off by default, unproven: `habits`, `paths`, `desk`.
 - Open: beyond 8,000 records per
   project the oldest facts are reached by search only.
