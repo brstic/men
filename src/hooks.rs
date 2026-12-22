@@ -733,7 +733,7 @@ fn prompt_event(id: &Ident, inp: &Value, raw_sha: &str) -> Option<NewEvent> {
         ev.payload = json!({"synthetic": true, "chars": prompt.len()});
     } else {
         ev = base_event("user_prompt", "hook:UserPromptSubmit", "user", idem, id, inp);
-        ev.summary = trunc(&prompt, 4000);
+        ev.summary = trunc(&prompt, SAID_MAX);
         ev.payload = json!({"chars": prompt.len()});
     }
     Some(ev)
@@ -845,7 +845,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
     crate::util::mark("user_prompt: task bound");
     let mut ev = base_event("user_prompt", "hook:UserPromptSubmit", "user", idem, &id, &c.inp);
     ev.task_id = task_id.clone();
-    ev.summary = trunc(&prompt, 4000);
+    ev.summary = trunc(&prompt, SAID_MAX);
     ev.payload = json!({"chars": prompt.len(), "continue": cont});
     let d = append_or_spool(&home, Some(st), &mut ev);
     crate::util::mark("user_prompt: event appended");
@@ -1283,13 +1283,13 @@ fn hide_vault_output(inp: &mut Value) {
 /// None: nothing would be recorded anyway.
 fn late_event(event: &str, inp: &Value, raw: &str, cwd: &std::path::Path, at_ms: i64) -> Option<NewEvent> {
     let tool = json_str(inp, "tool_name").unwrap_or_default();
-    if matches!(event, "Stop" | "SubagentStop") || (event.starts_with("PostToolUse") && own_tool(&tool)) {
+    if event == "SubagentStop" || (event == "Stop" && json_str(inp, "last_assistant_message").is_none_or(|m| m.trim().is_empty())) || (event.starts_with("PostToolUse") && own_tool(&tool)) {
         return None;
     }
     let mut inp = inp.clone();
     hide_vault_output(&mut inp);
     let mut keep = json!({});
-    for k in ["session_id", "agent_id", "agent_type", "prompt", "prompt_id", "tool_name", "tool_use_id", "error", "is_interrupt", "duration_ms", "source", "transcript_path", "model", "reason", "trigger", "exit_unknown"] {
+    for k in ["session_id", "last_assistant_message", "agent_id", "agent_type", "prompt", "prompt_id", "tool_name", "tool_use_id", "error", "is_interrupt", "duration_ms", "source", "transcript_path", "model", "reason", "trigger", "exit_unknown"] {
         if let Some(v) = inp.get(k) {
             keep[k] = v.clone();
         }
@@ -1326,6 +1326,7 @@ pub fn from_late(st: &Store, late: &NewEvent) -> Result<Option<NewEvent>> {
         "PreToolUse" => Some(tool_start_event(Some(st), &id, &inp, &raw)),
         "PostToolUse" | "PostToolUseFailure" => tool_result(Some(st), &id, &event, &mut inp, &raw),
         "PreCompact" => Some(compact_event(&id, &inp, &raw)),
+        "Stop" => answer_event(&id, &sid, &json_str(&inp, "last_assistant_message").unwrap_or_default()),
         "SessionEnd" => Some(session_end_event(&id, &inp, &raw)),
         "PermissionDenied" => Some(denied_event(&id, &inp, &raw)),
         _ => None,
@@ -1691,10 +1692,37 @@ fn tail(s: &str, n: usize) -> String {
     format!("…{}", &s[start..])
 }
 
+/// What was said is kept as it was said, up to this many characters of one message.
+pub const SAID_MAX: usize = 16_000;
+
+/// Claude's answer at the end of a turn. Without it a "yes, do 1 and 3" has nothing it agrees to.
+/// The key is the session and the text: the same answer read later from the transcript is not a second one.
+pub fn answer_event(id: &Ident, sid: &str, text: &str) -> Option<NewEvent> {
+    let text = text.trim();
+    if sid.is_empty() || text.is_empty() || text.contains(SENTINEL) {
+        return None;
+    }
+    let mut ev = NewEvent::new("assistant_message", "hook:Stop", "model", format!("ans:{sid}:{}", sha256_hex(text.as_bytes())));
+    ev.project_id = Some(id.project_id.clone());
+    ev.worktree_id = Some(id.worktree_id.clone());
+    ev.session_id = Some(sid.to_string());
+    ev.summary = trunc(text, SAID_MAX);
+    ev.payload = json!({"chars": text.chars().count()});
+    Some(ev)
+}
+
 /// End of turn: if the model skipped men_checkpoint, attach an automatic one from observations.
 fn stop(c: &mut Ctx) -> Result<(String, i32)> {
     let id = c.id.clone().unwrap();
     let sid = json_str(&c.inp, "session_id").unwrap_or_default();
+    if c.event == "Stop" {
+        let answer = json_str(&c.inp, "last_assistant_message").unwrap_or_default();
+        if let Some(mut ev) = answer_event(&id, &sid, &answer) {
+            ev.task_id = c.st.as_ref().and_then(|st| st.conn.query_row("SELECT active_task FROM sessions WHERE id=?", [&sid], |r| r.get(0)).ok().flatten());
+            let home = c.home.clone();
+            let _ = append_or_spool(&home, c.st.as_mut(), &mut ev);
+        }
+    }
     if c.inp.get("stop_hook_active").and_then(|x| x.as_bool()).unwrap_or(false) {
         return Ok((String::new(), 0)); // never loop
     }

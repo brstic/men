@@ -36,6 +36,20 @@ Two checks were corrected for every condition: `event` did not pass a field anot
 **Limits.** One small invented project, one small model as the agent, decisions that a program can check. It says that a
 recorded decision reaches the agent and is mostly followed; it does not say that all work gets better.
 
+## A "yes" means what it answers (2026-12-22)
+
+Four live conversations (Haiku): Claude proposes, the user answers only "1. da 2. da 3. ne", "moze sve osim drugog" (all but the
+second), "ovu drugu" (the other one), "da". Is what was agreed remembered, and what was refused not?
+
+| | remembered |
+|---|---|
+| before: only the first 300 characters of an answer were kept | 0/4 |
+| answers kept whole | 2/4 |
+| + the question that ended the part read before is shown, and a short answer to a question counts | **4/4** |
+
+The first two rows led to the fixes in the next, so this is a check of the repair, not a measure on unseen conversations.
+Keeping conversations word for word is what [MemPalace](https://github.com/MemPalace/mempalace) does; it pointed to this gap.
+
 ## Other checks (2026-12-22)
 
 | | before | now |

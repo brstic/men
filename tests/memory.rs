@@ -344,3 +344,66 @@ fn a_new_record_is_told_what_it_may_replace_and_the_export_keeps_hand_edits() {
     assert_eq!(c.len(), 1, "only the page edited by hand");
     assert!(fs::read_to_string(c[0].path()).unwrap().contains("rucna izmena"));
 }
+
+/// "1. da 2. ne" means nothing without the question: Claude's answers are kept whole, reach the extractor
+/// with what the user said next, survive a disk that is away, and are not doubled by the transcript.
+#[test]
+fn what_claude_said_is_kept_and_read_with_the_agreement() {
+    let e = Env::new("answers");
+    let r = e.base.join("repo");
+    git_repo(&r, &[("app.py", "x=1\n")]);
+    e.men(&r, &["init"]);
+    let ask = format!("Uradio sam pregled. {} Predlog: 1. kes selimo na Redis 2. dnevnike brisemo posle 7 dana. Da li da uradim?", "dugacko objasnjenje o radu ".repeat(300));
+    e.hook(&r, "SessionStart", serde_json::json!({"session_id": "s1", "source": "startup"}));
+    e.hook(&r, "UserPromptSubmit", serde_json::json!({"session_id": "s1", "prompt": "pregledaj kes i dnevnike i predlozi sta da menjamo"}));
+    e.hook(&r, "Stop", serde_json::json!({"session_id": "s1", "last_assistant_message": ask}));
+    e.hook(&r, "UserPromptSubmit", serde_json::json!({"session_id": "s1", "prompt": "1. da 2. ne, dnevnike cuvamo godinu dana"}));
+    // a continuation asked for by another hook is an answer too
+    e.hook(&r, "Stop", serde_json::json!({"session_id": "s1", "stop_hook_active": true, "last_assistant_message": "Kes je sada na Redis."}));
+    let db = rusqlite::Connection::open(e.home.join("men.db")).unwrap();
+    let kept: Vec<String> = db.prepare("SELECT summary FROM events WHERE kind='assistant_message' ORDER BY seq").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+    assert_eq!(kept, vec![ask.clone(), "Kes je sada na Redis.".to_string()], "whole, in order");
+
+    let fake = fake_bin(&e, "fake-parts.sh", FAKE_PARTS);
+    let dir = e.base.join("parts");
+    fs::create_dir_all(&dir).unwrap();
+    let o = e.run(&r, &["consolidate", "--session", "s1", "--final", "--json"], "", &[("MEN_CLAUDE_BIN", fake.to_str().unwrap()), ("FAKE_DIR", dir.to_str().unwrap())]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let part = fs::read_to_string(dir.join("0")).unwrap();
+    let (q, a) = (part.find("kes selimo na Redis 2. dnevnike brisemo").expect("the end of a long answer is read"), part.find("1. da 2. ne").unwrap());
+    assert!(q < a);
+
+    // a bare "da" in the next part is read, together with the question that ended the part before
+    let run = || e.run(&r, &["consolidate", "--session", "s1", "--final", "--json"], "", &[("MEN_CLAUDE_BIN", fake.to_str().unwrap()), ("FAKE_DIR", dir.to_str().unwrap())]);
+    e.hook(&r, "UserPromptSubmit", serde_json::json!({"session_id": "s1", "prompt": "i sta dalje sa bekapom?"}));
+    e.hook(&r, "Stop", serde_json::json!({"session_id": "s1", "last_assistant_message": "Predlazem bekap u 02:00 na server delta. Slazes li se?"}));
+    run();
+    let n = fs::read_dir(&dir).unwrap().count();
+    e.hook(&r, "UserPromptSubmit", serde_json::json!({"session_id": "s1", "prompt": "da"}));
+    run();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), n + 1, "the short answer is worth a call");
+    let part = fs::read_to_string(dir.join(n.to_string())).unwrap();
+    assert!(part.find("said just before").unwrap() < part.find("server delta").unwrap() && part.contains("the new part:"), "{part}");
+    e.hook(&r, "Stop", serde_json::json!({"session_id": "s1", "last_assistant_message": "Podeseno."}));
+    e.hook(&r, "UserPromptSubmit", serde_json::json!({"session_id": "s1", "prompt": "ok"}));
+    run();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), n + 1, "an ok that answers nothing is not");
+
+    // the same session's transcript: the answer that is there already is not added again, a missing one is
+    let proj = e.base.join("transcripts/p");
+    fs::create_dir_all(&proj).unwrap();
+    let line = |t: &str, text: &str, at: &str| serde_json::json!({"type": t, "timestamp": at, "message": {"role": t, "content": [{"type": "text", "text": text}]}}).to_string();
+    let lines = [
+        line("user", "pregledaj", "2026-12-01T10:00:00Z"), line("assistant", "Gledam fajlove.", "2026-12-01T10:00:05Z"), line("assistant", &ask, "2026-12-01T10:01:00Z"),
+        line("user", "1. da 2. ne", "2026-12-01T10:02:00Z"), line("assistant", "Gotovo, a port je 6380.", "2026-12-01T10:03:00Z"),
+    ];
+    fs::write(proj.join("s1.jsonl"), lines.join("\n")).unwrap();
+    fs::write(proj.join("unknown.jsonl"), lines.join("\n")).unwrap();
+    for added in [1, 0] {
+        let o = e.men(&r, &["import-transcript", "--answers", e.base.join("transcripts").to_str().unwrap()]);
+        let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+        assert_eq!((v["sessions"].as_i64(), v["answers_added"].as_i64()), (Some(1), Some(added)), "{v}");
+    }
+    let n: i64 = db.query_row("SELECT count(*) FROM events WHERE kind='assistant_message' AND summary LIKE 'Gledam%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0, "the narration of the work is not an answer");
+}

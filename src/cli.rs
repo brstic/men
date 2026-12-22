@@ -261,7 +261,12 @@ pub enum Cmd {
     /// Project configuration: get | set <key> <value>
     Config { action: String, args: Vec<String> },
     /// Import a Claude Code transcript (.jsonl)
-    ImportTranscript { path: PathBuf },
+    ImportTranscript {
+        path: PathBuf,
+        /// <path> is ~/.claude/projects: take only Claude's answers, for the sessions MEN already knows
+        #[arg(long)]
+        answers: bool,
+    },
     /// Import work recorded by another agent (JSON lines: id, ask, steps[{cmd,rc,out}], diff)
     ImportEpisodes { path: PathBuf },
     /// How a similar task was handled before (a request E-…, a recipe RC-…, or a description)
@@ -1610,7 +1615,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                 )
             });
         }
-        Cmd::ImportTranscript { path } => {
+        Cmd::ImportTranscript { path, answers: true } => {
+            let mut st = Store::open(20000)?;
+            println!("{}", serde_json::to_string_pretty(&crate::transcript::answers(&mut st, &path)?)?);
+        }
+        Cmd::ImportTranscript { path, .. } => {
             let (mut st, id) = open_id(&cli.cwd)?;
             let v = crate::transcript::import(&mut st, &id, &path)?;
             println!("{}", serde_json::to_string_pretty(&v)?);

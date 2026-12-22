@@ -575,10 +575,10 @@ fn hooks_without_a_database_keep_the_content() {
     hook(&r, "PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "cargo test"}}), &stall);
     hook(&r, "PostToolUseFailure", json!({"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "cargo test"}, "error": "test result: FAILED. 1 passed; 1 failed"}), &stall);
     hook(&r, "PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "t2", "tool_input": {"command": "men vault get V-1"}, "tool_response": {"stdout": "vrednost-iz-trezora", "stderr": ""}}), &stall);
-    hook(&r, "Stop", json!({"last_assistant_message": "x"}), &stall);
+    hook(&r, "Stop", json!({"last_assistant_message": "odgovor bez baze"}), &stall);
     hook(&other, "UserPromptSubmit", json!({"prompt": "ovaj folder MEN ne prati"}), &stall);
     let waiting: String = walk(&user.join(".config/men/spool")).iter().filter(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false)).map(|p| fs::read_to_string(p).unwrap()).collect();
-    assert_eq!(waiting.lines().count(), 6, "{waiting}");
+    assert_eq!(waiting.lines().count(), 7, "{waiting}");
     assert!(waiting.contains("poruka bez baze") && !waiting.contains(secret) && !waiting.contains("vrednost-iz-trezora"));
     // the same prompt delivered again once the database answers: one record
     hook(&r, "UserPromptSubmit", json!({"prompt": format!("poruka bez baze, token je {secret}"), "prompt_id": "p1"}), &[]);
@@ -587,6 +587,7 @@ fn hooks_without_a_database_keep_the_content() {
     let n = |q: &str| -> i64 { db.query_row(&format!("SELECT COUNT(*) FROM events WHERE {q}"), [], |r| r.get(0)).unwrap() };
     assert_eq!(n("kind='user_prompt' AND provenance='user' AND project_id IS NOT NULL AND instr(summary,'poruka bez baze')"), 1);
     assert_eq!(n("kind='session_start'"), 1);
+    assert_eq!(n("kind='assistant_message' AND summary='odgovor bez baze' AND project_id IS NOT NULL"), 1);
     assert_eq!(n("kind='tool_ok' AND json_extract(payload,'$.stdout_tail') LIKE '%not stored%'"), 1);
     assert_eq!(n("kind='hook_unresolved'"), 0);
     assert_eq!(n("instr(summary,'ne prati')"), 0);

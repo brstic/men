@@ -14,6 +14,9 @@ Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `
 - 20 test keys removed from the Keychain. Hold-back (A/B) stays at 0: it would withhold memory from some prompts.
 - The model that chooses records works for Codex, Gemini CLI and Cursor too (`other_agents_are_told_the_decisions_too`).
 - A backup or restore flushes the drive once, not once per file.
+- **Claude's answers are kept whole** (`answer_event` in `src/hooks.rs`; until now 300 characters, although the README said
+  otherwise) and messages up to 16,000 characters (was 4,000). A short "da" is read with the question it answers.
+  Earlier answers: `men import-transcript --answers ~/.claude/projects`.
 - Not tried live: Gemini CLI and Cursor (not installed here).
 
 ## Changes 2026-12-22 (2): reliability first (branch `men-v3`)

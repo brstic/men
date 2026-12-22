@@ -74,6 +74,7 @@ Extract ONLY what is worth knowing a week or a month from now and is not obvious
 scope "personal" = about the user themselves and valid in every project (personal preferences, their devices, accounts, people they work with, life facts they stated themselves); otherwise "project".
 Rules:
 - Do not invent anything; every item must have evidence with exact E-IDs from the input.
+- A short agreement ("yes", "da", "1. yes 2. no", "go ahead") is the user's decision about what CLAUDE proposed or asked just before it: record WHAT was agreed or refused, in full words, with both events as evidence. What Claude only proposed and the user did not answer is not a decision.
 - Do not record Claude's claims of success as fact unless the user or a tool's output confirmed them.
 - Do not repeat what is already remembered; if something CHANGED or a new decision goes against an old record, put the existing record's key in "updates" (e.g. D-01AB…) and give the new version.
 - Write title and body in the language the conversation uses (e.g. Serbian Latin script if the conversation is in Serbian, English if it is in English).
@@ -88,22 +89,53 @@ struct Batch {
     ids: Vec<String>,
     last_seq: i64,
     user_chars: usize,
+    new_chars: usize,
     project_id: Option<String>,
     worktree: Option<String>,
     /// there is more of the conversation after this part
     more: bool,
 }
 
+/// Fewer characters from the user than this are not worth a call, unless they answer a question.
+const MIN_USER_CHARS: usize = 20;
+
+/// Does this message end by asking the user something?
+fn asks(t: &str) -> bool {
+    let n = t.chars().count();
+    t.chars().skip(n.saturating_sub(900)).any(|c| c == '?')
+}
+
+fn head_and_end(t: &str, cap: usize) -> String {
+    let n = t.chars().count();
+    if n <= cap {
+        return t.to_string();
+    }
+    format!("{} […] {}", t.chars().take(900).collect::<String>(), t.chars().skip(n - (cap - 900)).collect::<String>())
+}
+
 fn gather(st: &Store, sid: &str, after: i64) -> Result<Batch> {
     let mut s = st.conn.prepare(
         "SELECT seq, id, kind, summary, project_id, worktree_id, observed_ms FROM events WHERE session_id=? AND seq>? AND tombstoned=0
-         AND kind IN ('user_prompt','assistant_message','remember','checkpoint','tool_fail','rule_confirmed') ORDER BY seq",
+         AND kind IN ('user_prompt','assistant_message','remember','checkpoint','tool_fail','rule_confirmed') AND source<>'import:answers' ORDER BY seq",
     )?;
     let rows: Vec<(i64, String, String, String, Option<String>, Option<String>, i64)> =
         s.query_map(params![sid, after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.flatten().collect();
     let mut parts: Vec<String> = vec![];
     let mut ids = vec![];
     let (mut last, mut user_chars) = (after, 0usize);
+    // the end of what was read before: a "yes" at the start of this part answers the question that ended it
+    let mut before: Vec<(String, String, String)> = {
+        let mut q = st.conn.prepare(
+            "SELECT id, kind, summary FROM events WHERE session_id=? AND seq<=? AND tombstoned=0 AND kind IN ('user_prompt','assistant_message') AND source<>'import:answers' ORDER BY seq DESC LIMIT 2",
+        )?;
+        let v = q.query_map(params![sid, after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten().collect();
+        v
+    };
+    before.reverse();
+    let mut asked = before.last().is_some_and(|(_, k, t)| k == "assistant_message" && asks(t));
+    if !asked {
+        before.clear();
+    }
     let (mut proj, mut wt) = (None, None);
     let mut size = 0usize;
     let mut more = false;
@@ -125,11 +157,13 @@ fn gather(st: &Store, sid: &str, after: i64) -> Result<Batch> {
             _ => "RULE CONFIRMED",
         };
         let cap = match kind.as_str() {
-            "assistant_message" => 2500,
+            "assistant_message" => 3500,
             "tool_fail" => 400,
             _ => 3000,
         };
-        let body: String = summary.chars().take(cap).collect();
+        // (what is proposed to the user usually stands at the end of a long answer)
+        let len = summary.chars().count();
+        let body: String = if who == "CLAUDE" && len > cap { head_and_end(&summary, cap) } else { summary.chars().take(cap).collect() };
         let part = format!("[{id}] {} {who}: {body}", crate::util::iso(ms).get(..16).unwrap_or("").replace('T', " "));
         // a long conversation is read in parts, oldest first: nothing said in it is left out
         if size + part.len() > MAX_INPUT_CHARS && !parts.is_empty() {
@@ -139,13 +173,22 @@ fn gather(st: &Store, sid: &str, after: i64) -> Result<Batch> {
         last = seq;
         size += part.len() + 2;
         if who == "USER" {
-            user_chars += summary.len();
+            // an answer to a question counts however short it is
+            user_chars += if asked { summary.len().max(MIN_USER_CHARS) } else { summary.len() };
+        }
+        if matches!(who, "USER" | "CLAUDE") {
+            asked = who == "CLAUDE" && asks(&summary);
         }
         parts.push(part);
         ids.push(id);
     }
+    if !ids.is_empty() && !before.is_empty() {
+        let said: Vec<String> = before.iter().map(|(id, k, t)| format!("[{id}] {}: {}", if k == "user_prompt" { "USER" } else { "CLAUDE" }, head_and_end(t, 3500))).collect();
+        parts.insert(0, format!("(said just before, read already: only to understand what follows, nothing is to be extracted from it alone)\n{}\n(the new part:)", said.join("\n\n")));
+        ids.extend(before.into_iter().map(|b| b.0));
+    }
     let (text, _) = crate::policy::redact(&parts.join("\n\n"), "consolidate");
-    Ok(Batch { text, ids, last_seq: last, user_chars, project_id: proj, worktree: wt, more })
+    Ok(Batch { text, ids, last_seq: last, user_chars, new_chars: size, project_id: proj, worktree: wt, more })
 }
 
 fn known_context(st: &Store, b: &Batch) -> Result<String> {
@@ -312,13 +355,13 @@ fn run_part(st: &mut Store, sid: &str, final_run: bool, force: bool) -> Result<V
     if b.ids.is_empty() {
         return Ok(json!({"skipped": "no new content"}));
     }
-    if b.user_chars < 20 && b.more {
+    if b.user_chars < MIN_USER_CHARS && b.more {
         // a stretch without the user (long autonomous work): go on with what follows
         set_state(st, sid, b.project_id.as_deref(), Some(b.last_seq), "idle", "", 0, false);
         return Ok(json!({"skipped": "nothing from the user in this part", "more": true}));
     }
-    if b.user_chars < 20 || (!final_run && !force && b.text.len() < MIN_NEW_CHARS) {
-        if final_run && b.user_chars < 20 {
+    if b.user_chars < MIN_USER_CHARS || (!final_run && !force && b.new_chars < MIN_NEW_CHARS) {
+        if final_run && b.user_chars < MIN_USER_CHARS {
             set_state(st, sid, b.project_id.as_deref(), Some(b.last_seq), "idle", "too little content", 0, false);
         }
         return Ok(json!({"skipped": "too little new content", "chars": b.text.len()}));
