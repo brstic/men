@@ -322,6 +322,38 @@ pub enum Durability {
 
 pub fn append_or_spool(home: &Path, st: Option<&mut Store>, ev: &mut NewEvent) -> Durability {
     ev.sanitize();
+    if st.is_some() {
+        *IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(ev.clone()));
+    }
+    let d = append_or_spool_inner(home, st, ev);
+    let mut f = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    *f = Some(None);
+    d
+}
+
+/// The event being written right now; Some(None): the last one is safe; None: nothing was written yet.
+static IN_FLIGHT: std::sync::Mutex<Option<Option<NewEvent>>> = std::sync::Mutex::new(None);
+
+/// An event that will be written further on: saved by the watchdog if the hook never gets there.
+pub fn intend(ev: &NewEvent) {
+    let mut ev = ev.clone();
+    ev.sanitize();
+    *IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(ev));
+}
+
+/// What a hook that ran out of time still has to save (hooks.rs, watchdog).
+pub fn unsaved(event: &str, inp: &Value, raw: &str) -> Option<NewEvent> {
+    match IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(e) => e,
+        None => {
+            let mut ev = NewEvent::new("hook_unresolved", &format!("hook:{event}"), "system", format!("raw:{}", crate::util::sha256_hex(raw.as_bytes())));
+            ev.payload = serde_json::json!({"cwd": inp["cwd"], "event": event, "session_id": inp["session_id"]});
+            Some(ev)
+        }
+    }
+}
+
+fn append_or_spool_inner(home: &Path, st: Option<&mut Store>, ev: &mut NewEvent) -> Durability {
     let st = if std::env::var("MEN_FORCE_SPOOL").is_ok() { None } else { st }; // test knob: DB "unavailable"
     if let Some(st) = st {
         match append(st, ev) {

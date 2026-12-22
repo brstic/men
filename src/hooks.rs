@@ -265,13 +265,73 @@ struct Ctx {
 fn report(d: &Durability) -> Option<String> {
     match d {
         Durability::Committed(_) => None,
-        Durability::Spooled => Some("MEN: database unavailable; the event is durably spooled (incomplete until replay)".into()),
+        // saved on disk, added to the database by the next hook or drain: nothing for the user to do
+        // (`men status` shows how many are waiting)
+        Durability::Spooled => None,
         Durability::Degraded(e) => Some(format!("MEN DEGRADED: event NOT saved ({})", one_line(e, 120))),
     }
 }
 
+/// How long a hook may take before it stops waiting for the disk, in ms: below the time after which
+/// Claude Code kills it and shows an error (integrate.rs).
+fn limit_ms(event: &str) -> u64 {
+    if let Some(v) = std::env::var("MEN_HOOK_LIMIT_MS").ok().and_then(|v| v.parse().ok()) {
+        return v;
+    }
+    match event {
+        "SessionStart" => 10_000,
+        "SessionEnd" => 3_500,
+        _ => 7_000,
+    }
+}
+
+static ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// On a very slow disk the hook gives up on what is optional (context, search), never on the record: an
+/// event not yet committed goes to the spool, and if the commit lands after all the replay drops the copy.
+fn watchdog(event: &str, home: PathBuf, raw: String) {
+    let event = event.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(limit_ms(&event)));
+        if ANSWERED.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let inp: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+        let mut msg = None;
+        if let Some(mut ev) = crate::journal::unsaved(&event, &inp, &raw) {
+            msg = report(&append_or_spool(&home, None, &mut ev));
+        }
+        if ANSWERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        eprintln!("men hook {event}: the disk did not answer within {} ms; continuing without it", limit_ms(&event));
+        // the guard against commands only the user may run needs no database
+        let cmd = if event == "PreToolUse" && json_str(&inp, "tool_name").as_deref() == Some("Bash") { inp["tool_input"]["command"].as_str().and_then(user_only_shell_action) } else { None };
+        if let Some(what) = cmd {
+            println!("{}", json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": format!("MEN: {what} — only the user can do this, personally, {}. Do not try any other way.", crate::cli::USER_ONLY_HINT)}}));
+        } else if let Some(m) = msg {
+            println!("{}", json!({"systemMessage": m}));
+        }
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        unsafe { libc::_exit(0) }
+    });
+}
+
 /// Entry point. Returns (stdout, exit_code).
 pub fn run(event: &str, global: bool) -> (String, i32) {
+    let r = run_inner(event, global);
+    if ANSWERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        // the watchdog is answering and ends the process
+        loop {
+            std::thread::park();
+        }
+    }
+    r
+}
+
+fn run_inner(event: &str, global: bool) -> (String, i32) {
     if std::env::var("MEN_IN_HOOK").is_ok() {
         return (String::new(), 0); // recursion guard (e.g. nested claude started from a Bash tool)
     }
@@ -284,8 +344,13 @@ pub fn run(event: &str, global: bool) -> (String, i32) {
         return (String::new(), 0);
     }
     let cwd = json_str(&inp, "cwd").map(PathBuf::from).or_else(|| std::env::var("CLAUDE_PROJECT_DIR").ok().map(PathBuf::from)).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let st = Store::open_at(&home, 150).ok();
+    watchdog(event, home.clone(), raw.clone());
+    // another session's background work may hold the database for a moment, on a slow disk for seconds
+    let st = Store::open_at(&home, 2500).ok();
     crate::util::mark("hook: store open");
+    if let Some(ms) = std::env::var("MEN_TEST_HOOK_STALL_MS").ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms)); // test knob: a disk that does not answer
+    }
     // Hooks never pay for a WAL checkpoint (F_FULLFSYNC of the main DB): the background drain they
     // spawn checkpoints instead. Commits stay fully durable (WAL is synced on every commit).
     if let Some(s) = &st {
@@ -491,6 +556,12 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
         let d = append_or_spool(&home, None, &mut ev);
         return Ok((report(&d).map(|m| json!({"systemMessage": m}).to_string()).unwrap_or_default(), 0));
     };
+    if !synthetic {
+        let mut ev = base_event("user_prompt", "hook:UserPromptSubmit", "user", idem.clone(), &id, &c.inp);
+        ev.summary = trunc(&prompt, 4000);
+        ev.payload = json!({"chars": prompt.len()});
+        crate::journal::intend(&ev);
+    }
     // Task binding.
     let cont = !synthetic && knowledge::is_continue_phrase(&prompt);
     let bound: Option<String> = st.conn.query_row("SELECT active_task FROM sessions WHERE id=?", [&sid], |r| r.get(0)).ok().flatten();
