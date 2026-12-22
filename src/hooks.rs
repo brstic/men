@@ -294,6 +294,7 @@ static ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 fn watchdog(event: &str, home: PathBuf, raw: String) {
     let event = event.to_string();
     let limit = limit_ms(&event, &home);
+    let started = now_ms();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(limit));
         if ANSWERED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -301,7 +302,12 @@ fn watchdog(event: &str, home: PathBuf, raw: String) {
         }
         let inp: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
         let mut msg = None;
-        if let Some(mut ev) = crate::journal::unsaved(&event, &inp, &raw) {
+        let cwd = json_str(&inp, "cwd").map(PathBuf::from).or_else(|| std::env::var("CLAUDE_PROJECT_DIR").ok().map(PathBuf::from)).unwrap_or_default();
+        let unsaved = match crate::journal::unsaved() {
+            Some(e) => e,
+            None => late_event(&event, &inp, &raw, &cwd, started),
+        };
+        if let Some(mut ev) = unsaved {
             msg = report(&crate::journal::spool_near(&home, &mut ev));
         }
         if ANSWERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -368,8 +374,15 @@ fn run_inner(event: &str, global: bool) -> (String, i32) {
             return (String::new(), 0);
         }
     }
-    let mut id = match &st {
-        Some(s) => ident::resolve(s, &cwd).ok().flatten(),
+    // an error is not "this project is unknown": go on as without a database, the event is kept
+    let mut st = st;
+    let mut id = match st.as_ref().map(|s| ident::resolve(s, &cwd)) {
+        Some(Ok(id)) => id,
+        Some(Err(e)) => {
+            eprintln!("men: {e:#}");
+            st = None;
+            None
+        }
         None => None,
     };
     if id.is_none() && global && event == "SessionStart" {
@@ -384,9 +397,8 @@ fn run_inner(event: &str, global: bool) -> (String, i32) {
             return (out, 0);
         }
         if c.st.is_none() {
-            // DB down and we can't resolve identity: spool a minimal envelope with cwd so replay can attribute it.
-            let mut ev = NewEvent::new("hook_unresolved", &format!("hook:{event}"), "system", format!("raw:{}", sha256_hex(c.raw.as_bytes())));
-            ev.payload = json!({"cwd": cwd, "event": event, "session_id": json_str(&c.inp, "session_id")});
+            // no database, so no project either: what happened is kept, and becomes an event at replay
+            let Some(mut ev) = late_event(event, &c.inp, &c.raw, &cwd, now_ms()) else { return (String::new(), 0) };
             let d = append_or_spool(&c.home, None, &mut ev);
             if let Some(m) = report(&d) {
                 return (json!({"systemMessage": m}).to_string(), 0);
@@ -403,15 +415,16 @@ fn run_inner(event: &str, global: bool) -> (String, i32) {
         };
         crate::vault::enter(st, id, json_str(&c.inp, "session_id").as_deref(), &source);
     }
-    if let Some(st) = c.st.as_mut() {
+    // (on a disk that has just stalled this is left to the background: first what happened now)
+    if let (Some(st), false) = (c.st.as_mut(), crate::journal::slow_disk(&c.home)) {
         let _ = replay_spool(st);
     }
     let r = match event {
         "SessionStart" => session_start(&mut c),
         "UserPromptSubmit" => user_prompt(&mut c),
         "PreToolUse" => pre_tool(&mut c),
-        "PostToolUse" => post_tool(&mut c, true),
-        "PostToolUseFailure" => post_tool(&mut c, false),
+        "PostToolUse" => post_tool(&mut c),
+        "PostToolUseFailure" => post_tool(&mut c),
         "Stop" | "SubagentStop" => stop(&mut c),
         "PreCompact" => pre_compact(&mut c),
         "SessionEnd" => session_end(&mut c),
@@ -497,6 +510,15 @@ pub(crate) fn ensure_ui(st: &Store) {
     spawn_background(&["ui", "--port", &port.to_string()]);
 }
 
+fn session_start_event(id: &Ident, inp: &Value, raw_sha: &str, at_ms: i64) -> NewEvent {
+    let source = json_str(inp, "source").unwrap_or("startup".into());
+    let sid = json_str(inp, "session_id").unwrap_or_default();
+    let mut ev = base_event("session_start", "hook:SessionStart", "system", format!("ss:{sid}:{source}:{raw_sha}:{}", at_ms / 10_000), id, inp);
+    ev.summary = format!("session {source} in {}", id.loc.root.display());
+    ev.payload = json!({"source": source, "transcript_path": json_str(inp, "transcript_path"), "model": inp.get("model"), "agent_type": inp.get("agent_type")});
+    ev
+}
+
 fn session_start(c: &mut Ctx) -> Result<(String, i32)> {
     if let Some(st) = c.st.as_ref() {
         ensure_ui(st);
@@ -507,9 +529,7 @@ fn session_start(c: &mut Ctx) -> Result<(String, i32)> {
     // is still deduplicated, a later start is a new event (new context epoch).
     let source = json_str(&c.inp, "source").unwrap_or("startup".into());
     let sid = json_str(&c.inp, "session_id").unwrap_or_default();
-    let mut ev = base_event("session_start", "hook:SessionStart", "system", format!("ss:{sid}:{source}:{}:{}", sha256_hex(c.raw.as_bytes()), crate::util::now_ms() / 10_000), &id, &c.inp);
-    ev.summary = format!("session {source} in {}", id.loc.root.display());
-    ev.payload = json!({"source": source, "transcript_path": json_str(&c.inp, "transcript_path"), "model": c.inp.get("model"), "agent_type": c.inp.get("agent_type")});
+    let mut ev = session_start_event(&id, &c.inp, &sha256_hex(c.raw.as_bytes()), now_ms());
     let d = append_or_spool(&c.home.clone(), c.st.as_mut(), &mut ev);
     let mut msg = report(&d);
     let Some(st) = c.st.as_mut() else {
@@ -537,43 +557,56 @@ fn session_start(c: &mut Ctx) -> Result<(String, i32)> {
     Ok((out_context("SessionStart", &ctx), 0))
 }
 
+/// None: context MEN itself injected, never remembered again.
+fn prompt_event(id: &Ident, inp: &Value, raw_sha: &str) -> Option<NewEvent> {
+    let prompt = json_str(inp, "prompt").unwrap_or_default();
+    let sid = json_str(inp, "session_id").unwrap_or_default();
+    if prompt.contains(SENTINEL) {
+        return None;
+    }
+    // Idempotency: prompt_id is exact when present; otherwise raw-stdin hash (approximate, documented).
+    let idem = match json_str(inp, "prompt_id") {
+        Some(p) => format!("up:{sid}:{p}"),
+        None => format!("up:{sid}:raw:{raw_sha}"),
+    };
+    // Harness-generated text in the user role (compaction summary, notifications) is journaled as
+    // system context: it is not a request, never names a task and never confirms a rule.
+    let mut ev;
+    if crate::util::is_synthetic_prompt(&prompt) {
+        ev = base_event("system_prompt", "hook:UserPromptSubmit", "system", idem, id, inp);
+        ev.summary = trunc(&prompt, 2000);
+        ev.payload = json!({"synthetic": true, "chars": prompt.len()});
+    } else {
+        ev = base_event("user_prompt", "hook:UserPromptSubmit", "user", idem, id, inp);
+        ev.summary = trunc(&prompt, 4000);
+        ev.payload = json!({"chars": prompt.len()});
+    }
+    Some(ev)
+}
+
 fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
     crate::util::mark("user_prompt: begin (store open, ident resolved)");
     let id = c.id.clone().unwrap();
     let prompt = json_str(&c.inp, "prompt").unwrap_or_default();
     let sid = json_str(&c.inp, "session_id").unwrap_or_default();
-    if prompt.contains(SENTINEL) {
-        return Ok((String::new(), 0)); // never re-remember injected context
-    }
-    // Harness-generated text in the user role (compaction summary, notifications) is journaled as
-    // system context: it is not a request, never names a task and never confirms a rule.
-    let synthetic = crate::util::is_synthetic_prompt(&prompt);
-    // Idempotency: prompt_id is exact when present; otherwise raw-stdin hash (approximate, documented).
-    let idem = match json_str(&c.inp, "prompt_id") {
-        Some(p) => format!("up:{sid}:{p}"),
-        None => format!("up:{sid}:raw:{}", sha256_hex(c.raw.as_bytes())),
-    };
+    let Some(first) = prompt_event(&id, &c.inp, &sha256_hex(c.raw.as_bytes())) else { return Ok((String::new(), 0)) };
+    let synthetic = first.kind == "system_prompt";
+    let idem = first.idem_key.clone();
     let home = c.home.clone();
     let Some(st) = c.st.as_mut() else {
-        let mut ev = base_event("user_prompt", "hook:UserPromptSubmit", "user", idem, &id, &c.inp);
-        ev.summary = trunc(&prompt, 4000);
+        let mut ev = first;
         let d = append_or_spool(&home, None, &mut ev);
         return Ok((report(&d).map(|m| json!({"systemMessage": m}).to_string()).unwrap_or_default(), 0));
     };
     if !synthetic {
-        let mut ev = base_event("user_prompt", "hook:UserPromptSubmit", "user", idem.clone(), &id, &c.inp);
-        ev.summary = trunc(&prompt, 4000);
-        ev.payload = json!({"chars": prompt.len()});
-        crate::journal::intend(&ev);
+        crate::journal::intend(&first);
     }
     // Task binding.
     let cont = !synthetic && knowledge::is_continue_phrase(&prompt);
     let bound: Option<String> = st.conn.query_row("SELECT active_task FROM sessions WHERE id=?", [&sid], |r| r.get(0)).ok().flatten();
     if synthetic {
-        let mut ev = base_event("system_prompt", "hook:UserPromptSubmit", "system", idem, &id, &c.inp);
+        let mut ev = first;
         ev.task_id = bound.clone();
-        ev.summary = trunc(&prompt, 2000);
-        ev.payload = json!({"synthetic": true, "chars": prompt.len()});
         let d = append_or_spool(&home, Some(st), &mut ev);
         return Ok((report(&d).map(|m| json!({"systemMessage": m}).to_string()).unwrap_or_default(), 0));
     }
@@ -866,6 +899,19 @@ fn tool_files(inp: &Value) -> Vec<String> {
     v
 }
 
+fn tool_start_event(st: Option<&Store>, id: &Ident, inp: &Value, raw_sha: &str) -> NewEvent {
+    let tool = json_str(inp, "tool_name").unwrap_or_default();
+    let tuid = json_str(inp, "tool_use_id").unwrap_or_else(|| raw_sha.to_string());
+    let sid = json_str(inp, "session_id").unwrap_or_default();
+    let cmd = inp["tool_input"]["command"].as_str().map(|s| s.to_string());
+    let rules: Vec<String> = st.map(|s| test_rules(s, id)).unwrap_or_default();
+    let is_test = cmd.as_deref().map(|x| is_test_command(x, &rules)).unwrap_or(false);
+    let mut ev = base_event("tool_start", "hook:PreToolUse", "tool", format!("pre:{sid}:{tuid}"), id, inp);
+    ev.summary = format!("{tool} {}", cmd.as_deref().map(|x| one_line(x, 200)).unwrap_or_else(|| tool_files(inp).join(" ")));
+    ev.payload = json!({"tool_use_id": tuid, "tool_name": tool, "command": cmd, "is_test": is_test, "files": tool_files(inp)});
+    ev
+}
+
 fn pre_tool(c: &mut Ctx) -> Result<(String, i32)> {
     let id = c.id.clone().unwrap();
     let tool = json_str(&c.inp, "tool_name").unwrap_or_default();
@@ -873,11 +919,7 @@ fn pre_tool(c: &mut Ctx) -> Result<(String, i32)> {
     let sid = json_str(&c.inp, "session_id").unwrap_or_default();
     let cmd = c.inp["tool_input"]["command"].as_str().map(|s| s.to_string());
     let home = c.home.clone();
-    let rules: Vec<String> = c.st.as_ref().map(|s| test_rules(s, &id)).unwrap_or_default();
-    let is_test = cmd.as_deref().map(|x| is_test_command(x, &rules)).unwrap_or(false);
-    let mut ev = base_event("tool_start", "hook:PreToolUse", "tool", format!("pre:{sid}:{tuid}"), &id, &c.inp);
-    ev.summary = format!("{tool} {}", cmd.as_deref().map(|x| one_line(x, 200)).unwrap_or_else(|| tool_files(&c.inp).join(" ")));
-    ev.payload = json!({"tool_use_id": tuid, "tool_name": tool, "command": cmd, "is_test": is_test, "files": tool_files(&c.inp)});
+    let mut ev = tool_start_event(c.st.as_ref(), &id, &c.inp, &sha256_hex(c.raw.as_bytes()));
     let d = append_or_spool(&home, c.st.as_mut(), &mut ev);
     // Authority boundary (every mode): the agent's shell must not perform user-only MEN actions.
     // The attempt stays in the journal (tool_start above) and its window is closed as `denied`.
@@ -942,38 +984,111 @@ fn is_vault_read(cmd: &str) -> bool {
     RE.get_or_init(|| regex::Regex::new(r"\bmen\b[^|;&\n]*\bvault\s+(get|show|key)\b").unwrap()).is_match(cmd)
 }
 
-fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
-    let id = c.id.clone().unwrap();
-    let tool = json_str(&c.inp, "tool_name").unwrap_or_default();
-    if tool.starts_with("mcp__men__") || tool.starts_with("mcp__men_") {
-        return Ok((String::new(), 0)); // own MCP calls are journaled by the server
+fn own_tool(tool: &str) -> bool {
+    tool.starts_with("mcp__men__") || tool.starts_with("mcp__men_")
+}
+
+/// What `men vault get` printed is a secret: only the fact that it ran is recorded.
+fn hide_vault_output(inp: &mut Value) {
+    if !inp["tool_input"]["command"].as_str().map(is_vault_read).unwrap_or(false) {
+        return;
     }
-    let sid = json_str(&c.inp, "session_id").unwrap_or_default();
-    let cmd = c.inp["tool_input"]["command"].as_str().map(|s| s.to_string());
-    // what `men vault get` printed is a secret: only the fact that it ran is recorded
-    if cmd.as_deref().map(is_vault_read).unwrap_or(false) {
-        // (PostToolUse / PostToolUseFailure carry the output; a plain-string response is replaced whole)
-        for field in ["tool_response", "error"] {
-            match c.inp.get_mut(field) {
-                Some(Value::Object(r)) => {
-                    for k in ["stdout", "stderr", "output", "error", "content"] {
-                        if r.contains_key(k) {
-                            r.insert(k.into(), json!("[men vault output not stored]"));
-                        }
+    // (PostToolUse / PostToolUseFailure carry the output; a plain-string response is replaced whole)
+    for field in ["tool_response", "error"] {
+        match inp.get_mut(field) {
+            Some(Value::Object(r)) => {
+                for k in ["stdout", "stderr", "output", "error", "content"] {
+                    if r.contains_key(k) {
+                        r.insert(k.into(), json!("[men vault output not stored]"));
                     }
                 }
-                Some(v @ Value::String(_)) => *v = json!("[men vault output not stored]"),
-                _ => {}
+            }
+            Some(v @ Value::String(_)) => *v = json!("[men vault output not stored]"),
+            _ => {}
+        }
+    }
+}
+
+/// The part of a hook's input its event is made of, for when there is no database to make it with.
+/// None: nothing would be recorded anyway.
+fn late_event(event: &str, inp: &Value, raw: &str, cwd: &std::path::Path, at_ms: i64) -> Option<NewEvent> {
+    let tool = json_str(inp, "tool_name").unwrap_or_default();
+    if matches!(event, "Stop" | "SubagentStop") || (event.starts_with("PostToolUse") && own_tool(&tool)) {
+        return None;
+    }
+    let mut inp = inp.clone();
+    hide_vault_output(&mut inp);
+    let mut keep = json!({});
+    for k in ["session_id", "agent_id", "agent_type", "prompt", "prompt_id", "tool_name", "tool_use_id", "error", "is_interrupt", "duration_ms", "source", "transcript_path", "model", "reason", "trigger"] {
+        if let Some(v) = inp.get(k) {
+            keep[k] = v.clone();
+        }
+    }
+    for (o, keys) in [("tool_input", &["command", "file_path", "notebook_path", "path"][..]), ("tool_response", &["stdout", "stderr", "exit_code", "exitCode", "interrupted"][..])] {
+        for k in keys {
+            if let Some(v) = inp[o].get(k) {
+                keep[o][k] = v.as_str().map(|s| json!(tail(s, 200_000))).unwrap_or_else(|| v.clone());
             }
         }
     }
+    let raw_sha = sha256_hex(raw.as_bytes());
+    let mut ev = NewEvent::new("hook_unresolved", &format!("hook:{event}"), "system", format!("raw:{raw_sha}"));
+    ev.observed_ms = at_ms;
+    ev.session_id = json_str(&inp, "session_id");
+    ev.payload = json!({"cwd": cwd, "event": event, "session_id": ev.session_id, "raw": raw_sha, "input": keep});
+    // secrets are taken out by the rules alone: the vault is on the disk that does not answer
+    crate::vault::isolated(|| ev.sanitize());
+    Some(ev)
+}
+
+/// At replay: the event the hook would have written, under the same key (so that if the hook did write
+/// it after all, this one is dropped). Ok(None): nothing to record (not a MEN project).
+pub fn from_late(st: &Store, late: &NewEvent) -> Result<Option<NewEvent>> {
+    let p = &late.payload;
+    let (event, raw) = (json_str(p, "event").unwrap_or_default(), json_str(p, "raw").unwrap_or_default());
+    let mut inp = p["input"].clone();
+    let Some(id) = ident::resolve(st, std::path::Path::new(p["cwd"].as_str().unwrap_or("")))? else { return Ok(None) };
+    let sid = json_str(&inp, "session_id").unwrap_or_default();
+    let ev = match event.as_str() {
+        "UserPromptSubmit" => prompt_event(&id, &inp, &raw),
+        "SessionStart" => Some(session_start_event(&id, &inp, &raw, late.observed_ms)),
+        "PreToolUse" => Some(tool_start_event(Some(st), &id, &inp, &raw)),
+        "PostToolUse" | "PostToolUseFailure" => tool_result(Some(st), &id, &event, &mut inp, &raw),
+        "PreCompact" => Some(compact_event(&id, &inp, &raw)),
+        "SessionEnd" => Some(session_end_event(&id, &inp, &raw)),
+        "PermissionDenied" => Some(denied_event(&id, &inp, &raw)),
+        _ => None,
+    };
+    Ok(ev.map(|mut e| {
+        e.observed_ms = late.observed_ms;
+        e.git_head = None; // it is the head of now, not of then
+        e.redactions = late.redactions.clone();
+        if !e.redactions.is_empty() {
+            e.coverage = "redacted".into();
+        }
+        crate::vault::isolated(|| {
+            crate::vault::enter(st, &id, Some(&sid), "late event");
+            e.sanitize();
+        });
+        e
+    }))
+}
+
+/// What a finished tool call amounts to, without the files it changed. None: not recorded here.
+fn tool_result(st: Option<&Store>, id: &Ident, event: &str, inp: &mut Value, raw_sha: &str) -> Option<NewEvent> {
+    let ok = event == "PostToolUse";
+    let tool = json_str(inp, "tool_name").unwrap_or_default();
+    if own_tool(&tool) {
+        return None; // own MCP calls are journaled by the server
+    }
+    hide_vault_output(inp);
+    let sid = json_str(inp, "session_id").unwrap_or_default();
+    let cmd = inp["tool_input"]["command"].as_str().map(|s| s.to_string());
     // tool_use_id is documented for PostToolUse; if absent (e.g. some failure payloads), pair with the
     // most recent still-running call of the same tool+input in this session.
-    let tuid = match json_str(&c.inp, "tool_use_id") {
+    let tuid = match json_str(inp, "tool_use_id") {
         Some(t) => t,
-        None => c
-            .st
-            .as_ref()
+        None => st
             .and_then(|st| {
                 st.conn
                     .query_row(
@@ -983,14 +1098,13 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
                     )
                     .ok()
             })
-            .unwrap_or_else(|| sha256_hex(c.raw.as_bytes())),
+            .unwrap_or_else(|| raw_sha.to_string()),
     };
-    let home = c.home.clone();
-    let rules: Vec<String> = c.st.as_ref().map(|s| test_rules(s, &id)).unwrap_or_default();
+    let rules: Vec<String> = st.map(|s| test_rules(s, id)).unwrap_or_default();
     let is_test = cmd.as_deref().map(|x| is_test_command(x, &rules)).unwrap_or(false);
-    let resp = &c.inp["tool_response"];
-    let error = if ok { None } else { json_str(&c.inp, "error").or_else(|| resp.get("stderr").and_then(|x| x.as_str()).map(|s| s.to_string())) };
-    let interrupted = c.inp.get("is_interrupt").and_then(|x| x.as_bool()).unwrap_or(false) || resp.get("interrupted").and_then(|x| x.as_bool()).unwrap_or(false);
+    let resp = &inp["tool_response"];
+    let error = if ok { None } else { json_str(inp, "error").or_else(|| resp.get("stderr").and_then(|x| x.as_str()).map(|s| s.to_string())) };
+    let interrupted = inp.get("is_interrupt").and_then(|x| x.as_bool()).unwrap_or(false) || resp.get("interrupted").and_then(|x| x.as_bool()).unwrap_or(false);
     // Bash "success" with a non-zero exit code in the response (if present) is a failure.
     let exit_code = resp.get("exit_code").or_else(|| resp.get("exitCode")).and_then(|x| x.as_i64());
     let mut ok = ok && !interrupted && exit_code.map(|c| c == 0).unwrap_or(true);
@@ -1028,6 +1142,32 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
         error
     };
     let kind = if interrupted { "tool_unknown" } else if ok { "tool_ok" } else { "tool_fail" };
+    let mut ev = base_event(kind, &format!("hook:{event}"), "tool", format!("post:{sid}:{tuid}:{event}"), id, inp);
+    let out_tail = resp.get("stdout").and_then(|x| x.as_str()).map(|s| tail(s, 600)).unwrap_or_default();
+    ev.summary = match (&cmd, kind) {
+        (Some(cm), "tool_ok") => format!("{tool} OK: {} {}", one_line(cm, 200), one_line(&out_tail, 300)),
+        (Some(cm), _) => format!("{tool} {}: {} {}", if kind == "tool_fail" { "FAIL" } else { "UNKNOWN" }, one_line(cm, 200), one_line(error.as_deref().unwrap_or(""), 400)),
+        (None, _) => format!("{tool} {}", if ok { "OK" } else { "FAIL" }),
+    };
+    ev.payload = json!({"tool_use_id": tuid, "tool_name": tool, "command": cmd, "is_test": is_test, "error": error.as_deref().map(|e| trunc(e, 4000)),
+        "interrupted": interrupted, "exit_code": exit_code, "test_verdict": test_verdict, "exit_reliable": exit_reliable, "outcome_override": outcome_override, "files": [], "duration_ms": inp.get("duration_ms"), "stdout_tail": out_tail});
+    Some(ev)
+}
+
+fn post_tool(c: &mut Ctx) -> Result<(String, i32)> {
+    let id = c.id.clone().unwrap();
+    let home = c.home.clone();
+    let event = c.event.clone();
+    let Some(mut ev) = tool_result(c.st.as_ref(), &id, &event, &mut c.inp, &sha256_hex(c.raw.as_bytes())) else { return Ok((String::new(), 0)) };
+    if c.st.is_some() {
+        crate::journal::intend(&ev); // reading the changed files may take a while
+    }
+    let sid = json_str(&c.inp, "session_id").unwrap_or_default();
+    let tool = json_str(&c.inp, "tool_name").unwrap_or_default();
+    let cmd = c.inp["tool_input"]["command"].as_str().map(|s| s.to_string());
+    let tuid = json_str(&ev.payload, "tool_use_id").unwrap_or_default();
+    let kind = ev.kind.clone();
+    let kind = kind.as_str();
     // Files: proven attribution for Edit/Write via tool_input.file_path; Bash → targeted reconcile later.
     let mut files_changed = vec![];
     let mut file_events = vec![];
@@ -1043,15 +1183,10 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
             }
         }
     }
-    let mut ev = base_event(kind, &format!("hook:{}", c.event), "tool", format!("post:{sid}:{tuid}:{}", c.event), &id, &c.inp);
-    let out_tail = resp.get("stdout").and_then(|x| x.as_str()).map(|s| tail(s, 600)).unwrap_or_default();
-    ev.summary = match (&cmd, kind) {
-        (Some(cm), "tool_ok") => format!("{tool} OK: {} {}", one_line(cm, 200), one_line(&out_tail, 300)),
-        (Some(cm), _) => format!("{tool} {}: {} {}", if kind == "tool_fail" { "FAIL" } else { "UNKNOWN" }, one_line(cm, 200), one_line(error.as_deref().unwrap_or(""), 400)),
-        (None, _) => format!("{tool} {} {}", if ok { "OK" } else { "FAIL" }, files_changed.join(" ")),
-    };
-    ev.payload = json!({"tool_use_id": tuid, "tool_name": tool, "command": cmd, "is_test": is_test, "error": error.as_deref().map(|e| trunc(e, 4000)),
-        "interrupted": interrupted, "exit_code": exit_code, "test_verdict": test_verdict, "exit_reliable": exit_reliable, "outcome_override": outcome_override, "files": files_changed, "duration_ms": c.inp.get("duration_ms"), "stdout_tail": out_tail});
+    if cmd.is_none() && !files_changed.is_empty() {
+        ev.summary.push_str(&format!(" {}", files_changed.join(" ")));
+    }
+    ev.payload["files"] = json!(files_changed);
     let mut d = append_or_spool(&home, c.st.as_mut(), &mut ev);
     for mut fe in file_events {
         let d2 = append_or_spool(&home, c.st.as_mut(), &mut fe);
@@ -1244,12 +1379,17 @@ fn stop(c: &mut Ctx) -> Result<(String, i32)> {
     Ok((String::new(), 0))
 }
 
+fn compact_event(id: &Ident, inp: &Value, raw_sha: &str) -> NewEvent {
+    let mut ev = base_event("compact", "hook:PreCompact", "system", format!("pc:{}:{raw_sha}", json_str(inp, "session_id").unwrap_or_default()), id, inp);
+    ev.payload = json!({"trigger": inp.get("trigger")});
+    ev
+}
+
 fn pre_compact(c: &mut Ctx) -> Result<(String, i32)> {
     let id = c.id.clone().unwrap();
     let sid = json_str(&c.inp, "session_id").unwrap_or_default();
     let home = c.home.clone();
-    let mut ev = base_event("compact", "hook:PreCompact", "system", format!("pc:{sid}:{}", sha256_hex(c.raw.as_bytes())), &id, &c.inp);
-    ev.payload = json!({"trigger": c.inp.get("trigger")});
+    let mut ev = compact_event(&id, &c.inp, &sha256_hex(c.raw.as_bytes()));
     let d = append_or_spool(&home, c.st.as_mut(), &mut ev);
     if let Some(st) = c.st.as_mut() {
         let task: Option<String> = st.conn.query_row("SELECT active_task FROM sessions WHERE id=?", [&sid], |r| r.get(0)).ok().flatten();
@@ -1264,13 +1404,18 @@ fn pre_compact(c: &mut Ctx) -> Result<(String, i32)> {
     Ok((String::new(), 0))
 }
 
+fn session_end_event(id: &Ident, inp: &Value, raw_sha: &str) -> NewEvent {
+    let mut ev = base_event("session_end", "hook:SessionEnd", "system", format!("se:{}:{raw_sha}", json_str(inp, "session_id").unwrap_or_default()), id, inp);
+    ev.payload = json!({"reason": inp.get("reason")});
+    ev.summary = format!("session end ({})", inp["reason"].as_str().unwrap_or("?"));
+    ev
+}
+
 fn session_end(c: &mut Ctx) -> Result<(String, i32)> {
     let id = c.id.clone().unwrap();
     let sid = json_str(&c.inp, "session_id").unwrap_or_default();
     let home = c.home.clone();
-    let mut ev = base_event("session_end", "hook:SessionEnd", "system", format!("se:{sid}:{}", sha256_hex(c.raw.as_bytes())), &id, &c.inp);
-    ev.payload = json!({"reason": c.inp.get("reason")});
-    ev.summary = format!("session end ({})", c.inp["reason"].as_str().unwrap_or("?"));
+    let mut ev = session_end_event(&id, &c.inp, &sha256_hex(c.raw.as_bytes()));
     let _ = append_or_spool(&home, c.st.as_mut(), &mut ev);
     // SessionEnd has a ~1.5s budget: only mark, background does the rest.
     spawn_background(&["drain", "--cwd", &id.loc.root.to_string_lossy(), "--budget-ms", "10000", "--export"]);
@@ -1280,15 +1425,20 @@ fn session_end(c: &mut Ctx) -> Result<(String, i32)> {
     Ok((String::new(), 0))
 }
 
+fn denied_event(id: &Ident, inp: &Value, raw_sha: &str) -> NewEvent {
+    let sid = json_str(inp, "session_id").unwrap_or_default();
+    let tuid = json_str(inp, "tool_use_id").unwrap_or_else(|| raw_sha.to_string());
+    let mut ev = base_event("tool_denied", "hook:PermissionDenied", "tool", format!("deny:{sid}:{tuid}"), id, inp);
+    ev.summary = format!("{} denied: {}", json_str(inp, "tool_name").unwrap_or_default(), one_line(&inp["tool_input"].to_string(), 200));
+    ev.payload = json!({"tool_use_id": tuid, "tool_name": inp.get("tool_name"), "reason": inp.get("reason")});
+    ev
+}
+
 /// A tool call denied by permissions never runs: close its window with outcome `denied`.
 fn permission_denied(c: &mut Ctx) -> Result<(String, i32)> {
     let id = c.id.clone().unwrap();
-    let sid = json_str(&c.inp, "session_id").unwrap_or_default();
-    let tuid = json_str(&c.inp, "tool_use_id").unwrap_or_else(|| sha256_hex(c.raw.as_bytes()));
     let home = c.home.clone();
-    let mut ev = base_event("tool_denied", "hook:PermissionDenied", "tool", format!("deny:{sid}:{tuid}"), &id, &c.inp);
-    ev.summary = format!("{} denied: {}", json_str(&c.inp, "tool_name").unwrap_or_default(), one_line(&c.inp["tool_input"].to_string(), 200));
-    ev.payload = json!({"tool_use_id": tuid, "tool_name": c.inp.get("tool_name"), "reason": c.inp.get("reason")});
+    let mut ev = denied_event(&id, &c.inp, &sha256_hex(c.raw.as_bytes()));
     let _ = append_or_spool(&home, c.st.as_mut(), &mut ev);
     Ok((String::new(), 0))
 }

@@ -544,6 +544,57 @@ fn slow_disk_hooks_wait_then_step_aside() {
     assert!(o.stdout.contains("deny") && o.millis < 2500, "{} {}", o.millis, o.stdout);
 }
 
+fn walk(d: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let rd = fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
+    rd.flat_map(|p| if p.is_dir() { walk(&p) } else { vec![p] }).collect()
+}
+
+/// Hooks that cannot reach the database at all lose nothing either: one after another, with events
+/// already waiting, each keeps what it was told, without secrets, and it becomes the usual event.
+#[test]
+fn hooks_without_a_database_keep_the_content() {
+    let e = Env::new("nodb");
+    let user = e.base.join("user");
+    let (r, other) = (e.base.join("r"), e.base.join("untracked"));
+    git_repo(&r, &[("a.txt", "a\n")]);
+    fs::create_dir_all(&other).unwrap();
+    e.men(&r, &["init"]);
+    let u = user.to_string_lossy().to_string();
+    let hook = |cwd: &std::path::Path, event: &str, more: serde_json::Value, envs: &[(&str, &str)]| {
+        let mut v = json!({"session_id": "s1", "hook_event_name": event, "cwd": cwd});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let mut all = vec![("HOME", u.as_str())];
+        all.extend_from_slice(envs);
+        let o = e.run(&r, &["hook", event], &v.to_string(), &all);
+        assert!(o.code == 0 && !o.stdout.contains("DEGRADED"), "{} {}", o.stdout, o.stderr);
+    };
+    let stall = [("MEN_HOOK_LIMIT_MS", "300"), ("MEN_TEST_HOOK_STALL_MS", "2500")];
+    let secret = concat!("ghp_", "Zq8Rk2Vn5Xw7Tb3Yc9Lm4Pd6Hs1Jf0Ga8Ue");
+    hook(&r, "SessionStart", json!({"source": "startup"}), &stall);
+    hook(&r, "UserPromptSubmit", json!({"prompt": format!("poruka bez baze, token je {secret}"), "prompt_id": "p1"}), &stall);
+    hook(&r, "PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "cargo test"}}), &stall);
+    hook(&r, "PostToolUseFailure", json!({"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "cargo test"}, "error": "test result: FAILED. 1 passed; 1 failed"}), &stall);
+    hook(&r, "PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "t2", "tool_input": {"command": "men vault get V-1"}, "tool_response": {"stdout": "vrednost-iz-trezora", "stderr": ""}}), &stall);
+    hook(&r, "Stop", json!({"last_assistant_message": "x"}), &stall);
+    hook(&other, "UserPromptSubmit", json!({"prompt": "ovaj folder MEN ne prati"}), &stall);
+    let waiting: String = walk(&user.join(".config/men/spool")).iter().filter(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false)).map(|p| fs::read_to_string(p).unwrap()).collect();
+    assert_eq!(waiting.lines().count(), 6, "{waiting}");
+    assert!(waiting.contains("poruka bez baze") && !waiting.contains(secret) && !waiting.contains("vrednost-iz-trezora"));
+    // the same prompt delivered again once the database answers: one record
+    hook(&r, "UserPromptSubmit", json!({"prompt": format!("poruka bez baze, token je {secret}"), "prompt_id": "p1"}), &[]);
+    e.run(&r, &["drain"], "", &[("HOME", &u)]);
+    let db = e.db();
+    let n = |q: &str| -> i64 { db.query_row(&format!("SELECT COUNT(*) FROM events WHERE {q}"), [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("kind='user_prompt' AND provenance='user' AND project_id IS NOT NULL AND instr(summary,'poruka bez baze')"), 1);
+    assert_eq!(n("kind='session_start'"), 1);
+    assert_eq!(n("kind='tool_ok' AND json_extract(payload,'$.stdout_tail') LIKE '%not stored%'"), 1);
+    assert_eq!(n("kind='hook_unresolved'"), 0);
+    assert_eq!(n("instr(summary,'ne prati')"), 0);
+    let (o, t): (String, i64) = db.query_row("SELECT outcome, is_test FROM tool_calls WHERE tool_use_id='t1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((o.as_str(), t), ("fail", 1));
+    assert!(!walk(&user.join(".config/men/spool")).iter().any(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false)));
+}
+
 /// Files that become ignored are recorded once, not again by every scan (each command starts one).
 #[test]
 fn ignored_files_are_recorded_once() {

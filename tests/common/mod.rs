@@ -41,7 +41,10 @@ impl Env {
     }
     fn cmd(&self, cwd: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(BIN);
-        c.args(args).current_dir(cwd).env("MEN_HOME", &self.home).env("MEN_NO_BACKGROUND", "1").env("MEN_SEMANTIC", "0").env_remove("MEN_IN_HOOK").env_remove("CLAUDE_PROJECT_DIR");
+        // a home folder of its own: nothing of a test ends up in the user's ~/.config or ~/.claude
+        let user = self.base.join("user-home");
+        let _ = std::fs::create_dir_all(&user);
+        c.args(args).current_dir(cwd).env("HOME", &user).env("MEN_HOME", &self.home).env("MEN_NO_BACKGROUND", "1").env("MEN_SEMANTIC", "0").env_remove("MEN_IN_HOOK").env_remove("CLAUDE_PROJECT_DIR");
         // The suite may itself run inside Claude Code: by default the child is the *user's* terminal,
         // not an agent shell. Tests that need the agent-shell markers pass them via `envs`/`extra`.
         c.env_remove("CLAUDECODE").env_remove("CLAUDE_CODE_SESSION_ID").env_remove("MEN_TRUST_SHELL").env_remove("MEN_SESSION_ID");
