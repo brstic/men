@@ -8,6 +8,11 @@ Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `
 
 Plan: memory that proves it helps. Phase → where → state:
 
+**Gate not met (2026-12-22).** On 19 VibeMemBench targets v3 solved exactly as many as no memory (77.2 %), with 4 % fewer
+steps (needed: a gain, or ≥20 % fewer). v3 is therefore **not installed**; the later phases had been built before this
+result. The test could only have shown a large effect. Details, and a scoring bug found on the way:
+`benchmarks/vibemem/RESULTS.md`.
+
 - **Measuring**: `src/trial.rs` (hold-back, `men impact`), `benchmarks/vibemem/` (agent benchmark, protocol written before the
   first run), stricter test recognition (`src/cmdclass.rs`: unknown outcomes 44 % → 11 % on the real store).
 - **Proven recipes** `src/recipe.rs`; **checked before shown** `src/validity.rs`; **paths** `src/replay.rs` (`men_replay`).

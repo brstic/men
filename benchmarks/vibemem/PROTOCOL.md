@@ -31,3 +31,6 @@ defects of form, not adjusted.
 **Before the first run** three defects of form were found by reading the generated memories and fixed by general
 rules: symptoms that name nothing ("could not compile … due to 7 errors"), the same check listed twice, paths
 outside the project in "also read". Recipes and counts were then made again from the same history.
+
+---
+*Added after the runs:* outcome, a scoring bug found afterwards, and all departures from this protocol are in `RESULTS.md`.

@@ -48,9 +48,9 @@ def main(iid, cond, rep):
         fin = next((e for e in reversed(ev) if e.get("type") == "result"), {})
         if not fin or (fin.get("is_error") and fin.get("num_turns", 0) <= 1) or "limit" in str(fin.get("result", "")).lower()[:120]:
             raise SystemExit(f"NO RESULT {iid} {cond} {rep}: {str(fin)[:400]} {err[-400:]}")  # not recorded: a limit or an outage is not an outcome
-        d = sh("docker", "exec", "-w", wd, box, "bash", "-c", "git add -A >/dev/null 2>&1; git diff --cached --binary HEAD")
-        patch = d.stdout
-        open(f"{out}/patch.diff", "w").write(patch)
+        d = sh("docker", "exec", "-w", wd, box, "bash", "-c", TAKE)
+        open(f"{out}/patch.diff", "w").write(d.stdout)
+        patch = own_changes(t, d.stdout)
     finally:
         sh("docker", "rm", "-f", box)
     b = time.time()

@@ -48,3 +48,25 @@ def score(t, patch, timeout=1800):
     want = {ev._normalize_test_name(n) for n in t["PASS_TO_PASS"] + t["FAIL_TO_PASS"]}
     ok = passed == want
     return ok, "" if ok else f"missing {sorted(want - passed)[:4]} extra {sorted(passed - want)[:4]} rc {r.returncode}: {out[-300:] if not passed else ''}"
+
+TAKE = "git add -A >/dev/null 2>&1; git diff --cached --binary HEAD"
+
+def sections(patch):
+    """The patch split per file."""
+    return [x for x in re.split(r"^(?=diff --git )", patch, flags=re.M) if x.startswith("diff --git ")]
+
+def pristine(t):
+    """What the untouched image already differs from its own commit by (left-over archives, lock files)."""
+    p = f"{ROOT}/pristine/{t['instance_id']}.diff"
+    if not os.path.exists(p):
+        r = sh("docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", "-w", workdir(t), t["image_name"], "bash", "-c", TAKE)
+        if r.returncode:
+            raise SystemExit("docker: " + r.stderr[-300:])
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write(r.stdout)
+    return open(p).read()
+
+def own_changes(t, patch):
+    """The agent's patch without the files that were already like that before it started."""
+    before = {x.strip() for x in sections(pristine(t))}
+    return "".join(x if x.endswith("\n") else x + "\n" for x in sections(patch) if x.strip() not in before)
