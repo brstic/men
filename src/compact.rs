@@ -52,6 +52,28 @@ pub fn repeated_excluded(st: &mut Store) -> Result<i64> {
     Ok(n)
 }
 
+/// Checkpoints of earlier versions keep what was known then as plain JSON.
+fn pack_beliefs(st: &mut Store) -> Result<usize> {
+    let mut n = 0;
+    loop {
+        let rows: Vec<(i64, String)> = {
+            let mut s = st.conn.prepare("SELECT rowid, beliefs FROM checkpoints WHERE typeof(beliefs)='text' AND length(beliefs)>200 LIMIT 500")?;
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?
+        };
+        if rows.is_empty() {
+            return Ok(n);
+        }
+        let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (id, b) in &rows {
+            let packed = crate::knowledge::pack(b);
+            anyhow::ensure!(crate::knowledge::unpack(&packed).as_deref() == Some(b.as_str()), "checkpoint {id} did not survive packing; left as it was");
+            tx.execute("UPDATE checkpoints SET beliefs=? WHERE rowid=? AND beliefs=?", rusqlite::params![packed, id, b])?;
+            n += 1;
+        }
+        tx.commit()?;
+    }
+}
+
 fn size(st: &Store) -> i64 {
     st.conn.query_row("SELECT page_count*page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get(0)).unwrap_or(0)
 }
@@ -62,6 +84,8 @@ pub fn run(st: &mut Store) -> Result<Value> {
     let step = |what: &str| eprintln!("{:>5.0} s  {what}", t0.elapsed().as_secs_f64());
     let rows = repeated_excluded(st)?;
     step("repeated rows removed");
+    let packed = pack_beliefs(st)?;
+    step("checkpoints packed");
     for t in ["fts_code", "fts_tri", "fts_mem", "fts_sym"] {
         // merges segments and drops the leftovers of deleted rows
         let _ = st.conn.execute(&format!("INSERT INTO {t}({t}) VALUES('optimize')"), []);
@@ -71,5 +95,5 @@ pub fn run(st: &mut Store) -> Result<Value> {
     st.conn.execute_batch("PRAGMA temp_store=FILE; PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA temp_store=MEMORY; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA analysis_limit=1000; ANALYZE;")?;
     step("file rewritten");
     let ok: String = st.conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-    Ok(json!({"bytes_before": before, "bytes_after": size(st), "repeated_rows_removed": rows, "check": ok}))
+    Ok(json!({"bytes_before": before, "bytes_after": size(st), "repeated_rows_removed": rows, "checkpoints_packed": packed, "check": ok}))
 }

@@ -688,7 +688,7 @@ pub fn read(st: &Store, id: &Ident, rid: &str, max_bytes: usize, offset: usize) 
         let _ = s.exists([rid])?;
         let all = knowledge::last_checkpoint(&st.conn, &task)?;
         let v: Value = st.conn.query_row("SELECT beliefs, done, tried, open, next_step, evidence, created_at, snap_seq, git_head FROM checkpoints WHERE id=?", [rid], |r| {
-            Ok(json!({"id": rid, "task": task, "beliefs": serde_json::from_str::<Value>(&r.get::<_, String>(0)?).unwrap_or(json!({})),
+            Ok(json!({"id": rid, "task": task, "beliefs": knowledge::read_beliefs(r, 0)?,
                 "done": serde_json::from_str::<Value>(&r.get::<_, String>(1)?).unwrap_or(json!([])), "tried": serde_json::from_str::<Value>(&r.get::<_, String>(2)?).unwrap_or(json!([])),
                 "open": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or(json!([])), "next_step": r.get::<_, Option<String>>(4)?,
                 "evidence": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(json!([])), "created_at": r.get::<_, String>(6)?,

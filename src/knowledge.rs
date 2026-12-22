@@ -526,6 +526,25 @@ pub struct CheckpointArgs {
 }
 
 /// Beliefs the checkpoint records about the world: file hashes, test outcomes, decisions, HEAD.
+/// What was known at a checkpoint repeats file names and hashes a lot: it is stored compressed.
+pub fn pack(s: &str) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec(s.as_bytes(), 6)
+}
+
+pub fn unpack(b: &[u8]) -> Option<String> {
+    String::from_utf8(miniz_oxide::inflate::decompress_to_vec_with_limit(b, 256 * 1024 * 1024).ok()?).ok()
+}
+
+/// Plain JSON in checkpoints of earlier versions.
+pub fn read_beliefs(r: &rusqlite::Row, i: usize) -> rusqlite::Result<Value> {
+    let s = match r.get_ref(i)? {
+        rusqlite::types::ValueRef::Blob(b) => unpack(b),
+        rusqlite::types::ValueRef::Text(t) => String::from_utf8(t.to_vec()).ok(),
+        _ => None,
+    };
+    Ok(s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({})))
+}
+
 pub fn compute_beliefs(conn: &Connection, id: &Ident, task: &str) -> Result<Value> {
     // files touched by this task (tool captures + tool_calls file lists + scan attributions with session)
     let mut files: Vec<Value> = vec![];
@@ -686,7 +705,7 @@ pub fn checkpoint(st: &mut Store, id: &Ident, a: CheckpointArgs) -> Result<Check
             serde_json::to_string(&red(&a.open))?,
             a.next_step.as_ref().map(|x| redact(x, "next").0),
             serde_json::to_string(&a.evidence)?,
-            beliefs.to_string(),
+            pack(&beliefs.to_string()),
             last_prompt,
             a.idem_key.as_ref().map(|k| format!("cp:{k}")),
             ap.seq
@@ -714,7 +733,7 @@ pub fn last_checkpoint(conn: &Connection, task: &str) -> Result<Option<Value>> {
                     "open": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or(json!([])),
                     "next_step": r.get::<_, Option<String>>(7)?,
                     "evidence": serde_json::from_str::<Value>(&r.get::<_, String>(8)?).unwrap_or(json!([])),
-                    "beliefs": serde_json::from_str::<Value>(&r.get::<_, String>(9)?).unwrap_or(json!({})),
+                    "beliefs": read_beliefs(r, 9)?,
                     "snap_seq": r.get::<_, Option<i64>>(10)?, "git_head": r.get::<_, Option<String>>(11)?, "git_branch": r.get::<_, Option<String>>(12)?,
                     "session_id": r.get::<_, Option<String>>(13)?, "last_prompt": r.get::<_, Option<String>>(14)?, "worktree_id": r.get::<_, String>(15)?
                 }))

@@ -59,7 +59,10 @@ At a load of 25–45 the resident numbers were 21 / 35 ms and 11 / 19 ms; while 
 The plan's 12 ms (p95) is reached after a command and at session start, **not for prompts**; its 2 ms for a search is
 **not reached** either (~3–5 ms at the median). A project column in the word index and a prefix index were tried on a copy of
 the store and gave too little to be worth it. On the external USB disk every hook also waits for that disk. Results before and after the speedup are identical on 45 queries
-against a copy of the real store. `men compact` made that store 23 % smaller (1,028 → 789 MB; the target was half).
+against a copy of the real store. `men compact` made that store 23 % smaller (1,028 → 789 MB), and about
+30 MB more with packed checkpoints; **the target was half**. Indexing only the first six repeats of a word per file saved another 73 MB
+and changed nothing on the question sets, but on the real store it put older versions of long files above the current one,
+so it was dropped.
 
 All measurements are real, produced by the commands listed below. Nothing is estimated.
 

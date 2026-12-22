@@ -329,6 +329,21 @@ pub fn apply_forget_target(st: &mut Store, kind: &str, target: &str, project: Op
     if kind == "text" {
         // titles copied from a forgotten prompt
         tx.execute("UPDATE tasks SET title='[forgotten]' WHERE project_id=?1 AND instr(title, ?2)>0", params![project, target])?;
+        // checkpoints quote prompts, commands and decisions
+        let cps: Vec<String> = {
+            let mut s = tx.prepare(
+                "SELECT c.id, c.beliefs, COALESCE(c.done,'')||COALESCE(c.tried,'')||COALESCE(c.open,'')||COALESCE(c.next_step,'')||COALESCE(c.last_prompt,'')||COALESCE(c.evidence,'')
+                 FROM checkpoints c JOIN worktrees w ON w.id=c.worktree_id WHERE w.project_id=?1",
+            )?;
+            // inside JSON a quote or a backslash of the text is written with an escape
+            let quoted = serde_json::to_string(target)?;
+            let quoted = &quoted[1..quoted.len() - 1];
+            let v = s.query_map([&project], |r| Ok((r.get::<_, String>(0)?, crate::knowledge::read_beliefs(r, 1)?.to_string(), r.get::<_, String>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+            v.into_iter().filter(|(_, b, t)| b.contains(quoted) || t.contains(quoted) || t.contains(target)).map(|x| x.0).collect()
+        };
+        for c in cps {
+            tx.execute("UPDATE checkpoints SET beliefs='{}', done='[]', tried='[]', open='[]', evidence='[]', next_step=NULL, last_prompt=NULL WHERE id=?", [c])?;
+        }
         // entities named by / carrying the forgotten text (an e-mail, a host, a person)
         tx.execute(
             "UPDATE entities SET name='[forgotten]', norm='[forgotten]:'||id, aliases='[]', summary='', attrs='{}', tombstoned=1

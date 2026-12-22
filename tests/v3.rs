@@ -414,3 +414,34 @@ fn a_stuck_resident_process_loses_nothing() {
     e.men(&r, &["drain"]);
     assert_eq!(n(), 1);
 }
+
+/// What was known at a checkpoint is stored compressed; earlier plain records still read the same, and
+/// text the user has forgotten does not survive in checkpoints either.
+#[test]
+fn checkpoints_are_packed_read_back_and_forgotten() {
+    let e = Env::new("packed");
+    let r = repo(&e);
+    solve(&e, &r, "s1");
+    e.men(&r, &["checkpoint", "--done", "parser \"zelena kornjača\" ispravljen", "--next", "run ./run_tests.sh"]);
+    let db = e.db();
+    let q = |s: &str| -> String { db.query_row(s, [], |x| x.get::<_, rusqlite::types::Value>(0)).map(|v| match v { rusqlite::types::Value::Text(t) => t, v => format!("{v:?}") }).unwrap() };
+    let id = q("SELECT id FROM checkpoints WHERE auto=0 ORDER BY created_ms DESC LIMIT 1");
+    assert_eq!(q(&format!("SELECT typeof(beliefs) FROM checkpoints WHERE id='{id}'")), "blob");
+    let read = || -> Value {
+        e.tool(&r, "men_read", json!({"id": id}))["structuredContent"].clone()
+    };
+    let before = read();
+    let known = before.to_string();
+    assert!(known.contains("src/parse.py") && known.contains("kornjača"), "{known}");
+    // as an earlier version wrote it
+    let b = before["beliefs"].clone();
+    assert!(b.is_object() && b.to_string().len() > 200, "{before}");
+    db.execute("UPDATE checkpoints SET beliefs=? WHERE id=?", rusqlite::params![b.to_string(), id]).unwrap();
+    assert_eq!(read(), before);
+    e.men(&r, &["compact"]);
+    assert_eq!(q(&format!("SELECT typeof(beliefs) FROM checkpoints WHERE id='{id}'")), "blob");
+    assert_eq!(read(), before);
+    let o = e.run(&r, &["forget", "text", "\"zelena kornjača\"", "--yes"], "", &[]);
+    assert_eq!(o.code, 0, "{} {}", o.stdout, o.stderr);
+    assert!(!read().to_string().contains("kornjača"));
+}

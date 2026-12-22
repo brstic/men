@@ -1368,6 +1368,7 @@ dependencies = [
  "hex",
  "ignore",
  "libc",
+ "miniz_oxide",
  "model2vec-rs",
  "notify",
  "regex",
