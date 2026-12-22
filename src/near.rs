@@ -98,7 +98,7 @@ fn session(d: &Path, sid: &str) -> (PathBuf, Value) {
 pub fn heard(home: &Path, sid: &str, text: &str) {
     let Some(d) = dir(home).filter(|d| d.exists() && !sid.is_empty() && !text.trim().is_empty()) else { return };
     let (p, mut v) = session(&d, sid);
-    let mut b = vec![json!(crate::util::trunc(&crate::policy::redact(text, "near").0, 600))];
+    let mut b = vec![json!(crate::util::trunc(&crate::policy::redact(text, "near").0, 2000))];
     b.extend(v["before"].as_array().cloned().unwrap_or_default());
     b.truncate(3);
     v["before"] = json!(b);

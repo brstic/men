@@ -30,7 +30,7 @@ const PART: usize = 1000;
 const MAX_LIST: usize = 8000;
 /// This many changes since the list was written are sent beside it; then it is written anew.
 const MAX_NEWS: usize = 40;
-pub const MAX_PICKS: usize = 10;
+pub const MAX_PICKS: usize = 14;
 pub const DEFAULT_DAILY_LIMIT: i64 = 300;
 
 const SYSTEM: &str = "You are the memory of a coding agent: below is every record kept about this project and its user (number, kind, date, title). \
@@ -40,7 +40,7 @@ pub const ASK_PROMPT: &str = r#"The user typed one message to the agent. Go thro
 - is a rule, preference, constraint or way of working of the user that applies to the kind of work this message starts or continues (how to commit and push, how to report, what to never touch, which language, which account or machine);
 - is a decision, fact, procedure or address about the very thing the message is about, which the agent would otherwise get wrong, contradict, ask for or search for;
 - is a known failure or its cause that this work would run into again.
-Missing one of these costs the user more than one record too many, but a record that only shares the project, the area or some words does not belong. A short go-ahead ("ajde", "da", "continue") refers to what was said just before: judge by the work it starts. When nothing applies, answer with an empty list. If two records disagree, name the newer. At most 10, the most important first. Answer: {"needed":[numbers]}"#;
+Missing one of these costs the user far more than two records too many: when you hesitate, name it. Take every kind in turn (rules and preferences for this kind of work; decisions and state of the thing worked on; addresses, accounts, commands and steps it will need; known failures), not only the first few that come to mind. A record that only shares the project or some words does not belong. A short go-ahead ("ajde", "da", "continue") refers to what was said just before: judge by the work it starts. When nothing applies, answer with an empty list. If two records disagree, name the newer. At most 14, the most important first. Answer: {"needed":[numbers]}"#;
 
 pub const ASK_ACTION: &str = r#"The agent is about to run this command, whose effect leaves this computer or cannot be taken back. Does it clearly go against a rule, constraint, preference or decision in the list that is in force now? Only when the record itself speaks about this kind of action, place, account or condition and the command (as far as you can see) breaks it. What the user says now beats older records: when the user has just told the agent to do exactly this, nothing is against it. A record that is only related, or whose condition you cannot see, does not count. Something else that should also be done, before or after, is not against it either. Usually there is none. A record that a newer one on the list changes or contradicts is no longer in force: never name it. Answer: {"against":[{"n":number,"why":"one short sentence: what the record says and what the command does instead"}]}"#;
 
@@ -266,7 +266,8 @@ impl Reply {
 }
 
 pub fn question(before: &[String], about: &str, news: &str) -> String {
-    let before: String = before.iter().rev().map(|b| format!("- {}\n", trunc(b, 600))).collect();
+    // a short go-ahead can only be understood from what was said just before it
+    let before: String = before.iter().enumerate().rev().map(|(i, b)| format!("- {}\n", trunc(b, if i < 2 { 2000 } else { 600 }))).collect();
     let ask = format!("<said-before>\n{before}</said-before>\n{about}\n");
     if news.is_empty() { ask } else { format!("<record-changes>\n{news}</record-changes>\n{ask}") }
 }
@@ -517,7 +518,8 @@ pub fn brief(r: &rusqlite::Row, note: &str) -> rusqlite::Result<String> {
             l.push_str(&format!("\n   {name}{}", one_line(&t, n)));
         }
     }
-    Ok(l)
+    // stored before today's rules knew it for a secret: not shown and not copied
+    Ok(crate::policy::redact(&l, "memory").0)
 }
 
 /// What the last messages of a session were, newest first.
