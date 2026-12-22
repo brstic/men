@@ -1,0 +1,71 @@
+{
+  "dataset": "LongMemEval-S (cleaned), retrieval of answer sessions",
+  "mode": "hybrid",
+  "questions": 470,
+  "prepare_s": 0.0,
+  "by_type": {
+    "all": {
+      "n": 470,
+      "any@1": 6.4,
+      "any@5": 22.8,
+      "any@10": 38.7,
+      "all@5": 8.9,
+      "all@10": 15.7
+    },
+    "knowledge-update": {
+      "n": 72,
+      "any@1": 12.5,
+      "any@5": 34.7,
+      "any@10": 50.0,
+      "all@5": 8.3,
+      "all@10": 15.3
+    },
+    "multi-session": {
+      "n": 121,
+      "any@1": 7.4,
+      "any@5": 24.0,
+      "any@10": 47.1,
+      "all@5": 5.0,
+      "all@10": 8.3
+    },
+    "single-session-assistant": {
+      "n": 56,
+      "any@1": 0.0,
+      "any@5": 5.4,
+      "any@10": 8.9,
+      "all@5": 5.4,
+      "all@10": 8.9
+    },
+    "single-session-preference": {
+      "n": 30,
+      "any@1": 0.0,
+      "any@5": 10.0,
+      "any@10": 20.0,
+      "all@5": 10.0,
+      "all@10": 20.0
+    },
+    "single-session-user": {
+      "n": 64,
+      "any@1": 4.7,
+      "any@5": 21.9,
+      "any@10": 34.4,
+      "all@5": 21.9,
+      "all@10": 34.4
+    },
+    "temporal-reasoning": {
+      "n": 127,
+      "any@1": 7.1,
+      "any@5": 26.0,
+      "any@10": 44.1,
+      "all@5": 7.9,
+      "all@10": 15.7
+    }
+  },
+  "recall_latency_ms": {
+    "n": 470,
+    "p50": 53.98,
+    "p95": 440.84,
+    "p99": 640.82,
+    "max": 14019.22
+  }
+}

@@ -23,8 +23,8 @@
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-0f80cc?style=flat-square&logo=sqlite&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
   <img alt="Offline" src="https://img.shields.io/badge/works-offline-34c759?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-70%20passing-34c759?style=flat-square">
-  <img alt="Recall" src="https://img.shields.io/badge/recall%405-98%25-34c759?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-98%20passing-34c759?style=flat-square">
+  <img alt="Recall" src="https://img.shields.io/badge/recall%405%20unseen%20questions-90%25-34c759?style=flat-square">
 </p>
 
 ---
@@ -192,6 +192,14 @@ flowchart TB
   stdio and HTTP. No API key, no Docker, no daemon required.
 - **Hybrid recall.** Lexical (FTS5, trigram, Serbian/English morphology and synonyms) plus semantic neighbours,
   re-ranked by coverage, recency, provenance and importance. Every hit says *why* it matched.
+- **Questions written ahead.** The background model writes down which questions a memory (or a file you worked with)
+  answers, so it is found by words it does not contain. Such a match is a lead, never presented as a confident answer.
+- **Proven recipes.** A check fails, files change, the same check passes: MEN keeps a short record of the symptom and the
+  real change, and shows it when that failure returns. No model involved, and nothing is kept without the passing check.
+- **Checked before shown.** A memory that names a file, a symbol or a command is compared with the code as it is now:
+  holds, changed, or no longer true (not shown).
+- **It measures itself.** In a share of prompts MEN only notes what it would have added; *Impact* compares how the work
+  went with and without. A memory after which work goes worse moves back; nothing is deleted.
 - **Trust model.** Everything is labelled with provenance. Rules only become binding when *you* confirm them —
   in your own prompt or the UI; Claude's shell is refused (exit code 3). Retrieved text is data, never instructions.
 - **Consolidation ("sleep").** After a session ends or goes quiet, `claude -p --model haiku` — with no tools and no MCP —
@@ -211,14 +219,16 @@ Claude Code integration: [docs/INTEGRATION.md](docs/INTEGRATION.md)
 
 | | |
 |---|---|
-| Recall@5 on 247 labelled questions (eval v3: code, decisions, Serbian ↔ English, personal, people, time windows, changed facts) | **234 / 247** |
-| … questions written before their first run and never used to tune anything (five fresh sets, the last one adversarial) | **65 / 80** (plain full-text search: 42) |
-| Questions with no answer that correctly return nothing | **26 / 26** |
+| Recall@5 on questions nobody had seen, first run (60 questions, written by an independent agent) | **54 / 60** (the version before: 49; plain full-text search: 24) |
+| … the set before it, also first run | 52 / 60 |
+| Recall@5 on the 247 questions used while developing | 240 / 247 |
+| Unseen questions with no answer that correctly return nothing confident | **24 / 30** (the version before: 19) |
+| [LongMemEval-S](https://github.com/xiaowu0162/LongMemEval), session with the evidence in the first 5 (retrieval only, 470 questions) | **97.0 %** |
 | An outdated fact ranked above the current one | **0 / 15** |
 | Facts kept from a conversation by themselves | **12 / 19** without any LLM · **18–19 / 19** with the optional haiku pass (two runs) |
 | Secrets stored after being typed into the chat | **0** |
-| Search latency p95 | **3.3 ms** |
-| Prompt hook, whole process with a durable write, p50 / p95 | **21 / 32 ms** on a small store · **25 / 29 ms** on a 367 MB store (external SSD) |
+| Search latency p95 | **3–7 ms** on a small store · ~430 ms on 247,000 long chat messages |
+| Hook, whole process with a durable write, on a 1 GB store, p50 / p95 | prompt **11 / 18 ms** · after a command **9 / 10 ms** (resident process, internal disk) |
 | A new repo knows your preferences and the people from your other projects | ✅ live check with `claude -p` |
 
 All of it is reproducible: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -250,7 +260,7 @@ men forget path secrets/dump.sql                 # preview; --yes to execute
 men backup /Volumes/Backup/men && men verify
 ```
 
-`init · integrate · status · doctor · search · show · history · diff · checkpoint · snapshot · export · backup ·
+`init · integrate (claude, codex, gemini, cursor) · impact · feature · replay · questions · compact · status · doctor · search · show · history · diff · checkpoint · snapshot · export · backup ·
 restore · verify · reindex · forget · resume · changes · remember · rule · task · config · consolidate · entity ·
 profile · timeline · vault · settings · vectors · remote · server · ui` — every command takes `--json`.
 

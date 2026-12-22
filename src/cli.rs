@@ -1921,6 +1921,17 @@ pub fn doctor(c: &Option<PathBuf>) -> Result<Value> {
         add("scan", stuck.is_empty(), if stuck.is_empty() { "nothing unfinished".into() } else { format!("unfinished (will resume): {stuck:?}") });
         let sp = crate::journal::spool_backlog(&home);
         add("spool", sp == 0, format!("{sp} file(s) awaiting replay"));
+        // how long one durable write takes where the store is: it is part of every hook
+        let probe = home.join("tmp").join(format!("probe-{}", std::process::id()));
+        let _ = fs::create_dir_all(home.join("tmp"));
+        let t = std::time::Instant::now();
+        let wrote = fs::write(&probe, [0u8; 4096]).and_then(|_| fs::File::open(&probe)).and_then(|f| f.sync_all()).is_ok();
+        let ms = t.elapsed().as_millis();
+        let _ = fs::remove_file(&probe);
+        add("disk", wrote, format!("a durable write takes {ms} ms{}", if ms > 150 { " — slow: hooks may use the spool on the internal disk (docs/OPERATIONS.md)" } else { "" }));
+        add("hook server", true, if std::os::unix::net::UnixStream::connect(crate::daemon::sock_path(&home)).is_ok() { "hooks are answered by the running men ui".into() } else { "not running; hooks work by themselves, a little slower".into() });
+        let asked: (i64, i64) = st.conn.query_row("SELECT COUNT(*) FILTER (WHERE kind='memory'), COUNT(*) FILTER (WHERE kind='file') FROM asked", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or_default();
+        add("written questions", true, format!("for {} memories and {} files", asked.0, asked.1));
         let vs = crate::vault::stats();
         let ve = vs["entries"].as_i64().unwrap_or(0);
         add("vault", ve == 0 || crate::vault::key(false).is_some(), if ve == 0 { format!("empty (key: {})", vs["keystore"].as_str().unwrap_or("")) } else { format!("{ve} entries · key {} · Claude reads: {}", if crate::vault::key(false).is_some() { "available" } else { "NOT available (Keychain locked? men vault key import)" }, vs["reveal"].as_str().unwrap_or("")) });

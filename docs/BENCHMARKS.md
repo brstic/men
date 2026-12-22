@@ -1,5 +1,66 @@
 # Measurements
 
+**Repeat them yourself:** `benchmarks/run_public.sh` (no account, no model calls, ~10 minutes; your own store is not touched).
+
+## 2026-12-22 — MEN v3: search
+
+### Unseen questions, first run
+
+An agent that saw only the fictional project (files, memories, events — not MEN's code, not the earlier questions) wrote two
+sets. Each was locked (SHA-256) before anyone read it and before its first run; the code was committed before that run.
+R@5: the right record is among the first five. No-answer: nothing is presented as a confident answer.
+
+| Set | R@5 | R@1 | MRR | no-answer |
+|---|---|---|---|---|
+| **held-out 8** (60 + 30), v3 | **54/60 (90 %)** | 48/60 | 0.840 | 24/30 |
+| … v3 without the written questions | 50/60 | 40/60 | 0.730 | 24/30 |
+| … v3, words only | 49/60 | 36/60 | 0.683 | 28/30 |
+| … the version before (v2) | 49/60 | 39/60 | 0.714 | 19/30 |
+| … plain FTS | 24/60 | | | |
+| **held-out 7** (60 + 15), v3 as it was then | 52/60 (87 %) | 41/60 | 0.763 | 12/15 |
+| … after the fixes its misses led to (no longer unseen) | 56/60 | 45/60 | 0.824 | 15/15 |
+
+The plan's 90 % is reached on the last set, exactly at the line: with 60 questions the uncertainty is about ±8 points, and the
+two sets together give 106/120 (88 %). **What is still weak:** one unseen no-answer question in five gets something marked
+confident; the 26/26 on the development set was too optimistic. Two attempts to fix it (lower confidence when a word of the
+question is recorded nowhere) cost far more right answers than they gained and were dropped.
+
+What changed: questions a record answers are written ahead of time by the background model (`src/asked.rs`) and have their own
+index; a match only through them is a lead (score kept below "confident", at most two among the first five); failures are also
+found by meaning; a file found by its purpose lists its functions; confident is 5.5 instead of 5.0. Development set (273
+questions): R@5 234 → 240/247, R@1 193 → 195, no-answer 26/26, 41 right answers (was 27) below the confidence line.
+Files: `tests/eval/heldout7.json`, `heldout8.json`, `docs/results/heldout*-first-run-*.json`; the written questions used in the
+runs: `tests/eval/asked-v3.json` (Haiku; it never saw the test questions).
+
+### LongMemEval-S, retrieval only
+
+470 questions, each with its own ~50 chat sessions (246,750 messages in all), every message stored as MEN stores a real
+session. Is the session with the evidence found? No model answers anything, so these are **not** the paper's QA scores.
+
+| | any@1 | any@5 | any@10 | all@5 | all@10 |
+|---|---|---|---|---|---|
+| words + meaning | 87.7 % | **97.0 %** | 98.9 % | 88.5 % | 93.8 % |
+| words only | 82.6 % | 96.0 % | 97.4 % | 83.0 % | 90.9 % |
+| control: every history is asked somebody else's question | 6.4 % | 22.8 % | 38.7 % | 8.9 % | 15.7 % |
+
+Weakest: preferences (30 questions), 76.7 % in the first five. "all": every session the answer needs. **Latency here is bad**:
+p50 59 ms, p95 427 ms, because the word index is shared by all 470 projects and is filtered by project afterwards.
+
+### Hook latency on a real store (≈ 1 GB, 90,000 events)
+
+Whole processes on an internal disk, durable write included; other work was running (load average 12–17 on 10 cores).
+
+| | prompt p50 / p95 | after a command p50 / p95 | session start p50 / p95 |
+|---|---|---|---|
+| answered by the resident process | 11 / **18 ms** | 9 / **10 ms** | 10 / **11–12 ms** |
+| each hook by itself | 23 / 37 ms | 17 / 19 ms | 18 / 25 ms |
+
+At a load of 25–45 the resident numbers were 21 / 35 ms and 11 / 19 ms; while it encodes a batch of new vectors, 27 / 70 ms.
+The plan's 12 ms (p95) is reached after a command and at session start, **not for prompts**; its 2 ms for a search is
+**not reached** either (~3–5 ms at the median). A project column in the word index and a prefix index were tried on a copy of
+the store and gave too little to be worth it. On the external USB disk every hook also waits for that disk. Results before and after the speedup are identical on 45 queries
+against a copy of the real store. `men compact` made that store 23 % smaller (1,028 → 789 MB; the target was half).
+
 All measurements are real, produced by the commands listed below. Nothing is estimated.
 
 ## Environment

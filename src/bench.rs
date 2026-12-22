@@ -519,14 +519,28 @@ pub fn eval(action: &str, args: &[String], _cwd: &Option<PathBuf>) -> Result<()>
         println!("{}", serde_json::to_string_pretty(&json!({"summary": summary, "report": out}))?);
         return Ok(());
     }
+    if action == "longmem" {
+        let lexical = args.iter().any(|a| a == "--lexical");
+        let args: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
+        let f = args.first().context("men eval longmem <longmemeval_s_cleaned.json> <workdir> [questions] [--lexical]")?;
+        let work = PathBuf::from(args.get(1).context("workdir")?);
+        let n: usize = args.get(2).and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
+        println!("{}", serde_json::to_string_pretty(&longmem(Path::new(f), &work, n, lexical)?)?);
+        return Ok(());
+    }
     if action != "run" {
-        bail!("men eval run <dataset.json> [workdir] | men eval capture <fixture.json> [workdir] [--llm] | men eval real [n] [--lexical]");
+        bail!("men eval longmem <file> <workdir> [n] [--lexical] | men eval run <dataset.json> [workdir] | men eval capture <fixture.json> [workdir] [--llm] | men eval real [n] [--lexical]");
     }
     let lexical = args.iter().any(|a| a == "--lexical");
     // --questions: with the questions a record answers (asked.rs); MEN_ASKED_CACHE=<file> repeats recorded ones
     let asked = args.iter().any(|a| a == "--questions");
+    // --ask=<file>: another set of questions about the same project
+    let ask = args.iter().find_map(|a| a.strip_prefix("--ask=").map(String::from));
     let args: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
-    let ds: Value = serde_json::from_str(&fs::read_to_string(args.first().context("dataset")?)?)?;
+    let mut ds: Value = serde_json::from_str(&fs::read_to_string(args.first().context("dataset")?)?)?;
+    if let Some(f) = ask {
+        ds["questions"] = serde_json::from_str(&fs::read_to_string(f)?)?;
+    }
     let work = PathBuf::from(args.get(1).cloned().unwrap_or_else(|| format!("/Volumes/WORK/MEN/bench/eval-{}", now_ms())));
     let v = eval_run(&ds, &work, lexical, asked)?;
     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -967,6 +981,89 @@ fn walkdir_files(dir: &Path) -> Vec<PathBuf> {
 
 /// Questions from real memories: the 3–5 most specific words of a memory's title, in a different order and
 /// without the filler, must find that memory (or its current version) in the top 5 of its project.
+/// LongMemEval (S): retrieval only. Every question has its own haystack of ~50 chat sessions, stored as one
+/// project; each turn is one journal event, as MEN records a real session. A session counts as found at
+/// the rank of its first turn. The 30 abstention questions have no answer session and are left out, as in
+/// the paper. No model answers anything here: this says whether the evidence is found, not how it is used.
+fn longmem(file: &Path, work: &Path, n: usize, lexical: bool) -> Result<Value> {
+    let ds: Vec<Value> = serde_json::from_str(&fs::read_to_string(file)?)?;
+    let qs: Vec<&Value> = ds.iter().filter(|q| !q["question_id"].as_str().unwrap_or("").ends_with("_abs")).take(n).collect();
+    let fresh = !work.join("men.db").exists();
+    fs::create_dir_all(work)?;
+    let mut st = crate::store::Store::open_at(work, 5000)?;
+    let t0 = Instant::now();
+    if fresh {
+        st.conn.execute_batch("PRAGMA synchronous=OFF;")?;
+        let tx = st.conn.unchecked_transaction()?;
+        for q in &qs {
+            let p = q["question_id"].as_str().unwrap_or("");
+            tx.execute("INSERT INTO projects(id,name,created_at) VALUES(?1,?1,'')", [p])?;
+            tx.execute("INSERT INTO checkouts(id,project_id,root,kind,created_at,last_seen) VALUES(?1,?1,?2,'plain','','')", params![p, format!("/longmem/{p}")])?;
+            tx.execute("INSERT INTO worktrees(id,checkout_id,project_id,root,created_at,last_seen) VALUES(?1,?1,?1,?2,'','')", params![p, format!("/longmem/{p}")])?;
+            for ((sid, date), turns) in q["haystack_session_ids"].as_array().into_iter().flatten().zip(q["haystack_dates"].as_array().into_iter().flatten()).zip(q["haystack_sessions"].as_array().into_iter().flatten()) {
+                let d = date.as_str().unwrap_or("").replace('/', "-");
+                let ms = crate::util::parse_iso(&format!("{}T{}:00Z", d.get(..10).unwrap_or("2023-01-01"), d.get(d.len().saturating_sub(5)..).unwrap_or("00:00"))).unwrap_or(0);
+                for (i, t) in turns.as_array().into_iter().flatten().enumerate() {
+                    let id = format!("{p}|{}|{i}", sid.as_str().unwrap_or(""));
+                    let kind = if t["role"] == "user" { "user_prompt" } else { "assistant_message" };
+                    tx.execute(
+                        "INSERT OR IGNORE INTO events(id,schema_ver,idem_key,project_id,checkout_id,worktree_id,session_id,kind,source,provenance,observed_at,accepted_at,observed_ms,summary)
+                         VALUES(?1,1,?1,?2,?2,?2,?3,?4,'longmem','user',?5,?5,?6,?7)",
+                        params![id, p, sid.as_str(), kind, d, ms, t["content"].as_str().unwrap_or("")],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+    }
+    while crate::indexer::drain(&mut st, 60_000)?.events > 0 {}
+    let semantic = !lexical && crate::embed::installed(&st.home);
+    if semantic {
+        crate::embed::set_mode(crate::embed::Mode::Local);
+        crate::embed::index_pending(&mut st, crate::embed::Mode::Local, usize::MAX, i64::MAX)?;
+    }
+    let prepared = t0.elapsed().as_secs_f64();
+    let mut per: std::collections::BTreeMap<String, [usize; 6]> = Default::default();
+    let mut lat = vec![];
+    // MEN_LONGMEM_CONTROL=1: every haystack is asked another question; the evidence should then not be found
+    let control = std::env::var_os("MEN_LONGMEM_CONTROL").is_some();
+    for (qi, q) in qs.iter().enumerate() {
+        let asked = if control { qs[(qi + 7) % qs.len()] } else { q };
+        let p = q["question_id"].as_str().unwrap_or("");
+        let id = crate::ident::Ident {
+            loc: crate::ident::Location { root: PathBuf::from(format!("/longmem/{p}")), git_dir: None, common_dir: None, head: None, branch: None },
+            project_id: p.into(),
+            checkout_id: p.into(),
+            worktree_id: p.into(),
+        };
+        let t = Instant::now();
+        let v = crate::recall::recall(&st, &id, &crate::recall::RecallArgs { query: asked["question"].as_str().unwrap_or(""), kind: Some("event"), scope: "project", as_of: None, budget: 1_000_000, cursor: 0, limit: 50, lexical_only: !semantic })?;
+        lat.push(t.elapsed().as_secs_f64() * 1000.0);
+        let mut found: Vec<&str> = vec![];
+        for r in v["results"].as_array().into_iter().flatten() {
+            let s = r["id"].as_str().and_then(|x| x.split('|').nth(1)).unwrap_or("");
+            if !found.contains(&s) {
+                found.push(s);
+            }
+        }
+        let gold: Vec<&str> = q["answer_session_ids"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+        for k in ["all", q["question_type"].as_str().unwrap_or("")] {
+            let e = per.entry(k.to_string()).or_default();
+            e[0] += 1;
+            for (i, n) in [(1, 1), (2, 5), (3, 10)] {
+                e[i] += found.iter().take(n).any(|s| gold.contains(s)) as usize;
+            }
+            for (i, n) in [(4, 5), (5, 10)] {
+                e[i] += gold.iter().all(|g| found.iter().take(n).any(|s| s == g)) as usize;
+            }
+        }
+    }
+    let pct = |a: usize, n: usize| (1000.0 * a as f64 / n.max(1) as f64).round() / 10.0;
+    Ok(json!({"dataset": "LongMemEval-S (cleaned), retrieval of answer sessions", "mode": if semantic { "hybrid" } else { "lexical" }, "questions": qs.len(), "prepare_s": prepared.round(),
+        "by_type": per.iter().map(|(k, e)| (k.clone(), json!({"n": e[0], "any@1": pct(e[1], e[0]), "any@5": pct(e[2], e[0]), "any@10": pct(e[3], e[0]), "all@5": pct(e[4], e[0]), "all@10": pct(e[5], e[0])}))).collect::<serde_json::Map<_, _>>(),
+        "recall_latency_ms": stats(lat)}))
+}
+
 fn real_eval(n: usize, lexical: bool) -> Result<Value> {
     let live = crate::store::Store::open(5000)?;
     let work = PathBuf::from(format!("/Volumes/WORK/MEN/bench/eval-real-home-{}", now_ms()));

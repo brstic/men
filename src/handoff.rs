@@ -295,7 +295,8 @@ pub fn resume(st: &mut Store, id: &mut Ident, o: ResumeOpts) -> Result<Handoff> 
             let last: i64 = st
                 .conn
                 .query_row(
-                    "SELECT COALESCE(MAX(observed_ms),0) FROM events WHERE worktree_id=? AND kind NOT IN ('session_start','mcp_call') AND COALESCE(session_id,'')<>COALESCE(?,'')",
+                    // events replayed from the spool are a little out of order, never by hundreds
+                    "SELECT COALESCE(MAX(observed_ms),0) FROM (SELECT observed_ms FROM events WHERE worktree_id=? AND kind NOT IN ('session_start','mcp_call') AND COALESCE(session_id,'')<>COALESCE(?,'') ORDER BY seq DESC LIMIT 500)",
                     params![id.worktree_id, o.session],
                     |r| r.get(0),
                 )

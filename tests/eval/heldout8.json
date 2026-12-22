@@ -1,0 +1,452 @@
+[
+ {
+  "kind": "heldout8",
+  "query": "koliki su blokovi kad šaljem firmver na uređaj, preko usb-a i preko can-a",
+  "expect": "Veličina bloka za upload firmvera je 4096"
+ },
+ {
+  "kind": "heldout8",
+  "query": "zasto licenca vise nije obican uuid",
+  "expect": "Licencni ključ je potpisan JWT"
+ },
+ {
+  "kind": "heldout8",
+  "query": "da li kupac u korpi vidi cenu sa porezom ili bez",
+  "expect": "Cene u korpi prikazuju se sa PDV-om"
+ },
+ {
+  "kind": "heldout8",
+  "query": "zašto čekamo čak dva minuta kad se čita memorija iz ECU-a",
+  "expect": "Timeout za download je 120"
+ },
+ {
+  "kind": "heldout8",
+  "query": "sta radimo ako naplata kartice ne uspe, jel pokusavamo ponovo sami",
+  "expect": "Retry za plaćanje"
+ },
+ {
+  "kind": "heldout8",
+  "query": "zašto korpu ne držimo u bazi",
+  "expect": "Korpa se čuva u localStorage"
+ },
+ {
+  "kind": "heldout8",
+  "query": "u kom formatu idu brojevi faktura",
+  "expect": "Fakture se numerišu po godini"
+ },
+ {
+  "kind": "heldout8",
+  "query": "zasto ne koristimo veci baud rate na serijskom portu",
+  "expect": "Serijski port se otvara sa 115200"
+ },
+ {
+  "kind": "heldout8",
+  "query": "smem li da promenim magic broj u bootloaderu",
+  "expect": "Ne menjati BOOT_MAGIC"
+ },
+ {
+  "kind": "heldout8",
+  "query": "zašto je webhook od plaćanja javljao pogrešan potpis",
+  "expect": "Webhook za plaćanje odbija zahteve"
+ },
+ {
+  "kind": "heldout8",
+  "query": "kupac je dobio dva mejla sa istom licencom, zbog čega",
+  "expect": "Mejl sa licencom stiže dva puta"
+ },
+ {
+  "kind": "heldout8",
+  "query": "jesmo li razmatrali da kompresujemo firmver da bi flešovanje bilo brže",
+  "expect": "Probali smo LZ4"
+ },
+ {
+  "kind": "heldout8",
+  "query": "zasto nemamo paypal u prodavnici",
+  "expect": "Probali smo PayPal"
+ },
+ {
+  "kind": "heldout8",
+  "query": "može li da se flešuje više uređaja odjednom",
+  "expect": "Probali smo paralelni upload"
+ },
+ {
+  "kind": "heldout8",
+  "query": "gde da stavim velike fajlove na mom računaru",
+  "expect": "Radim na MacBook Pro M3"
+ },
+ {
+  "kind": "heldout8",
+  "query": "koji editor koristim",
+  "expect": "My editor is Neovim"
+ },
+ {
+  "kind": "heldout8",
+  "query": "ko treba da odobri izmenu u CAN filteru",
+  "expect": "Marko Petrović"
+ },
+ {
+  "kind": "heldout8",
+  "query": "na kojoj masini je povezan test ecu i kako da joj pridjem",
+  "expect": "Test ECU klupa"
+ },
+ {
+  "kind": "heldout8",
+  "query": "od koga naručujemo pločice i koliko se čeka",
+  "expect": "Dobavljač štampanih ploča"
+ },
+ {
+  "kind": "heldout8",
+  "query": "na kom jeziku se prodavnica otvara novom posetiocu",
+  "expect": "Podrazumevani jezik prodavnice je srpski"
+ },
+ {
+  "kind": "heldout8",
+  "query": "which signature algorithm do we use for firmware now and why did we switch",
+  "expect": "Firmver se potpisuje Ed25519"
+ },
+ {
+  "kind": "heldout8",
+  "query": "where does the shop keep user sessions these days",
+  "expect": "Sesije web prodavnice čuvaju se u bazi"
+ },
+ {
+  "kind": "heldout8",
+  "query": "why do customers get logged out after half an hour of doing nothing",
+  "expect": "Timeout sesije u web prodavnici"
+ },
+ {
+  "kind": "heldout8",
+  "query": "what do we do when the mail provider temporarily refuses a message",
+  "expect": "Retry za slanje mejlova"
+ },
+ {
+  "kind": "heldout8",
+  "query": "why a CRC and not a sha hash for checking the full firmware image",
+  "expect": "CRC32 se koristi za proveru"
+ },
+ {
+  "kind": "heldout8",
+  "query": "why don't we run the CAN bus faster than 500k",
+  "expect": "CAN brzina je 500 kbit/s"
+ },
+ {
+  "kind": "heldout8",
+  "query": "why do we renew the API token before it has actually expired",
+  "expect": "ApiClient osvežava token"
+ },
+ {
+  "kind": "heldout8",
+  "query": "why do we store prices as whole cents",
+  "expect": "Cene se čuvaju u EUR centima"
+ },
+ {
+  "kind": "heldout8",
+  "query": "can I feed the watchdog from a timer interrupt",
+  "expect": "watchdog_kick se ne sme zvati"
+ },
+ {
+  "kind": "heldout8",
+  "query": "can I check in the firmware signing key so CI can use it",
+  "expect": "Privatni ključ za potpisivanje ne sme"
+ },
+ {
+  "kind": "heldout8",
+  "query": "why was the ECU rejecting our security access key",
+  "expect": "uds_security_unlock vraća NRC 0x35"
+ },
+ {
+  "kind": "heldout8",
+  "query": "flashing used to die near the end, what was the cause",
+  "expect": "Upload puca na 87%"
+ },
+ {
+  "kind": "heldout8",
+  "query": "did we ever try DMA on the USB receive side",
+  "expect": "Probali smo DMA"
+ },
+ {
+  "kind": "heldout8",
+  "query": "why isn't the password hashing cost higher",
+  "expect": "Probali smo bcrypt cost 14"
+ },
+ {
+  "kind": "heldout8",
+  "query": "how does the user like replies to be structured",
+  "expect": "I prefer short answers"
+ },
+ {
+  "kind": "heldout8",
+  "query": "should the agent commit finished changes by itself",
+  "expect": "Ne volim da se commit"
+ },
+ {
+  "kind": "heldout8",
+  "query": "what's my preferred way to install python packages",
+  "expect": "For Python I use uv"
+ },
+ {
+  "kind": "heldout8",
+  "query": "who handles our accounting",
+  "expect": "Jelena Ilić"
+ },
+ {
+  "kind": "heldout8",
+  "query": "how do I deploy the shop, which host and command",
+  "expect": "Build servera prodavnice"
+ },
+ {
+  "kind": "heldout8",
+  "query": "what size server is the production shop running on",
+  "expect": "server prodavnice je na Hetzner CX32"
+ },
+ {
+  "kind": "heldout8",
+  "query": "gde se pretvaraju evri u dinare",
+  "expect": "convertCurrency"
+ },
+ {
+  "kind": "heldout8",
+  "query": "gde je implementiran kružni bafer za usb prijem",
+  "expect": "fw/util/ringbuf.c"
+ },
+ {
+  "kind": "heldout8",
+  "query": "koja funkcija poništava već izdatu licencu",
+  "expect": "revokeLicense"
+ },
+ {
+  "kind": "heldout8",
+  "query": "gde se u c++ jezgru cita ceo flash iz ecu-a za backup",
+  "expect": "DownloadSession::start"
+ },
+ {
+  "kind": "heldout8",
+  "query": "gde je lažni flash drajver za testove na računaru",
+  "expect": "fw/tests/mocks/flash_mock.c"
+ },
+ {
+  "kind": "heldout8",
+  "query": "gde se podesava stopa pdv-a u prodavnici",
+  "expect": "vat_percent"
+ },
+ {
+  "kind": "heldout8",
+  "query": "gde se otvara serijski port i javlja greška ako je zauzet",
+  "expect": "core/src/SerialPort.cpp"
+ },
+ {
+  "kind": "heldout8",
+  "query": "where is the card number validated before we submit the payment",
+  "expect": "validateCard"
+ },
+ {
+  "kind": "heldout8",
+  "query": "which script builds the release zip and its manifest",
+  "expect": "build_manifest"
+ },
+ {
+  "kind": "heldout8",
+  "query": "what code parses Motorola S-record files",
+  "expect": "core/src/SrecParser.cpp"
+ },
+ {
+  "kind": "heldout8",
+  "query": "where do we refund a customer's card payment",
+  "expect": "function refund"
+ },
+ {
+  "kind": "heldout8",
+  "query": "which function deals with the ECU asking for more time during a block transfer",
+  "expect": "uds_transfer_data"
+ },
+ {
+  "kind": "heldout8",
+  "query": "where are the Serbian UI strings",
+  "expect": "web/src/i18n/sr.ts"
+ },
+ {
+  "kind": "heldout8",
+  "query": "is there a function that replaces the HSM signing key with a new one",
+  "expect": "rotate_key"
+ },
+ {
+  "kind": "heldout8",
+  "query": "koliko je firmver bio prevelik kad build nije uspeo",
+  "expect": "overflowed by 1824 bytes"
+ },
+ {
+  "kind": "heldout8",
+  "query": "na čemu je pao OrderServiceTest",
+  "expect": "Duplicate entry for key orders.invoice_no"
+ },
+ {
+  "kind": "heldout8",
+  "query": "jesu li prosli svi c++ testovi kad smo ih zadnji put pustili",
+  "expect": "0 tests failed out of 34"
+ },
+ {
+  "kind": "heldout8",
+  "query": "what error broke the web build",
+  "expect": "currency.ts(8,10): error TS2345"
+ },
+ {
+  "kind": "heldout8",
+  "query": "why did the signing tests fail when we moved to the new algorithm",
+  "expect": "expected 64 got 256"
+ },
+ {
+  "kind": "heldout8",
+  "query": "what was the flash driver unit test failure about",
+  "expect": "test_flash_drv.c:11"
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "koji je Markov broj telefona",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "kada ističe SSL sertifikat za prodavnicu",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "koja je lozinka za wifi u radionici",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "koliki popust dajemo servisima koji kupuju na veliko",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "ko odrzava ios aplikaciju",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "zašto smo odustali od bluetooth veze sa adapterom",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "gde se cuvaju bekapi baze prodavnice",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "koliki je kapacitet baterije u uređaju",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "preko koje kurirske službe šaljemo adaptere",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "kako se pokreće staging okruženje prodavnice",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "koji mobilni telefon koristim",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "koliki je rok da kupac vrati uređaj",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "koji je pib firme",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "koji alat koristimo za praćenje grešaka na produkciji",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "gde je funkcija koja pravi pdf od fakture",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "who designed the enclosure for the adapter",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "which function handles K-line communication",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "what's the database password for the shop",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "where is two-factor login implemented",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "what did the last penetration test find",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "how do I roll back a failed shop deploy",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "which analytics tool do we use on the storefront",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "what Slack channel gets the deployment alerts",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "why did we drop Windows 7 support",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "where is the coupon code applied at checkout",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "what's our monthly ad budget",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "how many boards did we order in the last batch",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "which oscilloscope do I have on the bench",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "how does the firmware enter low-power sleep mode",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout8_negative",
+  "query": "why did we pick MySQL over Postgres",
+  "expect_none": true
+ }
+]

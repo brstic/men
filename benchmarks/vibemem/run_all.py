@@ -29,12 +29,14 @@ def quiet():
         os.write(f, b"x" * 4096); a0 = time.time(); fcntl.fcntl(f, 51); t.append(time.time() - a0); time.sleep(.05)
     os.close(f); os.unlink(p)
     return 60 if statistics.median(t) > .08 else 0
+turn = __import__('threading').Lock()
 def one(j):
     if stop.is_set():
         return
     if not os.path.exists(f"{ROOT}/runs/{agent.MODEL}/{j[1]}/{j[0]}/{j[2]}/result.json"):
         import time
-        while (w := quiet()) and not stop.is_set(): time.sleep(w)
+        with turn: # one asks at a time, so starts are spread out too
+            while (w := quiet()) and not stop.is_set(): time.sleep(w)
     try:
         r = agent.main(*j)
         print(json.dumps({k: r.get(k) for k in ("instance", "cond", "rep", "resolved", "same_as", "steps", "in", "out", "agent_s", "score_s", "usd_equivalent")}), flush=True)

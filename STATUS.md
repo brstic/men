@@ -4,6 +4,23 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
+## Changes 2026-12-22: MEN v3 (branch `men-v3`)
+
+Plan: memory that proves it helps. Phase → where → state:
+
+- **Measuring**: `src/trial.rs` (hold-back, `men impact`), `benchmarks/vibemem/` (agent benchmark, protocol written before the
+  first run), stricter test recognition (`src/cmdclass.rs`: unknown outcomes 44 % → 11 % on the real store).
+- **Proven recipes** `src/recipe.rs`; **checked before shown** `src/validity.rs`; **paths** `src/replay.rs` (`men_replay`).
+- **Search**: `src/asked.rs` (questions written ahead), covering index, confidence line 5.5. 54/60 on unseen questions.
+- **Speed**: `src/daemon.rs` (hooks answered by `men ui`), early flush, `src/compact.rs`. 12 ms p95 reached after
+  commands and at session start, not for prompts (18 ms); 2 ms for a search not reached.
+- **Slow disk**: own hook limit, spool on the internal disk, ignored files recorded once.
+- **Other agents** `src/agents.rs`: Codex checked live; Gemini CLI and Cursor by tests only.
+- **UI**: *Impact* page. **Public script**: `benchmarks/run_public.sh`.
+
+Schema v9: a v8 binary refuses the store afterwards. Back up, install with `examples/install.sh`, restart `men ui`; Claude
+sessions that were already open keep an old `men mcp` until restarted.
+
 ## Changes 2026-12-18: a trial store took over the default store — fixed and guarded
 
 What happened: on 2026-12-17 another session ran `men init --home <temp folder>/men-try/store` to try MEN; `--home`

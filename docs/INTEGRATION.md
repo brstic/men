@@ -19,6 +19,18 @@ A backup copy of every changed file: `$MEN_HOME/integrations/<worktree>/<time>/`
 **The project MCP server is not approved automatically**: interactive Claude Code asks on first start
 (MEN does not set `enableAllProjectMcpServers`).
 
+## Other agents
+
+`men integrate codex | gemini | cursor [--dry-run]` registers the same hooks and the MCP server at user level (every project
+of that agent), prints the difference first, keeps a backup, and leaves foreign entries alone; `men unintegrate …` removes
+exactly what it added. Events are translated into one form, so a decision made in one agent is known in the others.
+
+| Agent | Files | Checked |
+|---|---|---|
+| Codex | `~/.codex/hooks.json`, `config.toml` (via `codex mcp add`), `AGENTS.md` | live with codex-cli 0.155.1; it reports no exit code to hooks, so MEN reads it from Codex's own session record, and an outcome that cannot be read stays *unverified*. Codex asks you to trust the hooks once (`/hooks`) |
+| Gemini CLI | `~/.gemini/settings.json`, `GEMINI.md` | by tests against the documented format only, **not live** |
+| Cursor | `~/.cursor/hooks.json`, `mcp.json` | by tests against the documented format only, **not live** |
+
 ## Matrix: event → input/output → behavior → fallback
 
 | Hook (matcher) | Input fields used | MEN output | Behavior | Fallback |

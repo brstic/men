@@ -1,0 +1,377 @@
+[
+ {
+  "kind": "heldout7",
+  "query": "where does the shop keep user sessions these days, and why not on disk anymore",
+  "expect": "čuvaju se u bazi (tabela sessions)"
+ },
+ {
+  "kind": "heldout7",
+  "query": "why are the firmware blocks bigger over USB than over CAN?",
+  "expect": "4096 bajtova preko USB-a"
+ },
+ {
+  "kind": "heldout7",
+  "query": "should a failed card payment be retried automatically?",
+  "expect": "Retry za plaćanje se nikad"
+ },
+ {
+  "kind": "heldout7",
+  "query": "why didn't we go with SHA-256 for checking the integrity of the firmware image",
+  "expect": "CRC32 se koristi za proveru"
+ },
+ {
+  "kind": "heldout7",
+  "query": "what do our invoice numbers look like and why can't there be gaps",
+  "expect": "Fakture se numerišu po godini"
+ },
+ {
+  "kind": "heldout7",
+  "query": "how do we store money amounts, and why not as decimals",
+  "expect": "Cene se čuvaju u EUR centima"
+ },
+ {
+  "kind": "heldout7",
+  "query": "can I kick the watchdog from an interrupt handler?",
+  "expect": "watchdog_kick se ne sme zvati"
+ },
+ {
+  "kind": "heldout7",
+  "query": "security access kept failing with NRC 0x35, what was the cause?",
+  "expect": "uds_security_unlock vraća NRC"
+ },
+ {
+  "kind": "heldout7",
+  "query": "payment provider callbacks were being rejected by our backend, what turned out to be wrong",
+  "expect": "Webhook za plaćanje odbija"
+ },
+ {
+  "kind": "heldout7",
+  "query": "hex files saved on Windows wouldn't load, why was that",
+  "expect": "HexParser odbacuje fajlove"
+ },
+ {
+  "kind": "heldout7",
+  "query": "did we ever try DMA for receiving data over USB?",
+  "expect": "Probali smo DMA"
+ },
+ {
+  "kind": "heldout7",
+  "query": "why don't we offer PayPal at checkout",
+  "expect": "Probali smo PayPal"
+ },
+ {
+  "kind": "heldout7",
+  "query": "could we make the password hashing stronger, or did we already test a higher bcrypt cost?",
+  "expect": "Probali smo bcrypt"
+ },
+ {
+  "kind": "heldout7",
+  "query": "what laptop does the user have and where should big files go",
+  "expect": "Radim na MacBook Pro M3"
+ },
+ {
+  "kind": "heldout7",
+  "query": "am I allowed to commit on my own without asking first?",
+  "expect": "Ne volim da se commit"
+ },
+ {
+  "kind": "heldout7",
+  "query": "who has to approve changes to the CAN filter code",
+  "expect": "Marko Petrović"
+ },
+ {
+  "kind": "heldout7",
+  "query": "how do I deploy the web shop to the server?",
+  "expect": "Build servera prodavnice"
+ },
+ {
+  "kind": "heldout7",
+  "query": "who manufactures our circuit boards and what's the lead time",
+  "expect": "Dobavljač štampanih ploča"
+ },
+ {
+  "kind": "heldout7",
+  "query": "which Hetzner plan is the shop running on right now",
+  "expect": "Hetzner CX32"
+ },
+ {
+  "kind": "heldout7",
+  "query": "what CAN bitrate are we experimenting with on the other branch?",
+  "expect": "CAN brzina se podiže na 1 Mbit/s"
+ },
+ {
+  "kind": "heldout7",
+  "query": "zasto smo napustili RSA za potpis firmvera",
+  "expect": "Firmver se potpisuje Ed25519"
+ },
+ {
+  "kind": "heldout7",
+  "query": "može li licenca da se proveri bez interneta i koliko dugo važi?",
+  "expect": "Licencni ključ je potpisan JWT"
+ },
+ {
+  "kind": "heldout7",
+  "query": "da li kupac u korpi vidi cenu sa porezom ili bez",
+  "expect": "Cene u korpi prikazuju se sa PDV-om"
+ },
+ {
+  "kind": "heldout7",
+  "query": "zašto čekamo toliko duže kod čitanja flash-a nego kod upisa",
+  "expect": "Timeout za download je 120"
+ },
+ {
+  "kind": "heldout7",
+  "query": "sta se desava kad slanje mejla ne uspe, koliko puta probamo ponovo",
+  "expect": "Retry za slanje mejlova"
+ },
+ {
+  "kind": "heldout7",
+  "query": "zašto korpu držimo u browseru a ne u bazi?",
+  "expect": "Korpa se čuva u localStorage"
+ },
+ {
+  "kind": "heldout7",
+  "query": "zasto ne dignemo baud rate na serijskom portu",
+  "expect": "Serijski port se otvara sa 115200"
+ },
+ {
+  "kind": "heldout7",
+  "query": "smem li da promenim magic broj u zaglavlju bootloadera?",
+  "expect": "Ne menjati BOOT_MAGIC"
+ },
+ {
+  "kind": "heldout7",
+  "query": "mogu li da commitujem kljuc kojim potpisujemo firmver",
+  "expect": "Privatni ključ za potpisivanje"
+ },
+ {
+  "kind": "heldout7",
+  "query": "zbog čega je flešovanje pucalo pred kraj, na osamdeset i nešto posto",
+  "expect": "Upload puca na 87%"
+ },
+ {
+  "kind": "heldout7",
+  "query": "kupci dobijaju istu licencu dvaput na mejl, u čemu je problem",
+  "expect": "Mejl sa licencom stiže"
+ },
+ {
+  "kind": "heldout7",
+  "query": "jesmo li razmatrali da kompresujemo firmver pre slanja na uredjaj",
+  "expect": "Probali smo LZ4"
+ },
+ {
+  "kind": "heldout7",
+  "query": "može li više uređaja da se flešuje odjednom?",
+  "expect": "Probali smo paralelni upload"
+ },
+ {
+  "kind": "heldout7",
+  "query": "kakve odgovore volim, duge ili kratke",
+  "expect": "I prefer short answers"
+ },
+ {
+  "kind": "heldout7",
+  "query": "koji editor koristim",
+  "expect": "My editor is Neovim"
+ },
+ {
+  "kind": "heldout7",
+  "query": "kako da instaliram python pakete na korisnikovoj mašini?",
+  "expect": "For Python I use uv"
+ },
+ {
+  "kind": "heldout7",
+  "query": "ko vodi knjigovodstvo i kome idu fakture svakog meseca",
+  "expect": "Jelena Ilić"
+ },
+ {
+  "kind": "heldout7",
+  "query": "na kojoj masini je klupa za testiranje ECU-a i koji adapter je tamo",
+  "expect": "Test ECU klupa je"
+ },
+ {
+  "kind": "heldout7",
+  "query": "na koji server ide novo izdanje firmvera kad tagujem verziju",
+  "expect": "Release firmvera: tag"
+ },
+ {
+  "kind": "heldout7",
+  "query": "na kom jeziku se prodavnica otvara novom posetiocu?",
+  "expect": "Podrazumevani jezik prodavnice je srpski"
+ },
+ {
+  "kind": "heldout7",
+  "query": "where do we check that a typed card number is valid?",
+  "expect": "validateCard"
+ },
+ {
+  "kind": "heldout7",
+  "query": "which file parses Motorola S-record firmware files",
+  "expect": "core/src/SrecParser.cpp"
+ },
+ {
+  "kind": "heldout7",
+  "query": "which backend function revokes a license",
+  "expect": "revokeLicense"
+ },
+ {
+  "kind": "heldout7",
+  "query": "where in the firmware code do we handle the ECU answering \"response pending\" during a block transfer",
+  "expect": "fw/uds/uds_transfer.c"
+ },
+ {
+  "kind": "heldout7",
+  "query": "where are the Serbian texts for the storefront UI",
+  "expect": "web/src/i18n/sr.ts"
+ },
+ {
+  "kind": "heldout7",
+  "query": "which function in the python uploader reads a full dump from the device",
+  "expect": "download_dump"
+ },
+ {
+  "kind": "heldout7",
+  "query": "where do we decide which incoming CAN ids to accept?",
+  "expect": "can_filter_accept"
+ },
+ {
+  "kind": "heldout7",
+  "query": "gde se u kodu evri preračunavaju u dinare",
+  "expect": "convertCurrency"
+ },
+ {
+  "kind": "heldout7",
+  "query": "u kom fajlu je kružni bafer za USB prijem?",
+  "expect": "fw/util/ringbuf.c"
+ },
+ {
+  "kind": "heldout7",
+  "query": "gde se pravi manifest sa sha256 za izdanje",
+  "expect": "build_manifest"
+ },
+ {
+  "kind": "heldout7",
+  "query": "koja funkcija vraca novac kupcu na karticu",
+  "expect": "function refund("
+ },
+ {
+  "kind": "heldout7",
+  "query": "gde se dodaje pdv na iznos fakture",
+  "expect": "shop/app/Services/InvoiceService.php"
+ },
+ {
+  "kind": "heldout7",
+  "query": "gde je lažni flash drajver koji koriste unit testovi",
+  "expect": "fw/tests/mocks/flash_mock.c"
+ },
+ {
+  "kind": "heldout7",
+  "query": "koji fajl otvara serijski port i sta radi kad je port zauzet",
+  "expect": "core/src/SerialPort.cpp"
+ },
+ {
+  "kind": "heldout7",
+  "query": "what did the firmware tests fail with when we were adding the alignment check to the flash driver?",
+  "expect": "test_flash_drv.c:11"
+ },
+ {
+  "kind": "heldout7",
+  "query": "why did the web frontend build break",
+  "expect": "error TS2345"
+ },
+ {
+  "kind": "heldout7",
+  "query": "did all the ctest tests pass last time they were run?",
+  "expect": "100% tests passed"
+ },
+ {
+  "kind": "heldout7",
+  "query": "sa kojom greškom su pali testovi potpisivanja kad smo menjali algoritam",
+  "expect": "expected 64 got 256"
+ },
+ {
+  "kind": "heldout7",
+  "query": "koju gresku iz baze je bacio OrderServiceTest",
+  "expect": "Duplicate entry for key"
+ },
+ {
+  "kind": "heldout7",
+  "query": "za koliko bajtova firmver ne staje u flash?",
+  "expect": "overflowed by 1824 bytes"
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "who did the graphic design for the shop?",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "can the adapter flash over Bluetooth",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "which analytics tool did we put on the storefront?",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "how do we notarize the desktop app for macOS",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "what battery voltage do we require before flashing starts?",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "where do production error alerts get sent",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "which MySQL version is running in production?",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "koliko dana kupac ima da vrati robu",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "koja kurirska služba nam nosi pakete?",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "koliko cesto se pravi bekap baze prodavnice",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "kod koga je registrovan domen i kad ističe",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "koliko nas mesečno košta server za prodavnicu?",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "koji telefon koristim",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "imamo li kupone ili popust na količinu u prodavnici",
+  "expect_none": true
+ },
+ {
+  "kind": "heldout7_negative",
+  "query": "da li postoji android aplikacija za flesovanje",
+  "expect_none": true
+ }
+]

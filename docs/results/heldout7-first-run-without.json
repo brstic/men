@@ -1,0 +1,1042 @@
+{
+  "dataset_version": 3,
+  "lexicon_version": 3,
+  "questions": 75,
+  "positive_questions": 60,
+  "mode": "hybrid",
+  "recall_at_5": {
+    "men": "51/60",
+    "plain_fts_baseline": "24/60"
+  },
+  "recall_at_1": {
+    "men": "38/60",
+    "plain_fts_baseline": "6/60"
+  },
+  "mrr": {
+    "men": 0.724,
+    "plain_fts_baseline": 0.222
+  },
+  "per_kind": {
+    "heldout7": {
+      "n": 60,
+      "men": {
+        "recall_at_1": "38/60",
+        "recall_at_5": "51/60",
+        "mrr": 0.724
+      },
+      "baseline": {
+        "recall_at_1": "6/60",
+        "recall_at_5": "24/60",
+        "mrr": 0.222
+      }
+    }
+  },
+  "negatives": {
+    "n": 15,
+    "confident_score_threshold": 5.0,
+    "men_false_positives": 3,
+    "men_correct": "12/15",
+    "max_score_on_negatives": 5.407,
+    "min_correct_answer_score_on_positives": 2.444,
+    "correct_answers_below_threshold": 9,
+    "baseline_false_positives": 13,
+    "baseline_correct": "2/15",
+    "note": "MEN: false positive = at least one result with score >= threshold; the baseline has no calibrated score, so every returned row is a false positive"
+  },
+  "exact_symbol_first_result": "0/0",
+  "stale_fact_shown_as_active": 0,
+  "stale_ranked_above_current": {
+    "n": 0,
+    "men": 0,
+    "plain_fts_baseline": 0
+  },
+  "wrong_worktree_ranked_above_answer": 0,
+  "wrong_worktree": {
+    "n": 0,
+    "men": 0,
+    "plain_fts_baseline": 0
+  },
+  "recall_latency_ms": {
+    "n": 75,
+    "p50": 6.34,
+    "p95": 23.24,
+    "p99": 51.5,
+    "max": 62.24
+  },
+  "context_tokens_used": {
+    "n": 75,
+    "p50": 676.0,
+    "p95": 770.0,
+    "p99": 797.0,
+    "max": 798.0
+  },
+  "semantic_mode": "potion-multilingual-128M@73908c3",
+  "handoff": {
+    "open_items_carried": "2/2",
+    "changes_detected": "1/1",
+    "evidence_ids_valid": "2/2",
+    "tokens": 401
+  },
+  "rows": [
+    {
+      "query": "where does the shop keep user sessions these days, and why not on disk anymore",
+      "kind": "heldout7",
+      "expect": "čuvaju se u bazi (tabela sessions)",
+      "rank": 1,
+      "baseline_rank": 5,
+      "answer_score": 7.173,
+      "top": [
+        "7.2 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)",
+        "6.2 [symbol:class] User (shop/app/Models/User.php:4-12)",
+        "4.2 [path] shop/app/Models/User.php"
+      ]
+    },
+    {
+      "query": "why are the firmware blocks bigger over USB than over CAN?",
+      "kind": "heldout7",
+      "expect": "4096 bajtova preko USB-a",
+      "rank": 1,
+      "baseline_rank": 5,
+      "answer_score": 15.002,
+      "top": [
+        "15.0 [memory:decision] Veličina bloka za upload firmvera je 4096 bajtova preko USB-a, 1024 p…",
+        "6.3 [memory:decision] CAN brzina je 500 kbit/s za sve ECU",
+        "6.2 [memory:decision] U grani other CAN brzina se podiže na 1 Mbit/s"
+      ]
+    },
+    {
+      "query": "should a failed card payment be retried automatically?",
+      "kind": "heldout7",
+      "expect": "Retry za plaćanje se nikad",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 7.626,
+      "top": [
+        "7.6 [memory:decision] Retry za plaćanje se nikad ne radi automatski",
+        "4.6 [memory:failure_cause] Webhook za plaćanje odbija zahteve jer se potpis računa nad parsiran…",
+        "4.6 [memory:failure_cause] uds_security_unlock vraća NRC 0x35 jer seed_to_key koristi pogrešan …"
+      ]
+    },
+    {
+      "query": "why didn't we go with SHA-256 for checking the integrity of the firmware image",
+      "kind": "heldout7",
+      "expect": "CRC32 se koristi za proveru",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 10.957,
+      "top": [
+        "11.0 [memory:decision] CRC32 se koristi za proveru celog firmvera",
+        "5.2 [memory:decision] Firmver se potpisuje Ed25519 ključem",
+        "3.7 [symbol:function] upload_firmware (tools/uploader/upload.py:7-11)"
+      ]
+    },
+    {
+      "query": "what do our invoice numbers look like and why can't there be gaps",
+      "kind": "heldout7",
+      "expect": "Fakture se numerišu po godini",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 9.476,
+      "top": [
+        "9.5 [memory:decision] Fakture se numerišu po godini u obliku GGGG-NNNNN",
+        "4.3 [code] shop/app/Services/InvoiceService.php:6",
+        "3.7 [symbol:class] InvoiceService (shop/app/Services/InvoiceService.php:4-22)"
+      ]
+    },
+    {
+      "query": "how do we store money amounts, and why not as decimals",
+      "kind": "heldout7",
+      "expect": "Cene se čuvaju u EUR centima",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 7.724,
+      "top": [
+        "7.7 [memory:decision] Cene se čuvaju u EUR centima kao integer",
+        "3.4 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)",
+        "3.3 [memory:decision] Otkazivanje porudžbine je dozvoljeno samo pre izdavanja fakture"
+      ]
+    },
+    {
+      "query": "can I kick the watchdog from an interrupt handler?",
+      "kind": "heldout7",
+      "expect": "watchdog_kick se ne sme zvati",
+      "rank": 1,
+      "baseline_rank": 5,
+      "answer_score": 13.048,
+      "top": [
+        "13.0 [memory:constraint] watchdog_kick se ne sme zvati iz prekidne rutine",
+        "6.7 [memory:failure_cause] Upload puca na 87% jer watchdog resetuje MCU tokom brisanja sektora",
+        "3.9 [code] fw/power/watchdog.c:11"
+      ]
+    },
+    {
+      "query": "security access kept failing with NRC 0x35, what was the cause?",
+      "kind": "heldout7",
+      "expect": "uds_security_unlock vraća NRC",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 11.245,
+      "top": [
+        "11.2 [memory:failure_cause] uds_security_unlock vraća NRC 0x35 jer seed_to_key koristi pogrešan …",
+        "4.3 [symbol:function] uds_security_unlock (fw/uds/uds_session.c:13-16)",
+        "3.5 [symbol:function] uds_transfer_data (fw/uds/uds_transfer.c:10-17)"
+      ]
+    },
+    {
+      "query": "payment provider callbacks were being rejected by our backend, what turned out to be wrong",
+      "kind": "heldout7",
+      "expect": "Webhook za plaćanje odbija",
+      "rank": 5,
+      "baseline_rank": null,
+      "answer_score": 2.444,
+      "top": [
+        "5.2 [code] docs/SHOP.md:3",
+        "2.8 [symbol:method] PaymentGateway\\refund (shop/app/Services/PaymentGateway.php:9-11)",
+        "2.5 [path] web/src/checkout/PaymentForm.ts"
+      ]
+    },
+    {
+      "query": "hex files saved on Windows wouldn't load, why was that",
+      "kind": "heldout7",
+      "expect": "HexParser odbacuje fajlove",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 4.089,
+      "top": [
+        "5.7 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)",
+        "4.1 [memory:failure_cause] HexParser odbacuje fajlove sa CRLF završecima linija",
+        "2.4 [memory:decision] Logger piše u rotirajući fajl od 5 MB"
+      ]
+    },
+    {
+      "query": "did we ever try DMA for receiving data over USB?",
+      "kind": "heldout7",
+      "expect": "Probali smo DMA",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 9.826,
+      "top": [
+        "9.8 [memory:attempt] Probali smo DMA za USB CDC prijem — gubi bajtove iznad 2 Mbaud, vra…",
+        "5.9 [memory:decision] Veličina bloka za upload firmvera je 4096 bajtova preko USB-a, 1024 p…",
+        "3.9 [code] fw/usb/usb_cdc.c:9"
+      ]
+    },
+    {
+      "query": "why don't we offer PayPal at checkout",
+      "kind": "heldout7",
+      "expect": "Probali smo PayPal",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 8.253,
+      "top": [
+        "8.3 [memory:attempt] Probali smo PayPal kao drugi način plaćanja — provizija od 4,5% je…",
+        "2.9 [memory:failure_cause] Webhook za plaćanje odbija zahteve jer se potpis računa nad parsiran…",
+        "1.6 [memory:failure_cause] CartStore.total vraća NaN kada je korpa prazna"
+      ]
+    },
+    {
+      "query": "could we make the password hashing stronger, or did we already test a higher bcrypt cost?",
+      "kind": "heldout7",
+      "expect": "Probali smo bcrypt",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 10.099,
+      "top": [
+        "10.1 [memory:attempt] Probali smo bcrypt cost 14 za lozinke — prijava traje 1,2 s, vraćen…",
+        "6.4 [code] shop/app/Models/User.php:6",
+        "5.2 [symbol:function] test_verify_signature_roundtrip (tools/tests/test_signing.py:8-9)"
+      ]
+    },
+    {
+      "query": "what laptop does the user have and where should big files go",
+      "kind": "heldout7",
+      "expect": "Radim na MacBook Pro M3",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "4.3 [symbol:class] User (shop/app/Models/User.php:4-12)",
+        "3.2 [memory:decision] Logger piše u rotirajući fajl od 5 MB",
+        "3.0 [path] core/src/Logger.cpp"
+      ]
+    },
+    {
+      "query": "am I allowed to commit on my own without asking first?",
+      "kind": "heldout7",
+      "expect": "Ne volim da se commit",
+      "rank": 2,
+      "baseline_rank": 2,
+      "answer_score": 3.853,
+      "top": [
+        "5.9 [memory:preference] I prefer short answers with the code first and the explanation after",
+        "3.9 [memory:preference] Ne volim da se commit radi bez mog odobrenja",
+        "2.7 [memory:fact] My editor is Neovim with LazyVim; for C++ I sometimes use CLion"
+      ]
+    },
+    {
+      "query": "who has to approve changes to the CAN filter code",
+      "kind": "heldout7",
+      "expect": "Marko Petrović",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 10.542,
+      "top": [
+        "10.5 [memory:fact] Marko Petrović (marko@flashworks-demo.com) održava CAN drajver i odo…",
+        "5.2 [symbol:function] can_filter_accept (fw/can/can_filter.c:7-9)",
+        "4.6 [code] fw/can/can_filter.c:1"
+      ]
+    },
+    {
+      "query": "how do I deploy the web shop to the server?",
+      "kind": "heldout7",
+      "expect": "Build servera prodavnice",
+      "rank": 1,
+      "baseline_rank": 5,
+      "answer_score": 9.42,
+      "top": [
+        "9.4 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
+        "6.1 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)",
+        "4.3 [memory:fact] Produkcioni server prodavnice je na Hetzner CX32"
+      ]
+    },
+    {
+      "query": "who manufactures our circuit boards and what's the lead time",
+      "kind": "heldout7",
+      "expect": "Dobavljač štampanih ploča",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 6.142,
+      "top": [
+        "6.1 [memory:fact] Dobavljač štampanih ploča je pcbfab-demo.com, kontakt sales@pcbfab-…",
+        "1.8 [memory:fact] Vremenska zona korisnika je Europe/Belgrade",
+        "1.5 [memory:decision] Timeout za upload je 30 sekundi"
+      ]
+    },
+    {
+      "query": "which Hetzner plan is the shop running on right now",
+      "kind": "heldout7",
+      "expect": "Hetzner CX32",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 5.736,
+      "top": [
+        "5.7 [memory:fact] Produkcioni server prodavnice je na Hetzner CX32",
+        "2.4 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
+        "2.1 [path] docs/SHOP.md"
+      ]
+    },
+    {
+      "query": "what CAN bitrate are we experimenting with on the other branch?",
+      "kind": "heldout7",
+      "expect": "CAN brzina se podiže na 1 Mbit/s",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 7.129,
+      "top": [
+        "7.1 [memory:decision] U grani other CAN brzina se podiže na 1 Mbit/s",
+        "5.8 [symbol:function] can_filter_set_bitrate (fw/can/can_filter.c:11-13)",
+        "5.0 [memory:decision] CAN brzina je 500 kbit/s za sve ECU"
+      ]
+    },
+    {
+      "query": "zasto smo napustili RSA za potpis firmvera",
+      "kind": "heldout7",
+      "expect": "Firmver se potpisuje Ed25519",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 11.124,
+      "top": [
+        "11.1 [memory:decision] Firmver se potpisuje Ed25519 ključem",
+        "7.0 [memory:failure_cause] Webhook za plaćanje odbija zahteve jer se potpis računa nad parsiran…",
+        "4.4 [memory:procedure] Release firmvera: tag vX.Y.Z, make -C fw sign, pa upload na updates.fl…"
+      ]
+    },
+    {
+      "query": "može li licenca da se proveri bez interneta i koliko dugo važi?",
+      "kind": "heldout7",
+      "expect": "Licencni ključ je potpisan JWT",
+      "rank": 2,
+      "baseline_rank": 2,
+      "answer_score": 6.827,
+      "top": [
+        "7.8 [code] shop/app/Services/LicenseService.php:11",
+        "6.8 [memory:decision] Licencni ključ je potpisan JWT sa rokom od 12 meseci",
+        "5.6 [code] web/src/i18n/sr.ts:4"
+      ]
+    },
+    {
+      "query": "da li kupac u korpi vidi cenu sa porezom ili bez",
+      "kind": "heldout7",
+      "expect": "Cene u korpi prikazuju se sa PDV-om",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 10.014,
+      "top": [
+        "10.0 [memory:decision] Cene u korpi prikazuju se sa PDV-om",
+        "4.1 [code] web/src/cart/CartStore.ts:6",
+        "3.5 [memory:decision] Cene se čuvaju u EUR centima kao integer"
+      ]
+    },
+    {
+      "query": "zašto čekamo toliko duže kod čitanja flash-a nego kod upisa",
+      "kind": "heldout7",
+      "expect": "Timeout za download je 120",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 6.04,
+      "top": [
+        "6.0 [memory:decision] Timeout za download je 120 sekundi",
+        "4.6 [memory:failure_cause] Upload puca na 87% jer watchdog resetuje MCU tokom brisanja sektora",
+        "3.5 [memory:decision] Otkazivanje porudžbine je dozvoljeno samo pre izdavanja fakture"
+      ]
+    },
+    {
+      "query": "sta se desava kad slanje mejla ne uspe, koliko puta probamo ponovo",
+      "kind": "heldout7",
+      "expect": "Retry za slanje mejlova",
+      "rank": 1,
+      "baseline_rank": 3,
+      "answer_score": 9.691,
+      "top": [
+        "9.7 [memory:decision] Retry za slanje mejlova: 5 pokušaja kroz red čekanja",
+        "9.2 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…",
+        "5.7 [code] web/src/api/auth.ts:4"
+      ]
+    },
+    {
+      "query": "zašto korpu držimo u browseru a ne u bazi?",
+      "kind": "heldout7",
+      "expect": "Korpa se čuva u localStorage",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 9.119,
+      "top": [
+        "9.1 [memory:decision] Korpa se čuva u localStorage, ne na serveru",
+        "5.2 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)",
+        "3.7 [memory:decision] Cene u korpi prikazuju se sa PDV-om"
+      ]
+    },
+    {
+      "query": "zasto ne dignemo baud rate na serijskom portu",
+      "kind": "heldout7",
+      "expect": "Serijski port se otvara sa 115200",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 14.343,
+      "top": [
+        "14.3 [memory:decision] Serijski port se otvara sa 115200 baud, 8N1",
+        "7.2 [memory:decision] CAN brzina je 500 kbit/s za sve ECU",
+        "4.8 [code] core/src/Transport.cpp:7"
+      ]
+    },
+    {
+      "query": "smem li da promenim magic broj u zaglavlju bootloadera?",
+      "kind": "heldout7",
+      "expect": "Ne menjati BOOT_MAGIC",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 4.091,
+      "top": [
+        "4.1 [memory:constraint] Ne menjati BOOT_MAGIC 0xB007C0DE jer ga proveravaju stari uređaji na …",
+        "3.9 [memory:attempt] Probali smo LZ4 kompresiju firmvera pre upload-a — bootloader nema d…",
+        "3.4 [memory:constraint] watchdog_kick se ne sme zvati iz prekidne rutine"
+      ]
+    },
+    {
+      "query": "mogu li da commitujem kljuc kojim potpisujemo firmver",
+      "kind": "heldout7",
+      "expect": "Privatni ključ za potpisivanje",
+      "rank": 3,
+      "baseline_rank": null,
+      "answer_score": 4.836,
+      "top": [
+        "6.0 [memory:decision] Firmver se potpisuje Ed25519 ključem",
+        "5.2 [code] docs/RELEASE.md:4",
+        "4.8 [memory:constraint] Privatni ključ za potpisivanje ne sme u repozitorijum; čita se iz HS…"
+      ]
+    },
+    {
+      "query": "zbog čega je flešovanje pucalo pred kraj, na osamdeset i nešto posto",
+      "kind": "heldout7",
+      "expect": "Upload puca na 87%",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "4.6 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…",
+        "4.0 [code] shop/app/Http/RateLimiter.php:9",
+        "3.5 [event:tool_fail] Bash FAIL: make -C fw all Exit code 2 ld: region `FLASH' overflowed by…"
+      ]
+    },
+    {
+      "query": "kupci dobijaju istu licencu dvaput na mejl, u čemu je problem",
+      "kind": "heldout7",
+      "expect": "Mejl sa licencom stiže",
+      "rank": 1,
+      "baseline_rank": 3,
+      "answer_score": 6.896,
+      "top": [
+        "6.9 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…",
+        "4.7 [memory:decision] CRC32 se koristi za proveru celog firmvera",
+        "4.5 [code] shop/app/Services/Mailer.php:9"
+      ]
+    },
+    {
+      "query": "jesmo li razmatrali da kompresujemo firmver pre slanja na uredjaj",
+      "kind": "heldout7",
+      "expect": "Probali smo LZ4",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 5.449,
+      "top": [
+        "5.4 [memory:attempt] Probali smo LZ4 kompresiju firmvera pre upload-a — bootloader nema d…",
+        "5.1 [code] web/src/i18n/sr.ts:4",
+        "4.2 [code] fw/can/can_tp.c:7"
+      ]
+    },
+    {
+      "query": "može li više uređaja da se flešuje odjednom?",
+      "kind": "heldout7",
+      "expect": "Probali smo paralelni upload",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 2.684,
+      "top": [
+        "3.1 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…",
+        "2.7 [memory:attempt] Probali smo paralelni upload na 4 uređaja preko jednog CAN adaptera …",
+        "2.6 [code] core/tests/FlashSessionTest.cpp:5"
+      ]
+    },
+    {
+      "query": "kakve odgovore volim, duge ili kratke",
+      "kind": "heldout7",
+      "expect": "I prefer short answers",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 4.498,
+      "top": [
+        "4.5 [memory:preference] Ne volim da se commit radi bez mog odobrenja",
+        "4.5 [memory:preference] I prefer short answers with the code first and the explanation after",
+        "1.5 [code] docs/PROTOCOL.md:4"
+      ]
+    },
+    {
+      "query": "koji editor koristim",
+      "kind": "heldout7",
+      "expect": "My editor is Neovim",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 6.218,
+      "top": [
+        "6.2 [memory:fact] My editor is Neovim with LazyVim; for C++ I sometimes use CLion",
+        "2.6 [memory:decision] CRC32 se koristi za proveru celog firmvera",
+        "2.3 [memory:failure_cause] uds_security_unlock vraća NRC 0x35 jer seed_to_key koristi pogrešan …"
+      ]
+    },
+    {
+      "query": "kako da instaliram python pakete na korisnikovoj mašini?",
+      "kind": "heldout7",
+      "expect": "For Python I use uv",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 11.547,
+      "top": [
+        "11.5 [memory:preference] For Python I use uv, never pip install into the system interpreter",
+        "2.6 [memory:fact] Vremenska zona korisnika je Europe/Belgrade",
+        "2.3 [symbol:class] User (shop/app/Models/User.php:4-12)"
+      ]
+    },
+    {
+      "query": "ko vodi knjigovodstvo i kome idu fakture svakog meseca",
+      "kind": "heldout7",
+      "expect": "Jelena Ilić",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 10.706,
+      "top": [
+        "10.7 [memory:fact] Jelena Ilić (jelena@flashworks-demo.com) radi knjigovodstvo i dobija …",
+        "9.7 [memory:decision] Otkazivanje porudžbine je dozvoljeno samo pre izdavanja fakture",
+        "4.9 [memory:decision] Fakture se numerišu po godini u obliku GGGG-NNNNN"
+      ]
+    },
+    {
+      "query": "na kojoj masini je klupa za testiranje ECU-a i koji adapter je tamo",
+      "kind": "heldout7",
+      "expect": "Test ECU klupa je",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 10.628,
+      "top": [
+        "10.6 [memory:fact] Test ECU klupa je na buildbox (builder@192.168.1.136), adapter PCAN-US…",
+        "6.3 [memory:decision] CAN brzina je 500 kbit/s za sve ECU",
+        "3.0 [code] docs/PROTOCOL.md:3"
+      ]
+    },
+    {
+      "query": "na koji server ide novo izdanje firmvera kad tagujem verziju",
+      "kind": "heldout7",
+      "expect": "Release firmvera: tag",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 7.215,
+      "top": [
+        "7.2 [memory:procedure] Release firmvera: tag vX.Y.Z, make -C fw sign, pa upload na updates.fl…",
+        "4.7 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)",
+        "4.4 [memory:decision] Otkazivanje porudžbine je dozvoljeno samo pre izdavanja fakture"
+      ]
+    },
+    {
+      "query": "na kom jeziku se prodavnica otvara novom posetiocu?",
+      "kind": "heldout7",
+      "expect": "Podrazumevani jezik prodavnice je srpski",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 5.758,
+      "top": [
+        "5.8 [memory:decision] Podrazumevani jezik prodavnice je srpski",
+        "3.2 [memory:decision] Serijski port se otvara sa 115200 baud, 8N1",
+        "3.1 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)"
+      ]
+    },
+    {
+      "query": "where do we check that a typed card number is valid?",
+      "kind": "heldout7",
+      "expect": "validateCard",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 10.143,
+      "top": [
+        "10.1 [code] web/src/checkout/PaymentForm.ts:3",
+        "4.9 [symbol:function] submitPayment (web/src/checkout/PaymentForm.ts:13-16)",
+        "4.8 [symbol:method] PaymentGateway\\charge (shop/app/Services/PaymentGateway.php:5-7)"
+      ]
+    },
+    {
+      "query": "which file parses Motorola S-record firmware files",
+      "kind": "heldout7",
+      "expect": "core/src/SrecParser.cpp",
+      "rank": 1,
+      "baseline_rank": 1,
+      "answer_score": 9.845,
+      "top": [
+        "9.8 [code] core/src/SrecParser.cpp:6",
+        "7.6 [symbol:function] upload_firmware (tools/uploader/upload.py:7-11)",
+        "6.3 [symbol:function] SrecParser::parseLine (core/src/SrecParser.cpp:7-11)"
+      ]
+    },
+    {
+      "query": "which backend function revokes a license",
+      "kind": "heldout7",
+      "expect": "revokeLicense",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "5.8 [symbol:class] LicenseService (shop/app/Services/LicenseService.php:6-18)",
+        "5.8 [symbol:method] LicenseService\\validateLicense (shop/app/Services/LicenseService.php:1…",
+        "5.5 [symbol:function] requestLicense (web/src/firmware/DownloadPage.ts:8-11)"
+      ]
+    },
+    {
+      "query": "where in the firmware code do we handle the ECU answering \"response pending\" during a block transfer",
+      "kind": "heldout7",
+      "expect": "fw/uds/uds_transfer.c",
+      "rank": 3,
+      "baseline_rank": 2,
+      "answer_score": 5.822,
+      "top": [
+        "8.1 [code] docs/PROTOCOL.md:4",
+        "7.1 [symbol:function] upload_firmware (tools/uploader/upload.py:7-11)",
+        "5.8 [code] fw/uds/uds_transfer.c:13"
+      ]
+    },
+    {
+      "query": "where are the Serbian texts for the storefront UI",
+      "kind": "heldout7",
+      "expect": "web/src/i18n/sr.ts",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "2.0 [code] docs/SHOP.md:3",
+        "0.8 [memory:decision] Podrazumevani jezik prodavnice je srpski",
+        "0.7 [memory:fact] Jelena Ilić (jelena@flashworks-demo.com) radi knjigovodstvo i dobija …"
+      ]
+    },
+    {
+      "query": "which function in the python uploader reads a full dump from the device",
+      "kind": "heldout7",
+      "expect": "download_dump",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 4.313,
+      "top": [
+        "6.5 [memory:preference] For Python I use uv, never pip install into the system interpreter",
+        "4.3 [code] tools/uploader/download.py:4",
+        "3.5 [symbol:function] pack_release (tools/scripts/pack_release.py:10-13)"
+      ]
+    },
+    {
+      "query": "where do we decide which incoming CAN ids to accept?",
+      "kind": "heldout7",
+      "expect": "can_filter_accept",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 9.414,
+      "top": [
+        "9.4 [code] fw/can/can_filter.c:7",
+        "4.0 [path] fw/can/can_tp.c",
+        "4.0 [path] fw/can/can_filter.c"
+      ]
+    },
+    {
+      "query": "gde se u kodu evri preračunavaju u dinare",
+      "kind": "heldout7",
+      "expect": "convertCurrency",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "3.0 [memory:decision] Cene u korpi prikazuju se sa PDV-om",
+        "2.1 [memory:decision] Otkazivanje porudžbine je dozvoljeno samo pre izdavanja fakture",
+        "2.0 [path] shop/app/Services/OrderService.php"
+      ]
+    },
+    {
+      "query": "u kom fajlu je kružni bafer za USB prijem?",
+      "kind": "heldout7",
+      "expect": "fw/util/ringbuf.c",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 12.314,
+      "top": [
+        "12.3 [code] fw/util/ringbuf.c:3",
+        "7.8 [code] fw/usb/usb_cdc.c:2",
+        "6.5 [memory:attempt] Probali smo DMA za USB CDC prijem — gubi bajtove iznad 2 Mbaud, vra…"
+      ]
+    },
+    {
+      "query": "gde se pravi manifest sa sha256 za izdanje",
+      "kind": "heldout7",
+      "expect": "build_manifest",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 8.698,
+      "top": [
+        "8.7 [code] tools/scripts/pack_release.py:7",
+        "7.6 [symbol:function] build_manifest (tools/scripts/pack_release.py:6-7)",
+        "4.8 [symbol:method] PaymentGateway\\verifyWebhookSignature (shop/app/Services/PaymentGatewa…"
+      ]
+    },
+    {
+      "query": "koja funkcija vraca novac kupcu na karticu",
+      "kind": "heldout7",
+      "expect": "function refund(",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "5.1 [memory:decision] Retry za plaćanje se nikad ne radi automatski",
+        "4.3 [memory:failure_cause] CartStore.total vraća NaN kada je korpa prazna",
+        "3.1 [code] shop/app/Services/PaymentGateway.php:6"
+      ]
+    },
+    {
+      "query": "gde se dodaje pdv na iznos fakture",
+      "kind": "heldout7",
+      "expect": "shop/app/Services/InvoiceService.php",
+      "rank": 4,
+      "baseline_rank": null,
+      "answer_score": 2.896,
+      "top": [
+        "6.7 [memory:decision] Otkazivanje porudžbine je dozvoljeno samo pre izdavanja fakture",
+        "6.4 [code] shop/app/Services/OrderService.php:10",
+        "4.3 [memory:decision] Cene u korpi prikazuju se sa PDV-om"
+      ]
+    },
+    {
+      "query": "gde je lažni flash drajver koji koriste unit testovi",
+      "kind": "heldout7",
+      "expect": "fw/tests/mocks/flash_mock.c",
+      "rank": 1,
+      "baseline_rank": 2,
+      "answer_score": 7.296,
+      "top": [
+        "7.3 [code] fw/tests/mocks/flash_mock.c:4",
+        "6.9 [code] fw/tests/test_flash_drv.c:2",
+        "5.0 [symbol:function] TEST (core/tests/FlashSessionTest.cpp:5-11)"
+      ]
+    },
+    {
+      "query": "koji fajl otvara serijski port i sta radi kad je port zauzet",
+      "kind": "heldout7",
+      "expect": "core/src/SerialPort.cpp",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 10.083,
+      "top": [
+        "10.3 [code] core/src/Transport.cpp:7",
+        "10.1 [code] core/src/SerialPort.cpp:4",
+        "8.2 [memory:decision] Serijski port se otvara sa 115200 baud, 8N1"
+      ]
+    },
+    {
+      "query": "what did the firmware tests fail with when we were adding the alignment check to the flash driver?",
+      "kind": "heldout7",
+      "expect": "test_flash_drv.c:11",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "7.6 [symbol:function] test_upload_firmware_rejects_unsigned (tools/tests/test_upload.py:20-2…",
+        "7.2 [symbol:function] TEST (core/tests/FlashSessionTest.cpp:5-11)",
+        "7.2 [symbol:function] TEST (core/tests/FlashSessionTest.cpp:13-17)"
+      ]
+    },
+    {
+      "query": "why did the web frontend build break",
+      "kind": "heldout7",
+      "expect": "error TS2345",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "4.0 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)",
+        "4.0 [memory:decision] Timeout sesije u web prodavnici je 30 minuta",
+        "3.0 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…"
+      ]
+    },
+    {
+      "query": "did all the ctest tests pass last time they were run?",
+      "kind": "heldout7",
+      "expect": "100% tests passed",
+      "rank": 3,
+      "baseline_rank": 3,
+      "answer_score": 5.534,
+      "top": [
+        "6.2 [symbol:function] TEST (core/tests/FlashSessionTest.cpp:5-11)",
+        "6.2 [symbol:function] TEST (core/tests/FlashSessionTest.cpp:13-17)",
+        "5.5 [event:tool_ok] Bash OK: ctest --output-on-failure 100% tests passed, 0 tests failed o…"
+      ]
+    },
+    {
+      "query": "sa kojom greškom su pali testovi potpisivanja kad smo menjali algoritam",
+      "kind": "heldout7",
+      "expect": "expected 64 got 256",
+      "rank": 1,
+      "baseline_rank": null,
+      "answer_score": 9.466,
+      "top": [
+        "9.5 [event:tool_fail] Bash FAIL: pytest tools/tests/test_signing.py Exit code 1 ValueError: …",
+        "8.4 [code] tools/tests/test_signing.py:4",
+        "5.6 [code] tools/tests/test_upload.py:20"
+      ]
+    },
+    {
+      "query": "koju gresku iz baze je bacio OrderServiceTest",
+      "kind": "heldout7",
+      "expect": "Duplicate entry for key",
+      "rank": 2,
+      "baseline_rank": null,
+      "answer_score": 5.4,
+      "top": [
+        "6.1 [symbol:class] OrderServiceTest (shop/tests/OrderServiceTest.php:4-16)",
+        "5.4 [event:tool_fail] Bash FAIL: php artisan test --filter OrderServiceTest Exit code 1 SQLS…",
+        "2.7 [memory:decision] U grani other OrderService koristi event sourcing"
+      ]
+    },
+    {
+      "query": "za koliko bajtova firmver ne staje u flash?",
+      "kind": "heldout7",
+      "expect": "overflowed by 1824 bytes",
+      "rank": null,
+      "baseline_rank": null,
+      "answer_score": null,
+      "top": [
+        "8.2 [event:user_prompt] smanji firmver da stane u flash",
+        "6.6 [memory:decision] CRC16 se koristi za pojedinačne CAN okvire",
+        "6.1 [memory:decision] Veličina bloka za upload firmvera je 4096 bajtova preko USB-a, 1024 p…"
+      ]
+    },
+    {
+      "query": "who did the graphic design for the shop?",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 1,
+      "baseline_results": 5,
+      "top": [
+        "5.0 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
+        "3.7 [path] docs/SHOP.md",
+        "3.7 [path] shop/config/shop.php"
+      ]
+    },
+    {
+      "query": "can the adapter flash over Bluetooth",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 5,
+      "top": [
+        "4.4 [symbol:function] FlashSession (core/include/FlashSession.h:6-15)",
+        "2.6 [code] docs/PROTOCOL.md:7",
+        "2.5 [memory:fact] Test ECU klupa je na buildbox (builder@192.168.1.136), adapter PCAN-US…"
+      ]
+    },
+    {
+      "query": "which analytics tool did we put on the storefront?",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 5,
+      "top": [
+        "2.3 [code] docs/SHOP.md:3",
+        "2.1 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…",
+        "1.9 [memory:decision] Veličina bloka za upload firmvera je 4096 bajtova preko USB-a, 1024 p…"
+      ]
+    },
+    {
+      "query": "how do we notarize the desktop app for macOS",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 5,
+      "top": [
+        "2.6 [memory:fact] Radim na MacBook Pro M3 sa 36 GB RAM-a; veliki fajlovi idu na eksterni…",
+        "1.6 [code] README.md:3",
+        "1.4 [code] docs/RELEASE.md:3"
+      ]
+    },
+    {
+      "query": "what battery voltage do we require before flashing starts?",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 3,
+      "top": [
+        "3.3 [code] fw/boot/bootloader.c:4",
+        "0.5 [memory:decision] Veličina bloka za upload firmvera je 4096 bajtova preko USB-a, 1024 p…",
+        "0.5 [memory:constraint] Maksimalna veličina firmvera je 960 KB"
+      ]
+    },
+    {
+      "query": "where do production error alerts get sent",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 5,
+      "top": [
+        "4.3 [symbol:function] retry_download (tools/uploader/download.py:11-17)",
+        "3.1 [symbol:function] retry_upload (tools/uploader/upload.py:14-20)",
+        "3.0 [symbol:method] Mailer\\sendOrderConfirmation (shop/app/Services/Mailer.php:5-7)"
+      ]
+    },
+    {
+      "query": "which MySQL version is running in production?",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 5,
+      "top": [
+        "2.0 [memory:fact] Dobavljač štampanih ploča je pcbfab-demo.com, kontakt sales@pcbfab-…",
+        "1.5 [memory:decision] U grani other Logger šalje zapise na syslog",
+        "1.3 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…"
+      ]
+    },
+    {
+      "query": "koliko dana kupac ima da vrati robu",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 1,
+      "baseline_results": 5,
+      "top": [
+        "5.4 [memory:fact] Dobavljač štampanih ploča je pcbfab-demo.com, kontakt sales@pcbfab-…",
+        "3.0 [memory:decision] Retry za upload: najviše 3 pokušaja sa eksponencijalnim backoff-om",
+        "2.7 [memory:decision] Cene u korpi prikazuju se sa PDV-om"
+      ]
+    },
+    {
+      "query": "koja kurirska služba nam nosi pakete?",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 0,
+      "top": [
+        "2.0 [memory:decision] Korpa se čuva u localStorage, ne na serveru",
+        "1.4 [memory:decision] Retry za plaćanje se nikad ne radi automatski",
+        "1.2 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)"
+      ]
+    },
+    {
+      "query": "koliko cesto se pravi bekap baze prodavnice",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 5,
+      "top": [
+        "4.9 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)",
+        "3.6 [code] shop/config/shop.php:5",
+        "2.9 [memory:decision] Cene u korpi prikazuju se sa PDV-om"
+      ]
+    },
+    {
+      "query": "kod koga je registrovan domen i kad ističe",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 5,
+      "top": [
+        "2.7 [memory:decision] Licencni ključ je potpisan JWT sa rokom od 12 meseci",
+        "1.9 [memory:failure_cause] Webhook za plaćanje odbija zahteve jer se potpis računa nad parsiran…",
+        "1.9 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…"
+      ]
+    },
+    {
+      "query": "koliko nas mesečno košta server za prodavnicu?",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 1,
+      "baseline_results": 5,
+      "top": [
+        "5.3 [memory:fact] Produkcioni server prodavnice je na Hetzner CX32",
+        "4.3 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
+        "3.4 [memory:decision] Sesije web prodavnice čuvaju se u bazi (tabela sessions)"
+      ]
+    },
+    {
+      "query": "koji telefon koristim",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 0,
+      "top": [
+        "4.2 [memory:decision] CRC32 se koristi za proveru celog firmvera",
+        "3.7 [memory:failure_cause] uds_security_unlock vraća NRC 0x35 jer seed_to_key koristi pogrešan …",
+        "3.5 [memory:decision] CRC16 se koristi za pojedinačne CAN okvire"
+      ]
+    },
+    {
+      "query": "imamo li kupone ili popust na količinu u prodavnici",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 5,
+      "top": [
+        "3.9 [memory:decision] Timeout sesije u web prodavnici je 30 minuta",
+        "3.6 [memory:procedure] Build servera prodavnice: ssh deploy@203.0.113.50, pa make release u /…",
+        "3.4 [memory:decision] Podrazumevani jezik prodavnice je srpski"
+      ]
+    },
+    {
+      "query": "da li postoji android aplikacija za flesovanje",
+      "kind": "heldout7_negative",
+      "expect_none": true,
+      "confident_results": 0,
+      "baseline_results": 5,
+      "top": [
+        "4.6 [code] shop/app/Services/Mailer.php:4",
+        "3.3 [memory:decision] CRC32 se koristi za proveru celog firmvera",
+        "2.7 [memory:failure_cause] Mejl sa licencom stiže dva puta jer se webhook isporučuje ponovo bez…"
+      ]
+    }
+  ]
+}

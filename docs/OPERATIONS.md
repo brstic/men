@@ -49,6 +49,28 @@ Two steps, both `claude -p` with no tools, no MCP, no settings, a JSON schema, s
 `men settings set <key> <value>` (refused from Claude's own shell). Models: `haiku`, `sonnet`, `opus` (CLI also accepts a
 full `claude-…` id); effort: `default`, `low`, `medium`, `high`, `xhigh`, `max`.
 
+## Questions a record answers
+
+A third background call (same model as extraction, inside the same daily limit, and only while less than half of it is
+used): for 24 memories or 12 files at a time it writes down which questions each of them answers. The text sent is what a
+session has already read or changed, with secrets removed. The questions have an index of their own, are never shown, and
+disappear when the record changes or is forgotten. `men feature questions off` stops it; `men questions --calls N` runs it now.
+
+## Does it help: the quiet trial, switches
+
+`men impact --hold-back 15` (or *Impact* in the UI): in 15 % of prompts MEN notes what it would have added and does not add
+it. Rules, personal knowledge, handoffs and vault references are never held back. `men impact` compares tool calls, failed
+calls, failed tests and corrections, with a 95 % interval over sessions. `men feature` lists what can be switched off
+(`habits`, `recipes`, `paths`, `validity`, `questions`).
+
+## A slow or busy disk
+
+Hooks have a limit of their own: when the store does not answer in time, the event is written to a spool on the internal
+disk (`~/.config/men/spool/<store>`) and the next drain moves it into the store; the session is not held up. While `men ui`
+runs, hooks are answered by that process, which keeps the database and the vectors open; the durable write is the same, and
+without it hooks do the work themselves. `men compact` merges repeated file records and rebuilds the database file (safe to
+interrupt; needs free space for a second copy).
+
 ## Background work
 
 Everything works without a daemon: hooks write directly, and a bounded background `men drain` (spool replay, reconcile scan,
