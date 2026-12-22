@@ -613,7 +613,7 @@ fn decisions_arrive_while_the_disk_does_not_answer() {
     e.hook(&r, "UserPromptSubmit", json!({"session_id": "s1", "prompt": "prva poruka"}));
     let copy = || {
         let user = fs::read_dir(&e.base).unwrap().flatten().map(|d| d.path().join(".config/men/near")).find(|p| p.exists());
-        user.map(|p| std::process::Command::new("grep").args(["-rl", "Tuesdays"]).arg(p).output().unwrap().stdout.len()).unwrap_or(0)
+        user.map(|p| std::process::Command::new("grep").args(["-rl", "--include=*.near.json", "Tuesdays"]).arg(p).output().unwrap().stdout.len()).unwrap_or(0)
     };
     for _ in 0..50 {
         if copy() > 0 { break; }
@@ -644,4 +644,7 @@ fn decisions_arrive_while_the_disk_does_not_answer() {
     assert_eq!(n, 1);
     e.men(&r, &["forget", "text", "Tuesdays", "--yes"]);
     assert_eq!(copy(), 0, "forgotten text is not left in the copy");
+    let any = std::process::Command::new("grep").args(["-rl", "Tuesdays"]).arg(&e.base).args(["--include=*.txt", "--include=*.json"]).output().unwrap();
+    let any = String::from_utf8_lossy(&any.stdout).into_owned();
+    assert!(!any.contains("/near/"), "{any}");
 }
