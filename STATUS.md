@@ -4,7 +4,17 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
-## Changes 2026-12-22 (2): reliability first (branch `men-v3`, not installed)
+## Installed 2026-12-22 14:04: v3 (schema v9)
+
+- Real store migrated in about a minute; every record of the backup is still there. Way back: `backups/pre-v3-2026-12-22`
+  (verified database + objects, `men-v8-binary`). What is recorded after the installation would be lost on the way back.
+- `men audit --mask --apply` (`src/mask.rs`) run with the user's consent: 14 secrets left in old records replaced by their
+  reference. 15 more entries the broad `handed_secret` rule had put into the vault were file names, key IDs and code: skipped.
+  **Older backups still hold the clear text.** To do: a narrower rule.
+- 20 test keys removed from the Keychain. Hold-back (A/B) stays at 0: it would withhold memory from some prompts.
+- Not done: `men compact`, `men integrate codex`, push of `men-v3`.
+
+## Changes 2026-12-22 (2): reliability first (branch `men-v3`)
 
 The user's measure is reliability on large projects, not speed. Results and how to repeat them: `benchmarks/reliability/README.md`.
 
@@ -33,7 +43,7 @@ The user's measure is reliability on large projects, not speed. Results and how 
 Plan: memory that proves it helps. Phase → where → state:
 
 **Gate not met (2026-12-22).** On 19 VibeMemBench targets v3 solved exactly as many as no memory (77.2 %), with 4 % fewer
-steps (needed: a gain, or ≥20 % fewer). v3 is therefore **not installed**; the later phases had been built before this
+steps (needed: a gain, or ≥20 % fewer). v3 was therefore not installed at first (it is now, for its reliability, see above); the later phases had been built before this
 result. The test could only have shown a large effect. Details, and a scoring bug found on the way:
 `benchmarks/vibemem/RESULTS.md`.
 
