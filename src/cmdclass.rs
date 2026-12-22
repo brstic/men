@@ -276,13 +276,28 @@ fn stage_is_test(stage: &str, rules: &[String]) -> bool {
     if stage_readonly(stage) {
         return false;
     }
+    if stage.trim_start().starts_with('#') {
+        return false; // a comment
+    }
     let l = stage.to_lowercase();
-    let (p, args) = program(stage);
+    let (mut p, mut args) = program(stage);
+    // `npx eslint …` is eslint
+    if matches!(p.as_str(), "npx" | "bunx" | "pnpx") {
+        while args.first().map(|a| a.starts_with('-')).unwrap_or(false) {
+            args.remove(0);
+        }
+        if !args.is_empty() {
+            p = args.remove(0);
+        }
+    }
     // `ssh host '…'`, `adb shell …`: what counts is the command that runs there
     if let Some(inner) = remote_command(&p, &args) {
         return analyze(&inner, rules).class == Class::Test;
     }
-    if matches!(p.as_str(), "scp" | "sftp" | "xcrun" | "security" | "openssl" | "adb") {
+    if matches!(p.as_str(), "npm" | "pnpm" | "yarn" | "bun") && matches!(args.first().map(|a| a.as_str()), Some("add" | "install" | "i" | "remove" | "update")) {
+        return false;
+    }
+    if matches!(p.as_str(), "scp" | "sftp" | "xcrun" | "security" | "openssl" | "adb" | "curl" | "wget" | "psql" | "mysql" | "sqlite3" | "rmdir") {
         return false;
     }
     // a runner name inside another program's arguments (`git commit -m "fix cargo test"`) is not a test run;
@@ -300,6 +315,13 @@ fn stage_is_test(stage: &str, rules: &[String]) -> bool {
     {
         return false;
     }
+    // syntax checks and inline snippets run no tests
+    if matches!(p.as_str(), "python" | "python3" | "node" | "ruby" | "php" | "bash" | "sh" | "zsh") {
+        let flag = args.iter().take_while(|a| a.starts_with('-')).any(|a| matches!(a.as_str(), "--check" | "-c" | "-e" | "-p" | "--eval" | "--print" | "-l" | "-n" | "-r"));
+        if flag || args.windows(2).any(|w| w[0] == "-m" && matches!(w[1].as_str(), "py_compile" | "compileall" | "json.tool" | "http.server" | "pip" | "venv")) || (p == "python3" || p == "python") && args.iter().take(2).any(|a| a == "-Ic") {
+            return false;
+        }
+    }
     if l.contains("--no-run") || l.contains("--collect-only") || l.contains("--list-tests") {
         return false;
     }
@@ -316,8 +338,23 @@ fn stage_is_test(stage: &str, rules: &[String]) -> bool {
     if test_word().is_match(&p) {
         return true;
     }
-    // interpreter/script/make with a test-looking target or script path
-    args.iter().filter(|a| !a.starts_with('-') && !a.contains('=') && !a.starts_with('>') && !a.starts_with('<')).take(4).any(|a| test_word().is_match(a))
+    // interpreter/script/make with a test-looking target or script path. An interpreter runs only its first
+    // argument; the rest is data for the script
+    let interpreter = matches!(p.as_str(), "python" | "python3" | "node" | "ruby" | "php" | "bash" | "sh" | "zsh" | "tsx" | "ts-node" | "deno" | "bun");
+    args.iter()
+        .filter(|a| !a.starts_with('-') && !a.contains('=') && !a.starts_with('>') && !a.starts_with('<') && *a != "run")
+        .take(if interpreter { 1 } else { 4 })
+        .any(|a| looks_runnable(a) && test_word().is_match(a))
+}
+
+/// Could this argument name something that is run? Not a sentence, an address, a URL or a data file; and not a
+/// helper that lives next to the tests (a bench rig, a fake server).
+fn looks_runnable(a: &str) -> bool {
+    static NOT: OnceLock<Regex> = OnceLock::new();
+    let not = NOT.get_or_init(|| {
+        Regex::new(r"(?i)\s|@|://|\\|\.(json|txt|log|csv|md|png|jpe?g|pdf|html?|ya?ml|toml|sql|db|apk|zip|gz)$|(^|/)[^/]*(bench|diag|server|driver|fixture|fake|mock)[^/]*$").unwrap()
+    });
+    !not.is_match(a)
 }
 
 /// The command an `ssh` stage runs on the other machine (None: not ssh, or an interactive login).
@@ -339,13 +376,80 @@ fn printed_exit(cmd: &str, output: &str) -> Option<i64> {
     static C: OnceLock<Regex> = OnceLock::new();
     static O: OnceLock<Regex> = OnceLock::new();
     let c = C.get_or_init(|| Regex::new(r#"echo\s+["']?[^"';&|\n]*\b(exit|rc|code|status|izlaz)\b[^"';&|\n]*\$(\?|\{PIPESTATUS\[0\]\}|pipestatus\[1\])"#).unwrap());
-    // two such echoes: it is not clear which one belongs to the check
-    if c.find_iter(cmd).count() != 1 {
+    let n = c.find_iter(cmd).count();
+    if n == 0 {
         return None;
     }
     let o = O.get_or_init(|| Regex::new(r"(?mi)\b(?:exit|rc|code|status|izlaz)\b(?: code)?\s*[:=]?\s*(\d{1,3})\s*$").unwrap());
     let v: Vec<i64> = o.captures_iter(output).filter_map(|c| c[1].parse().ok()).collect();
-    if v.len() == 1 { Some(v[0]) } else { None }
+    match v.as_slice() {
+        [x] if n == 1 => Some(*x),
+        // several echoes: which one belongs to the check does not matter when every one of them says 0
+        v if v.len() >= n && v.iter().all(|x| *x == 0) => Some(0),
+        _ => None,
+    }
+}
+
+/// The file a check writes its output to (`node run.mjs > $S/ui.log 2>&1`), with the simple variables the
+/// same command sets filled in. None when any part of the name is not known.
+pub fn log_file(cmd: &str, rules: &[String], cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    static VAR: OnceLock<Regex> = OnceLock::new();
+    static SET: OnceLock<Regex> = OnceLock::new();
+    let var = VAR.get_or_init(|| Regex::new(r"\$(?:\{(\w+)\}|(\w+))").unwrap());
+    let set = SET.get_or_init(|| Regex::new(r#"(?:^|[;&\s])([A-Za-z_]\w*)=(?:"([^"`(]*)"|'([^']*)'|([^\s;&|"'`$()]+))"#).unwrap());
+    let segs = segments(cmd);
+    let stage = segs.iter().map(|s| &s[0]).find(|s| stage_is_test(s, rules))?;
+    let w = words(stage);
+    let name = w.iter().enumerate().find_map(|(i, t)| match t.trim_start_matches('1').trim_start_matches(">>").trim_start_matches('>') {
+        "" if t.ends_with('>') => w.get(i + 1).cloned(),
+        rest if (t.starts_with('>') || t.starts_with("1>")) && !rest.starts_with('&') => Some(rest.to_string()),
+        _ => None,
+    })?;
+    let mut vars: std::collections::HashMap<String, String> = std::env::vars().filter(|(k, _)| k == "HOME" || k == "TMPDIR").collect();
+    let fill = |t: &str, vars: &std::collections::HashMap<String, String>| -> Option<String> {
+        let mut known = true;
+        let r = var.replace_all(t, |c: &regex::Captures| {
+            let k = c.get(1).or(c.get(2)).map(|m| m.as_str()).unwrap_or("");
+            vars.get(k).cloned().unwrap_or_else(|| {
+                known = false;
+                String::new()
+            })
+        });
+        known.then(|| r.to_string())
+    };
+    for c in set.captures_iter(cmd) {
+        let v = c.get(2).or(c.get(3)).or(c.get(4)).map(|m| m.as_str()).unwrap_or("");
+        if let Some(v) = fill(v, &vars) {
+            vars.insert(c[1].to_string(), v);
+        }
+    }
+    let f = fill(&name, &vars)?;
+    if f.is_empty() || f.starts_with("/dev/") || f.contains(['*', '`', '(']) {
+        return None;
+    }
+    let f = match f.strip_prefix("~/") {
+        Some(r) => std::path::Path::new(vars.get("HOME")?).join(r),
+        None => std::path::PathBuf::from(f),
+    };
+    Some(if f.is_absolute() { f } else { cwd.join(f) })
+}
+
+/// Verdict from the end of that file, if this very call wrote it. Nothing of its content is kept.
+pub fn logged_verdict(file: &std::path::Path, since_ms: i64) -> Verdict {
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> Option<String> {
+        let m = std::fs::metadata(file).ok().filter(|m| m.is_file())?;
+        let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+        if t + 1000 < since_ms {
+            return None;
+        }
+        let mut f = std::fs::File::open(file).ok()?;
+        f.seek(SeekFrom::Start(m.len().saturating_sub(4000))).ok()?;
+        let mut b = vec![];
+        f.take(4000).read_to_end(&mut b).ok()?;
+        Some(String::from_utf8_lossy(&b).to_string())
+    };
+    read().map(|t| verdict(&t)).unwrap_or(Verdict::Unknown)
 }
 
 /// Verdict of one finished check: its output, and the exit code the command itself printed.
@@ -446,12 +550,12 @@ pub fn verdict(output: &str) -> Verdict {
     static COUNT_FAIL: OnceLock<Regex> = OnceLock::new();
     static RATIO: OnceLock<Regex> = OnceLock::new();
     let fail = FAIL.get_or_init(|| {
-        Regex::new(r"(?m)(\bFAILED\b|\bFAIL[:\]]|^FAIL\b|AssertionError|panicked at|Traceback \(most recent call last\)|error\[E\d+\]|^not ok \d+|Segmentation fault|\bfatal error:|: error:|^error:|\bERROR:)").unwrap()
+        Regex::new(r"(?m)(\bFAILED\b|\bFAIL[:\]]|^FAIL\b|AssertionError|panicked at|Traceback \(most recent call last\)|error\[E\d+\]|^not ok \d+|Segmentation fault|\bfatal error:|: error:|^error:|\bERROR:|✖|✗|\*\* TEST FAILED|encountered an error|^\s*Failed \S|^JSON error)").unwrap()
     });
     // "2 failed", and the label-first form of TAP/node reporters: "fail 2", "failures: 3"
     let count_fail = COUNT_FAIL.get_or_init(|| Regex::new(r"(?i)(\b([1-9]\d*)\s+(failed|failures?|errors?|failing)\b|\b(fail|failed|failures|errors)\b\s*[:=]?\s+[1-9]\d*\b)").unwrap());
     let pass = PASS.get_or_init(|| {
-        Regex::new(r"(?mi)(^OK\b|\bOK \(|\b\d+ passed\b|\b0 failed\b|test result: ok|\ball \d* ?tests? passed|\bPASS(ED)?\b|\btests? passed\b|✓|\bsuccess(ful(ly)?)?\b)").unwrap()
+        Regex::new(r"(?mi)(^OK\b|\bOK \(|\b\d+ passed\b|\b0 failed\b|test result: ok|\ball \d* ?tests? passed|\bPASS(ED)?\b|\btests? passed\b|✓|✔|\bTEST SUCCEEDED\b|\bwith 0 failures\b|\b0 (?:problems|missing/broken|errors|failures)\b|\bmissing 0\b|\bsuccess(ful(ly)?)?\b)").unwrap()
     });
     let ratio = RATIO.get_or_init(|| Regex::new(r"(?i)\b(\d{1,5})\s*(?:/|od|of|out of)\s*(\d{1,5})\b").unwrap());
     // Serbian test output ("29 od 29 testova prošlo", "83 provera, 0 ne prolazi", "PAO test_x")
@@ -517,9 +621,43 @@ pub fn is_trivial_prompt(p: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn a(c: &str) -> CmdInfo {
-        analyze(c, &[])
+
+    #[test]
+    fn verdict_from_the_log_a_check_wrote() {
+        let d = std::env::temp_dir().join(format!("men-log-{}", crate::util::rand_u64()));
+        std::fs::create_dir_all(&d).unwrap();
+        let cmd = format!("SP={}; node tests/ui/run.mjs --out $SP/ui > $SP/ui.log 2>&1; ls", d.display());
+        let f = log_file(&cmd, &[], &d).unwrap();
+        assert_eq!(f, d.join("ui.log"));
+        assert_eq!(logged_verdict(&f, 0), Verdict::Unknown);
+        std::fs::write(&f, "✔ a\n✖ b\n").unwrap();
+        assert_eq!(logged_verdict(&f, crate::util::now_ms() - 500), Verdict::Fail);
+        // written before this call: says nothing about it
+        assert_eq!(logged_verdict(&f, crate::util::now_ms() + 60_000), Verdict::Unknown);
+        assert_eq!(log_file("node tests/run.mjs > $OTHER/x.log 2>&1", &[], &d), None);
+        assert_eq!(log_file("python3 tests/test_a.py >/dev/null", &[], &d), None);
+        assert_eq!(log_file("python3 tests/test_a.py 2>&1 | tail", &[], &d), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn next_to_tests_is_not_a_test() {
+        let t = |c: &str| analyze(c, &[]).class == Class::Test;
+        for c in ["# read-only test: choose it", "node --check tests/ui/driver.cjs", "python3 -m py_compile tests/a.py", "npx eslint src/test/a.test.tsx", "./a.sh text \"Test reply from it\"",
+            "./totp.sh a@b.test", "python3 tools/place.py x_check.json", "python3 firmware/tests/bench_boot_diag.py --x", "psql -d app_test -c 'select 1'", "zsh rd.sh --codex tests/fixtures/fake-login.mjs"] {
+            assert!(!t(c), "{c}");
+        }
+        for c in ["node tests/ui/run.mjs --out x", "python3 -u tests/test_sim.py aud", "npx vitest run", "node --test test/a.test.ts", "node check.mjs 5", "tools/elm-sim/test_elm.sh", "timeout 600 node --test a.test.ts", "./build.sh bltest"] {
+            assert!(t(c), "{c}");
+        }
+        let two = "python3 tests/a.py > a.log; echo \"a exit=$?\"; python3 tests/b.py > b.log; echo \"b exit=$?\"";
+        assert_eq!(verdict_of(two, "a exit=0\nb exit=0"), Verdict::Pass);
+        assert_eq!(verdict_of(two, "a exit=0\nb exit=1"), Verdict::Unknown);
+        assert_eq!(verdict("Executed 117 tests, with 0 failures (0 unexpected)\n** TEST SUCCEEDED **"), Verdict::Pass);
+        assert_eq!(verdict("✔ a (1ms)\n✖ b (2ms)"), Verdict::Fail);
+        assert_eq!(verdict("✔ a (1ms)"), Verdict::Pass);
+    }
+
     #[test]
     fn exploratory() {
         for c in [

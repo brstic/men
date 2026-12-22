@@ -724,7 +724,7 @@ pub fn last_checkpoint(conn: &Connection, task: &str) -> Result<Option<Value>> {
     Ok(r)
 }
 
-pub const CMDCLASS_VERSION: &str = "7";
+pub const CMDCLASS_VERSION: &str = "9";
 
 /// One-time (per classifier version) re-classification of recorded commands: test detection and
 /// unreliable-exit outcomes for calls journaled by an older `men`. Idempotent.

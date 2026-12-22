@@ -1061,7 +1061,15 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
             resp.get("stderr").and_then(|x| x.as_str()).unwrap_or(""),
             error.as_deref().unwrap_or("")
         );
-        let v = crate::cmdclass::verdict_of(cm, &out_all);
+        let mut v = crate::cmdclass::verdict_of(cm, &out_all);
+        if ok && unknown && matches!(v, crate::cmdclass::Verdict::Unknown) {
+            // the output went to a file: read the outcome where the check wrote it
+            let since: Option<i64> = c.st.as_ref().and_then(|st| st.conn.query_row("SELECT started_ms FROM tool_calls WHERE tool_use_id=?", [&tuid], |r| r.get(0)).ok());
+            let cwd = json_str(&c.inp, "cwd").map(PathBuf::from).unwrap_or_default();
+            if let (Some(t), Some(f)) = (since, crate::cmdclass::log_file(cm, &rules, &cwd)) {
+                v = crate::cmdclass::logged_verdict(&f, t);
+            }
+        }
         test_verdict = Some(match v {
             crate::cmdclass::Verdict::Pass => "pass",
             crate::cmdclass::Verdict::Fail => "fail",
