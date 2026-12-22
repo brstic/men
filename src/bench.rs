@@ -523,10 +523,12 @@ pub fn eval(action: &str, args: &[String], _cwd: &Option<PathBuf>) -> Result<()>
         bail!("men eval run <dataset.json> [workdir] | men eval capture <fixture.json> [workdir] [--llm] | men eval real [n] [--lexical]");
     }
     let lexical = args.iter().any(|a| a == "--lexical");
+    // --questions: with the questions a record answers (asked.rs); MEN_ASKED_CACHE=<file> repeats recorded ones
+    let asked = args.iter().any(|a| a == "--questions");
     let args: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
     let ds: Value = serde_json::from_str(&fs::read_to_string(args.first().context("dataset")?)?)?;
     let work = PathBuf::from(args.get(1).cloned().unwrap_or_else(|| format!("/Volumes/WORK/MEN/bench/eval-{}", now_ms())));
-    let v = eval_run(&ds, &work, lexical)?;
+    let v = eval_run(&ds, &work, lexical, asked)?;
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
 }
@@ -572,7 +574,7 @@ fn baseline(st: &crate::store::Store, project: &str, q: &str) -> Result<Vec<Stri
     Ok(out.into_iter().map(|x| x.1).collect())
 }
 
-fn eval_run(ds: &Value, work: &Path, lexical: bool) -> Result<Value> {
+fn eval_run(ds: &Value, work: &Path, lexical: bool, asked: bool) -> Result<Value> {
     if work.exists() {
         fs::remove_dir_all(work)?;
     }
@@ -654,6 +656,9 @@ fn eval_run(ds: &Value, work: &Path, lexical: bool) -> Result<Value> {
     }
     sh(&home, &repo, &["drain", "--budget-ms", "60000"], "", None)?;
     let mut st = crate::store::Store::open_at(&home, 5000)?;
+    if asked {
+        eprintln!("questions: {}", crate::asked::run(&mut st, 100, true)?);
+    }
     let semantic = !lexical && crate::embed::installed(&home);
     if semantic {
         crate::embed::set_mode(crate::embed::Mode::Local);

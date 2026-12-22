@@ -50,7 +50,8 @@ pub fn tick(st: &mut Store) -> Result<Value> {
             };
         }
     }
+    let asked = crate::asked::run_if_due(st).unwrap_or(Value::Null);
     // what consolidation extracted is reviewed by a stronger model, not by the user
     let review = crate::review::run_if_due(st).unwrap_or(Value::Null);
-    Ok(json!({"entities": ents, "importance_rows": imp, "consolidation": cons, "auto_review": review, "millis": now_ms() - t0}))
+    Ok(json!({"entities": ents, "importance_rows": imp, "consolidation": cons, "auto_review": review, "questions": asked, "millis": now_ms() - t0}))
 }

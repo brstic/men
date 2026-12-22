@@ -405,6 +405,16 @@ CREATE TABLE trial(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NUL
   place TEXT NOT NULL, arm TEXT NOT NULL, items TEXT NOT NULL DEFAULT '[]', tokens INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX trial_sess ON trial(session_id, at_ms);
 ALTER TABLE memories ADD COLUMN penalty REAL NOT NULL DEFAULT 0;
+-- questions a record answers (asked.rs). A record that changes or is forgotten loses them at once.
+-- They have an index of their own, so the ranking of the records themselves does not depend on them.
+CREATE TABLE asked(id INTEGER PRIMARY KEY, ref TEXT NOT NULL UNIQUE, project TEXT, kind TEXT NOT NULL, qs TEXT NOT NULL, src TEXT NOT NULL, created_ms INTEGER NOT NULL);
+CREATE VIRTUAL TABLE fts_ask USING fts5(qs, content='', contentless_delete=1, tokenize="unicode61 remove_diacritics 2");
+CREATE TRIGGER asked_ins AFTER INSERT ON asked WHEN new.qs<>'' BEGIN INSERT INTO fts_ask(rowid, qs) VALUES(new.id, new.qs); END;
+CREATE TRIGGER asked_del AFTER DELETE ON asked BEGIN DELETE FROM fts_ask WHERE rowid=old.id; END;
+CREATE TRIGGER asked_changed AFTER UPDATE OF title, body, rationale, tombstoned ON memories
+  WHEN old.title IS NOT new.title OR old.body IS NOT new.body OR old.rationale IS NOT new.rationale OR new.tombstoned=1
+  BEGIN DELETE FROM asked WHERE ref=old.id; END;
+CREATE TRIGGER asked_deleted AFTER DELETE ON memories BEGIN DELETE FROM asked WHERE ref=old.id; END;
 -- the primary key (worktree_id, path, snap_seq) already serves every lookup by path
 DROP INDEX IF EXISTS fs_path;
 "#,

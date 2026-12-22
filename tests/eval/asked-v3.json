@@ -1,0 +1,933 @@
+{
+  "04e9bc3d35823756b3cc479025d496eaeaf0a4b0a24d121805a97c611da49d9a": [
+    "What boot-stage timeout value in milliseconds is defined?",
+    "What identifier number marks a valid image header?",
+    "Which functions does the bootloader expose to other code?",
+    "Where are the bootloader's public function prototypes declared?",
+    "What numeric value identifies a legitimate firmware image?",
+    "Which header file defines the bootloader's constants?"
+  ],
+  "08ddb05eb603eab4878b49d48de04bf5aa1e8992b77994ecb584ae419f62d19c": [
+    "How fast is firmware signature checking on the microcontroller?",
+    "Which signing algorithm is used for firmware images and why?",
+    "Why was the chosen signature scheme picked for speed on the chip?",
+    "Koliko brzo čip proverava potpis firmvera?",
+    "Koji algoritam za potpisivanje se koristi za firmver i zašto?",
+    "Zašto je izabran brži način potpisivanja za mikrokontroler?"
+  ],
+  "097eceab1e96b593003503014860439dcc565abf3f489ccf8197bedf64e890c4": [
+    "How long before an idle shopper gets logged out of the online store?",
+    "What inactivity limit applies to customer sessions on the website?",
+    "Why does the web store sign out customers after a period of no activity?",
+    "Posle koliko minuta neaktivnosti se kupac odjavljuje iz prodavnice?",
+    "Koji je limit neaktivnosti za sesiju na internet sajtu?",
+    "Zašto se korisnici automatski odjavljuju kada ne rade ništa?"
+  ],
+  "0c862090a300b2a2d0bde4887cf5e779a4d639457379d06f54c3a1e7f8332c31": [
+    "Where does the online store keep user session data?",
+    "Why not store shop sessions as files on the server?",
+    "What lets multiple web servers share customer login state?",
+    "Gde se čuvaju podaci o sesijama u internet prodavnici?",
+    "Zašto sesije nisu u fajlovima na serveru, nego na drugom mestu?",
+    "Kako više servera može da deli prijavu kupca?"
+  ],
+  "0f5b9d83ec1c35335deda7c54ab1957c9988399ac6011ef912b031c44e94d45a": [
+    "How does the shop record a new customer purchase?",
+    "Can a customer cancel an order that is already billed?",
+    "How is the order total computed from line items?",
+    "What error shows up when cancelling an invoiced order?",
+    "Where is an order's status changed to cancelled?",
+    "How is the price of each line multiplied and summed?"
+  ],
+  "1117995c7c3bf73678e363449c9e2cf6d9f58132d32999f4b237e27a9b0c08e1": [
+    "Why does the code keep resetting the safety timer during memory erase?",
+    "How long can erasing one memory sector take?",
+    "What check prevents writing to an unaligned address?",
+    "How does the code read bytes back from internal memory?",
+    "What must happen before the memory controller accepts erase commands?",
+    "Which function copies data out of device memory into a buffer?"
+  ],
+  "1126c42853e3938c7b5bfa8d235d6d1b0705a3412393913eefaab334a1a884d8": [
+    "Where is the test controller bench set up and which adapter channel?",
+    "Which machine runs the ECU test rig?",
+    "What hardware interface is used on the test bench?",
+    "Gde je postavljena test klupa za kontrolnu jedinicu?",
+    "Koji uređaj služi kao test stanica i koji kanal koristi adapter?",
+    "Kojim uređajem se povezuje test klupa sa računarom?"
+  ],
+  "1338c6da5abea376decc7804040014c45a36e1317d37f3bd6ec1d2ce6de8632c": [
+    "How are payloads longer than seven bytes split across messages?",
+    "When does the receiver send a continue-to-send reply to the sender?",
+    "What wait limit applies to peer responses on the transport layer?",
+    "How are short messages sent in one packet?",
+    "Which side sends the acknowledgement that allows more data?",
+    "What wait time is used before giving up on a missing reply?"
+  ],
+  "13aba4a6491dc152cccb55a60600260345149e98459a3d368f0acaf03ebf0b98": [
+    "What are the steps to ship a new version to customers?",
+    "Where does signing of the release image happen and who holds the key?",
+    "How do I bundle the final package together with its listing file?",
+    "Where is the finished release package made available for download?",
+    "Which build commands must run before making a release?",
+    "What happens to the private signing key during the release process?"
+  ],
+  "14c6b9ee803fb49b4981a646820cf8f6f3d858c8fa341d035f64b50c11d4d3a4": [
+    "Which test checks the 32-bit checksum against a reference value?",
+    "How is the 32-bit checksum routine verified on a computer?",
+    "Is there a unit test for the integrity code calculation?",
+    "Why compare the checksum output with a known expected result?",
+    "Where are the checksum tests located in the firmware folder?",
+    "Which test confirms the checksum function returns the correct value?"
+  ],
+  "15483143057003422ec0eb619073e83c4ddcb05444d8db2c5a8e2dd35a2683c4": [
+    "Does a logging experiment send messages to a system daemon?",
+    "Which branch tests forwarding logs to the Linux logging service?",
+    "Is the logger in another branch sending output to the OS?",
+    "Da li neka grana šalje zapise sistemskom servisu?",
+    "Gde se na drugoj grani proba slanje logova na Linux?",
+    "Da li logger na drugoj grani šalje poruke operativnom sistemu?"
+  ],
+  "1755c01372576cd1d2cb2678afd62b3262958497518f8ac1226f0dee679b9b03": [
+    "Why does the payment callback reject valid requests with signature errors?",
+    "Which body must the signature be computed over for incoming payment notices?",
+    "What breaks signature checks on payment notifications?",
+    "Zašto servis za plaćanje odbija ispravne zahteve zbog potpisa?",
+    "Nad kojim sadržajem treba računati potpis kod obaveštenja o plaćanju?",
+    "Šta izaziva grešku provere potpisa pri primanju uplata?"
+  ],
+  "1a1ea7e338770c9ac21db5cf3a0b9517ba86aa2aac6e28d30ff037ea8d1b0d0d": [
+    "Where does the shopping cart keep items between page reloads?",
+    "How is the total price of the basket calculated?",
+    "Does the cart still remember items after the browser is closed?",
+    "Which file manages adding and removing products from the basket?",
+    "What unit are cart prices stored in?",
+    "What happens to the saved list when an item is removed?"
+  ],
+  "1b52aeeefd1dd8086d8915767aae85da2d0a65cc94304cc9b140dfbd7960a5e6": [
+    "Which script bundles firmware into a downloadable archive?",
+    "How is a checksum of the firmware recorded?",
+    "Where is the release zip with firmware and info created?",
+    "What files end up inside the packaged update?",
+    "How is the size of a firmware image reported?",
+    "Which code writes the details file for a release?"
+  ],
+  "1e28dc6134b2a8e7f676c5eb1cd43d47dfea9561e0f83ec2d3720c0536a4082e": [
+    "Where is a new purchase recorded in the legacy shop code?",
+    "Which service writes order events to the event store?",
+    "How is an order created for a user with a list of products?",
+    "Which function saves a new order as an event?",
+    "Where does the old checkout store its order creation event?",
+    "What code runs when a customer places an order in the legacy system?"
+  ],
+  "2006b0c42cd0e07147d78a67e6b79f3f354d60f60b975ae4df1ace56ac432f9e": [
+    "How do I turn a euro amount into dinars?",
+    "How is a money amount printed with its currency name?",
+    "What happens to the cents when money changes currency?",
+    "Kako da iznos u evrima pretvorim u dinare?",
+    "Kako se novac ispisuje sa dve decimale i oznakom?",
+    "Šta se dešava sa centima pri promeni valute?"
+  ],
+  "22eff49288169591fc97306f22474778f99605ea81ca86e411834fd2831c604c": [
+    "Which checksum verifies the entire firmware image?",
+    "Why reuse the same checksum algorithm as the bootloader?",
+    "How can I confirm firmware was not damaged in transfer?",
+    "Kojom kontrolnom sumom se proverava ceo firmver?",
+    "Zašto se za firmver koristi isti algoritam kao u bootloaderu?",
+    "Kako se potvrđuje da firmver nije oštećen pri prenosu?"
+  ],
+  "2443693fae548c54c822d3b1df8f80a265bef9afd3230fca3af7d1569a8ddf37": [
+    "Who supplies the circuit boards and how long do they take?",
+    "What is the turnaround for printed board production?",
+    "Which board fab do I contact and what's their lead time?",
+    "Ko izrađuje štampane ploče i koliki je rok?",
+    "Koliko dana traje izrada ploča kod dobavljača?",
+    "Kome da se obratim za kontakt u vezi sa pločama?"
+  ],
+  "24885e21019b59ff1121f8ca95b72c14a0a0fdb6c5749cdfbb2c5dd29659915a": [
+    "Which message IDs are allowed through the vehicle network receive filter?",
+    "Why does the code drop frames from other devices on the network?",
+    "How is the vehicle bus speed configured in the code?",
+    "What happens to incoming frames whose ID is not tester or engine control unit?",
+    "Where is the function that sets the bus baud rate?",
+    "Which identifiers are treated as valid diagnostic traffic?"
+  ],
+  "250e576f8e505fbc23172aba9da01e6dd342e152e295fbf2831a9aa430fe2045": [
+    "What technologies make up the online store front end and back end?",
+    "When does an order turn into an invoice for the buyer?",
+    "How does the system know a customer's payment went through?",
+    "How are software activation keys delivered after a purchase?",
+    "Is one activation key issued per order or per item line?",
+    "Which language is the storefront written in?"
+  ],
+  "2ec6a31d5c6a19492322947386336919176211eb4bbd70b166ecc696a704e056": [
+    "Why does the cart total show NaN when nothing is added?",
+    "What makes the basket sum return not-a-number for empty carts?",
+    "Why does an empty shopping basket break the total price?",
+    "Zašto ukupna cena u praznoj korpi prikazuje NaN?",
+    "Šta uzrokuje grešku u zbiru kada je korpa prazna?",
+    "Zašto je zbir prazne korpe neispravan broj?"
+  ],
+  "2f5ae7a1c199b1fe3eecba06499865d490719bbfc7d08881f08b06f1843e8d2e": [
+    "Can I alter the boot magic number constant?",
+    "Why must the bootloader marker value stay unchanged?",
+    "Which older devices depend on the boot signature?",
+    "Smem li menjati magični broj za pokretanje uređaja?",
+    "Zašto se oznaka za pokretanje ne menja u novim verzijama?",
+    "Da li stari uređaji na terenu zavise od te vrednosti?"
+  ],
+  "32a60352b7ddd9ad59ec856c1ff01a1e6761965e28379dbc87c3e1824580d9c4": [
+    "Which text editor setup does the user prefer?",
+    "Koji editor koristi korisnik za programiranje?",
+    "What IDE do they use for C++ projects sometimes?",
+    "Koji alat koristi za pisanje C++ koda?",
+    "Da li korisnik koristi Vim ili neki drugi editor?",
+    "Koje razvojno okruženje preferira za C++?"
+  ],
+  "340f761aefd022323b766f60900eff9b529581d95a53a0262cedf441ae061ca7": [
+    "Why does diagnostic security access keep returning invalid key errors?",
+    "What byte order mismatch causes the unlock to fail?",
+    "Why is the seed-to-key conversion giving wrong results?",
+    "Zašto otključavanje dijagnostike vraća grešku nevažećeg ključa?",
+    "Kakav redosled bajtova uzrokuje neuspeh otključavanja?",
+    "Zašto računanje odgovora na izazov daje pogrešan rezultat?"
+  ],
+  "372f1740076c202d8cd0cc9ca76ce706a8469c017245557a082f5a07863218f6": [
+    "Is there an experimental send routine that never gives up?",
+    "Which version of the uploader retries endlessly until success?",
+    "Does the experimental sender wait between send attempts?",
+    "Is this experimental uploader kept on the main branch?",
+    "What timeout does the experimental sender use per attempt?",
+    "Where is the test version of the sender that loops forever?"
+  ],
+  "37b587e096b3f9994776eef7e17e392a18cfd6ba13d024432c5a4c0981f1bb49": [
+    "Which tests check erase success and rejection of misaligned writes?",
+    "What unit tests cover the storage driver's erase and write calls?",
+    "Does a test verify that writes to bad addresses fail?",
+    "Where are the memory driver tests located?",
+    "How can I test that an unaligned write returns an error?",
+    "What do the storage driver tests check for return codes?"
+  ],
+  "3c8f8ca6f6204a881eec7efc173ce3fcd2aff47e9508dd9bdc1a599dee6fb71b": [
+    "Where is the public declaration for the 32-bit checksum function?",
+    "Which header do other modules include to call the checksum?",
+    "What header exposes the integrity calculation to callers?",
+    "How do I make the 32-bit checksum function visible to my code?",
+    "Is there a header declaring the checksum function's signature?",
+    "Which file tells other modules the checksum function's parameters?"
+  ],
+  "3d6be05ed6963f2ae8bfe1582c097ab97f6167af7aafc6205c0961b03ce7509e": [
+    "How do I back up the engine computer's memory to a file?",
+    "Which code reads the full contents of the controller for saving?",
+    "How much data is read when making a memory backup?",
+    "What happens during a memory dump when I stop it early?",
+    "Where is the code that saves a copy of the device's memory?"
+  ],
+  "41bc3d558e924c6c95828c617516f290b5cab731c4f056c414a1c308a52b0cf8": [
+    "How many times does the command line tool retry a failed transfer?",
+    "What serial speed does the command line tool use?",
+    "How long before an upload or download gives up?",
+    "What packet size applies over USB versus CAN?",
+    "Where are shared command line settings kept?",
+    "What timeouts apply to transfers in the tool?"
+  ],
+  "4646bc0783b39f8db765f0072eaa7a4f783e45299d0df843ad3193e1b5178403": [
+    "Which class handles writing a new image into the controller?",
+    "What public methods does the programming session object offer?",
+    "How do I construct the upload session from a communication link?",
+    "Where is the interface for the device programming session declared?",
+    "Which function checks the device after an upload finishes?"
+  ],
+  "46e315d9c31279320df156c5df208f0d28ea09f15b0420243382996fe6adeede": [
+    "Which two public calls control the safety timer?",
+    "Where are the function prototypes for the reboot timer declared?",
+    "What functions can other modules call to start or refresh the timer?",
+    "Is there a header file declaring the hang-guard timer interface?",
+    "What interface does other code use to set up the countdown timer?",
+    "Which calls must a module make to keep the device from rebooting?"
+  ],
+  "473ef1c147415cc37575d3cab5d9554ccdf4b4be78601675bf8c2bcfccfb3b30": [
+    "How does the uploader pull a large image back off the device in pieces?",
+    "What happens if a single read from the board fails midway?",
+    "How many attempts does a failed chunk read get before giving up?",
+    "Which code collects received bytes until the expected total length is reached?",
+    "Why might reading device memory still succeed after one error?",
+    "Where is the code that reads device memory back with a timeout setting?"
+  ],
+  "48090322621e67562690ea3388ddecaf59640f335ae296634ecddc876f4d80c9": [
+    "What happens when I cancel an upload to the device midway?",
+    "Does aborting a write reset the device afterwards?",
+    "Which code switches the controller into programming mode first?",
+    "How is the new software actually sent into the controller?",
+    "Where does the code check that written data is intact?"
+  ],
+  "481be083660f213b4973087dd5d21bceef8cf4cb68545f376ad888160c1bb2c1": [
+    "Does the shopping basket show prices including sales tax?",
+    "Why do cart totals include VAT instead of net amounts?",
+    "What price figure must customers see in the basket?",
+    "Da li korpa prikazuje cene sa porezom na dodatu vrednost?",
+    "Zašto su iznosi u korpi uključujući porez, a ne neto?",
+    "Koja cena mora da se vidi kupcu pre plaćanja?"
+  ],
+  "4a22f11b91d4bdc54ac5dc83a689c627ed2da9e82a7df05c6cbe10d276c69e9e": [
+    "What steps do I follow to publish a new firmware version?",
+    "How do I tag and sign a firmware release before uploading?",
+    "Which commands run when shipping firmware to the update site?",
+    "Koje korake treba da pratim da objavim novu verziju firmvera?",
+    "Kako se označava i potpisuje izdanje firmvera pre slanja?",
+    "Šta treba uraditi da se firmver pošalje na sajt za ažuriranja?"
+  ],
+  "4b809424f2e07be6f220226a83e3febf8ea5e253501a982d57ba3a509d5894e4": [
+    "How many failed logins before an account gets locked?",
+    "How long is a customer account locked after wrong passwords?",
+    "What protects accounts against automated password guessing?",
+    "Koliko puta smem da pogrešim prijavu pre zaključavanja?",
+    "Koliko dugo je nalog zaključan posle neuspelih pokušaja?",
+    "Kako se štite nalozi od automatskog pogađanja šifre?"
+  ],
+  "4ba0b1f5d11d8dba916c50c61ae1c31b432f830fc83ecd5ae7f074f62994ca06": [
+    "How does firmware send bytes to the computer over USB serial?",
+    "Where does the application read incoming USB serial data?",
+    "Which code handles bytes arriving from the USB interrupt?",
+    "What function pulls received bytes out of the receive queue?",
+    "Which USB vendor and product identifiers does the serial interface use?",
+    "Why are incoming USB bytes buffered before the app reads them?"
+  ],
+  "4fd1c994eca1834e17e1e0e3b7e759c8c6320d1720dcd0b595e666b8f13f3fff": [
+    "How does the checkout verify a card number is plausibly valid?",
+    "Which check uses a checksum digit algorithm on card numbers?",
+    "Where is the code that sends payment for an order to the server?",
+    "What does the payment call return to its caller?",
+    "Does the form send the raw card number to the server?",
+    "What happens if a typed card number fails the check?"
+  ],
+  "525eb45b32fbf96b6c56ccf798d74ae1f3ff1df7bf64b4daf58d5b5d8fa92e87": [
+    "Why does the license email arrive twice to customers?",
+    "What causes duplicate messages after a payment notification is resent?",
+    "How do I stop a callback from being processed twice?",
+    "Zašto kupac dobija dve iste poruke sa licencom?",
+    "Šta uzrokuje dupliranje poruka kada se obaveštenje ponovo pošalje?",
+    "Kako sprečiti da se isti događaj obradi dva puta?"
+  ],
+  "5868ca10b77b32406c9b7b71050b7600ce5ee9cc4237e44d9fe0fdb352c16c1b": [
+    "How big can the firmware image be at most?",
+    "Why is there a size limit on the firmware binary?",
+    "What happens if new firmware exceeds the available flash space?",
+    "Koliko veliki sme biti fajl firmvera?",
+    "Zašto firmver ne sme da pređe određenu veličinu?",
+    "Šta ako nova verzija firmvera ne stane u fleš memoriju?"
+  ],
+  "597950e0ed3d4976de652f945b9298bd4cef274cf7ad08edba4ad988b68c10b8": [
+    "What baud rate should the serial connection use?",
+    "Which speed do cheap USB serial adapters handle reliably?",
+    "What data bit and parity settings does the serial port use?",
+    "Kojom brzinom se otvara serijska veza?",
+    "Koja je najveća brzina koju jeftini adapteri pouzdano podnose?",
+    "Koje postavke za bite i paritet koristi serijski port?"
+  ],
+  "5b0794730f5135dc292818ab5ce807258fe2b551e9702f6bf9e49d809411e3a4": [
+    "How many upload attempts happen before giving up?",
+    "What wait pattern is used between upload retries?",
+    "Why does the upload wait longer after each failure?",
+    "Koliko puta se pokušava otpremanje ako ne uspe?",
+    "Kako se razmak između pokušaja otpremanja povećava?",
+    "Zašto se slanje fajla ponovo pokušava posle čekanja?"
+  ],
+  "5c5fe4131d1bd76ff0f7cafac136eac35e6e8dac1847706c5d2c3dfae255f1ca": [
+    "What hosting plan runs the live online store?",
+    "Which cloud provider and server size host the production shop?",
+    "Where is the live store hosted?",
+    "Na kom hosting paketu radi živa prodavnica?",
+    "Koji provajder i koja veličina servera drže produkciju prodavnice?",
+    "Gde je postavljena glavna verzija internet prodavnice?"
+  ],
+  "5da5e543a68911c4f46b306980ca9a7ed61823430fa78339da836501670e06aa": [
+    "How does the client get a fresh access token before it expires?",
+    "Which class wraps the fetch calls and attaches the authorization header?",
+    "How early before expiry does the client renew its token?",
+    "Where is the token stored and renewed in the frontend HTTP layer?",
+    "What happens to a request if its token has already expired?",
+    "Why does every API call automatically get a valid bearer token?"
+  ],
+  "633056b31673f0ac6b6af6f64c8d840fb7e631053c7a9c86774954b0960ce9a4": [
+    "How does the bootloader decide whether a downloaded image is valid?",
+    "What checks run on the image header before starting the program?",
+    "What happens if the length in the header does not match the data?",
+    "How does control get handed over from the bootloader to the application?",
+    "Where is the code that jumps into the main program?",
+    "What integrity check is performed over the image payload?"
+  ],
+  "6440dea987cd73024eeaa1175c53cd23e1a1b4fcf53590dedae910e5815e1ae6": [
+    "Which file fakes the device's memory chip for computer-side tests?",
+    "How do unit tests pretend to wipe storage without real hardware?",
+    "What stands in for the real memory device during host testing?",
+    "Where is the simulated storage used by tests kept?",
+    "Why do tests simulate memory writes instead of using the board?",
+    "What happens to the fake memory when a block is erased?"
+  ],
+  "699048eb1154164344ea3a62b05b4193611c2c342bbb7447144673b7823b3d15": [
+    "Which test checks that invoiced orders cannot be cancelled?",
+    "Is there a test that item totals add up correctly?",
+    "Where are order cancellation rules tested?",
+    "What test covers the price times quantity math?",
+    "Which test expects an error when cancelling after billing?",
+    "Are order total calculations covered by automated tests?"
+  ],
+  "69c9073ec773fa58101b6253634ef666a515f48c6809a5637306a1d3175b639d": [
+    "What is the folder layout of this whole repository?",
+    "Which directory holds the device software and which holds tools?",
+    "Where would I find the online store code in this project?",
+    "What are the main parts that make up this project overall?",
+    "Which folder contains the command-line utilities?"
+  ],
+  "6d1eb3f8734ff6aa2e84075d4423e7938aadb90b5ca60ef6b29dfde3c179e080": [
+    "When does the API client renew its access token?",
+    "Why refresh a token before it actually expires?",
+    "How early before expiry does the client refresh tokens?",
+    "Kada klijent obnavlja token za pristup serveru?",
+    "Zašto se token osvežava pre nego što istekne?",
+    "Koliko unapred se radi osvežavanje tokena?"
+  ],
+  "6f583dd4a523856946b59c9c8ab8744c5e89e48adbf2637612633556daa6fed9": [
+    "How long is a software activation key valid before it expires?",
+    "Why use a signed token instead of a plain random identifier for licenses?",
+    "Can a license be checked without contacting the server?",
+    "Koliko dugo važi aktivacioni ključ softvera?",
+    "Zašto licenca nije obični nasumični identifikator, nego potpisan zapis?",
+    "Da li se licenca može proveriti bez veze sa serverom?"
+  ],
+  "70eac13161a217cb9cb52dc8c96f57ce7aeef994e02936cb4b94adcc473dec78": [
+    "Which code starts a firmware download to the controller over diagnostics?",
+    "How are data blocks sent during the firmware transfer?",
+    "What code retries a block upload when it fails?",
+    "How is the download closed after all blocks are sent?",
+    "Where is the pending response code during transfer handled?",
+    "Which file manages the data transfer stage of flashing?"
+  ],
+  "719df143f345808e5659fefebc70bb67d243c3067fc978c5911c41a59c2fa3b0": [
+    "What happens when the communication port is already in use?",
+    "Where is the code that opens the cable link to the device?",
+    "Which error appears if another program occupies the port?",
+    "How are data bits and parity set for the port connection?",
+    "Where do bytes actually get sent out over the cable?"
+  ],
+  "72f5e33fbdb89ad378a5652c57c653b117b439d71e414517ffa36ce159c64550": [
+    "Where does the shopping cart data live in the browser?",
+    "Do guests need an account to keep items in the cart?",
+    "Is the cart saved on the server or in the browser?",
+    "Gde se čuva korpa dok kupac pregleda sajt?",
+    "Zašto gost može da kupi bez pravljenja naloga?",
+    "Da li korpa ide na server ili ostaje u pregledaču?"
+  ],
+  "784e52a4b09c196fbfc8044f9b9f4d1e68fa7e35acaf2408c682481d85455e84": [
+    "Which checksum protects single CAN messages?",
+    "Why use a 16-bit checksum for each CAN frame?",
+    "How is one CAN message checked for errors?",
+    "Koja kontrolna suma se koristi za pojedinačne CAN poruke?",
+    "Zašto se za svaku CAN poruku bira kraća provera greške?",
+    "Kako se proverava ispravnost jedne CAN poruke?"
+  ],
+  "7958625cfd7466371ec026c4106b316f260c17ff9ed03ba679c30dcb3ecc899c": [
+    "Where is the saved-for-later list stored, on the server or browser?",
+    "How does the site save a product to buy later?",
+    "Which code sends the request to drop a saved-for-later product?",
+    "What HTTP method is used to remove a saved-for-later entry?",
+    "Does the saved-for-later feature talk to the backend server?",
+    "How can a user drop a product from their saved list?"
+  ],
+  "7ad985be56cd7f27c23bd7283b9940080ef0ab834e137a743fe0e060e330c6b2": [
+    "What steps does the reflashing handshake follow from start to finish?",
+    "How does the tester begin a programming session before writing new code?",
+    "What reply does the control unit send while it is busy erasing?",
+    "How is the written image verified after all data blocks arrive?",
+    "Which bus speed do the diagnostic messages travel at?",
+    "How does the USB adapter pass messages through to the computer?"
+  ],
+  "7d7207b5b7e0e056bb92506c41e91847b55af47c299f503ae689c32cf0a7b8f8": [
+    "Why did we drop DMA for receiving USB serial data?",
+    "Zašto se USB CDC prijem vraća na prekide umesto DMA?",
+    "What goes wrong with USB data above 2 Mbaud?",
+    "Zašto gubimo bajtove pri velikim brzinama na USB-u?",
+    "Koja je maksimalna brzina bez gubitka podataka na USB CDC?",
+    "Šta se desi kad koristimo DMA za USB prijem pri visokom baud-u?"
+  ],
+  "7de7c058cdd07e0af58539a0349bb91e7165514ae70681186fb5a983fbb98fb5": [
+    "Does the flashing routine refuse images that fail the signature check?",
+    "Is the number of send retries fixed or configurable?",
+    "How long does the uploader wait between send attempts?",
+    "Where is the code that pushes device software to the board over USB?",
+    "Does the sending routine split the image into smaller pieces?",
+    "What happens if the device keeps rejecting one piece of data?"
+  ],
+  "80c9bf1d4daf686b7c2fad4dbd687a7b29c2511a6fe1ce95323283d7f7901942": [
+    "What hardware is the user's computer?",
+    "Koji računar koristi korisnik?",
+    "Where should large files be stored on this machine?",
+    "Gde da smestim velike fajlove na mom računaru?",
+    "How much memory does the user's laptop have?",
+    "Koliko RAM-a ima laptop korisnika?"
+  ],
+  "86ddbbb5aed03a68d9e7ecb32b63dd8f2e3347d9fd11a99c77cc7965f402ae6a": [
+    "Which compiler builds the microcontroller code in this project?",
+    "What optimization and warning flags apply to the embedded build?",
+    "How do I run the unit tests for the firmware?",
+    "Which object files get linked into the final firmware binary?",
+    "What target processor architecture does the build aim for?",
+    "Where is the linker script for the chip's memory layout specified?"
+  ],
+  "87647e6092c699daefeecc77acccee5521c0d05ddc3d78185164bdef2d4a5f13": [
+    "What bus speed do all control units use?",
+    "Why not run the CAN network faster?",
+    "What sets the pace of CAN communication across the system?",
+    "Kolika je brzina CAN mreže za sve kontrolere?",
+    "Zašto ne idemo brže od najsporijeg uređaja u mreži?",
+    "Šta određuje tempo CAN komunikacije u celom sistemu?"
+  ],
+  "88286882c309994e8d8be9071e0b091ea02321120868b2b6043e35aad03a2542": [
+    "Where are the Serbian wording of shop messages kept?",
+    "Which file has the Serbian label for the device software download?",
+    "What does a Serbian-speaking customer see when the basket is empty?",
+    "Gde se čuvaju srpski tekstovi za poruke u prodavnici?",
+    "Koji fajl ima srpski natpis za dugme za preuzimanje softvera?",
+    "Šta kupac vidi na srpskom kada u kolicima nema ničega?"
+  ],
+  "891c8120b1fe66238f6f372e63941e955f49d0d705ae078758008b0ea363c3c7": [
+    "Which tests check that cancelling a write resets the device?",
+    "Where are the unit tests for the programming session?",
+    "What behavior does the verification test expect from the code?",
+    "How can I confirm that aborting triggers a device reset?",
+    "Which test covers the integrity comparison after writing?"
+  ],
+  "8d805e998f39ba105505dec09e88e1785038fd2af342d1652fed28b80184e4d9": [
+    "Who receives the monthly invoice export for accounting?",
+    "Which person gets the billing records each month?",
+    "How often do accountants receive the invoice data?",
+    "Ko dobija izvoz računa za knjigovodstvo svakog meseca?",
+    "Ko u firmi dobija spisak računa svakog meseca?",
+    "Koliko često knjigovođa dobija podatke o fakturama?"
+  ],
+  "8e03775aeffddc037873b3709a183a86966ad18fc1fdc2cf3f2eceee3db087b9": [
+    "Where is a customer's wish list kept?",
+    "Why does the wish list follow the user across devices?",
+    "Does a wish list stay available on another phone?",
+    "Gde se čuvaju želje kupca za kasniju kupovinu?",
+    "Da li lista želja ostaje dostupna na drugom telefonu?",
+    "Zašto lista želja prati kupca između uređaja?"
+  ],
+  "9198da825dfb487c88b55be496be5cc380b76d53d24cc9763299558317361e02": [
+    "Which class blocks login attempts after repeated wrong passwords per email?",
+    "How does the shop lock out an account after failed sign-ins?",
+    "Where is the code that counts failed sign-in tries?",
+    "How long does a login lockout last in the shop?",
+    "What happens after several wrong sign-in tries in a row?",
+    "Which file limits password guessing attacks on the web store?"
+  ],
+  "92ca134a990a0f46910a8cd73210c0a73630c7f148b00ca73a17737b3f9f5a97": [
+    "Is there a test showing the shopping cart goes back to empty?",
+    "Which unit test checks adding and removing products from the basket?",
+    "What does the cart total equal after an item is added and removed?",
+    "Where are the automated checks for the shopping basket?",
+    "Does the cart test verify the price calculation after removal?",
+    "How do I confirm removing the only item empties the basket?"
+  ],
+  "933e084b9fed35b721d81c91e4dde3f3935f95eb327a098a6ddd93059037dc34": [
+    "Are failed card payments retried automatically?",
+    "Why not retry charging a customer's card on failure?",
+    "Who decides whether a payment gets another attempt?",
+    "Da li se neuspelo plaćanje karticom automatski ponavlja?",
+    "Zašto sistem ne pokušava ponovo naplatu bez pitanja?",
+    "Ko odlučuje hoće li plaćanje dobiti još jedan pokušaj?"
+  ],
+  "93bb4381541f32a44705ae0ebc6b119e8349057e6da5fc0d3a573de603907e95": [
+    "Why does firmware upload crash partway through at about 87 percent?",
+    "What resets the controller during long memory erase operations?",
+    "How was the mid-upload reboot during erasing fixed?",
+    "Zašto se upis firmvera prekida oko 87 odsto?",
+    "Šta resetuje uređaj tokom dugog brisanja memorije?",
+    "Kako je rešeno ponovno pokretanje uređaja tokom brisanja?"
+  ],
+  "979575beb43833f7d11ac52367e7539fa7f545790f8222bedf36e65509035fe1": [
+    "Which tests check that firmware signing adds a signature?",
+    "Are signed firmware images verified correctly afterwards?",
+    "Where are the firmware signing tests located?",
+    "Does a signature round trip successfully in tests?",
+    "What tests exercise the signing helper functions?",
+    "How can I confirm a signed image can be checked again?"
+  ],
+  "98182357ddc106984697346751de2296020d6d7956b6af3e17eb137ed776a137": [
+    "Which function checks a user's email and credentials with the server?",
+    "How does the web app sign a user in and report success?",
+    "What happens when the login session can no longer be extended?",
+    "Where is the code that ends a user's session on the website?",
+    "What does sign-in return when the credentials are wrong?",
+    "Why does the app ask the user to sign in again?"
+  ],
+  "99cc0078d47c3cde6eb6a241bf9a310aa2c6dcaca6ec8c3471ae840c57a79eaa": [
+    "Why didn't we compress firmware with LZ4 before uploading?",
+    "Zašto ne kompresujemo firmver pre upload-a na bootloader?",
+    "Why does the bootloader fail when firmware is compressed?",
+    "Da li bootloader ima dovoljno memorije za dekompresiju?",
+    "Šta se desi ako firmver pošaljemo kompresovan?",
+    "Zašto je LZ4 kompresija odbačena za firmver?"
+  ],
+  "a1d764cc58fc7a6e4b23d1c274eabc648fa93bf2af5fef744994bb800fc987fc": [
+    "How is the desktop library compiled, and which source files go in?",
+    "Which build settings define the core library target?",
+    "How do I build the test program for the core code?",
+    "What minimum version of the build system is required?",
+    "Where do I change which files are included in the build?"
+  ],
+  "a293bfa3ce5f62f7c2da379baf8827ac7a2f6ea47307f213a90378d272d13a02": [
+    "Can we upload firmware to several devices at once over one CAN adapter?",
+    "Zašto ne možemo paralelno da šaljemo na više uređaja preko jednog adaptera?",
+    "Why do we flash only one device at a time on the bus?",
+    "Šta se dešava kad više uređaja šalje istovremeno na CAN magistrali?",
+    "Da li je paralelni upload na više uređaja uspeo?",
+    "Koliko uređaja možemo istovremeno da ažuriramo preko jednog adaptera?"
+  ],
+  "a41a2148eb545fce7b06a04206ab59b70069cc44dbdb1b21d72e9d168b85fe85": [
+    "What chunk size should firmware be sent in over USB versus the bus?",
+    "Why can USB send bigger packets than the vehicle network?",
+    "How many bytes per packet when flashing through the USB port?",
+    "Kojom veličinom paketa se šalje firmver preko USB-a?",
+    "Zašto preko USB-a može veći paket nego preko mreže u vozilu?",
+    "Koliko bajtova ide u jednom delu kada se šalje kroz mrežu u vozilu?"
+  ],
+  "a4d4526a0fccb924c6c0a71cd68209957a312723555ca59cce423e43481034bf": [
+    "Where should the code signing secret be stored?",
+    "Can the signing key be committed to version control?",
+    "How does the build get the key it uses for signing?",
+    "Smem li ključ za potpisivanje staviti u git?",
+    "Gde se čuva tajni ključ za potpisivanje firmvera?",
+    "Odakle build proces uzima ključ za potpisivanje?"
+  ],
+  "a5090e13b6519c69064ba02b18aa336126d8814674963605356c82c194856d45": [
+    "How many bytes make up one write unit in the memory?",
+    "What is the size of a programming page?",
+    "Which operations does the memory driver's public interface offer?",
+    "Where are the function declarations for erase and write declared?",
+    "What block granularity must data be written in?",
+    "How large is each chunk the memory writer handles at once?"
+  ],
+  "a98e491a0feabc9908e06da7f839a17100f15ed7d93ffde58b2276d661d9ffec": [
+    "How does the code attach a tamper-check tag to a device image?",
+    "What checks whether an image was really signed by the trusted party?",
+    "What happens if the signature tail is the wrong size?",
+    "Where is the code that appends the cryptographic stamp to the image?",
+    "Why is the signature length fixed at 64 bytes?",
+    "Can an image with a bad or missing stamp pass the check?"
+  ],
+  "a9a6ef8cefcc9dc2986c0e5c005b2bf38f3f39dac918fb55e572dbef4108b4fa": [
+    "How is a new bill created for a paid order?",
+    "What number format do new bills get each year?",
+    "How is tax added to the order amount?",
+    "How do I mark a bill as cancelled without deleting it?",
+    "Where is the sales tax multiplier applied to totals?",
+    "How is the next invoice sequence counted each year?"
+  ],
+  "aee7d7fe0ed60be528c37511063f66cbf50eba0752be74c3291582faa5556d35": [
+    "What CAN bus speed does the experimental branch try?",
+    "Is a faster bus being tested with newer control units?",
+    "Why does another branch change the bus speed?",
+    "Koja brzina magistrale se proba na drugoj grani?",
+    "Da li se testira brža komunikacija sa novijim kontrolerima?",
+    "Zašto druga grana menja brzinu CAN sabirnice?"
+  ],
+  "b044d395fcffcc45754053cb83ff3005f0ab176580e61e601bb071bef5e9da34": [
+    "What language does the shop show to visitors by default?",
+    "Which language should the storefront use when nothing is chosen?",
+    "Why is this the main language of the store?",
+    "Koji jezik se prikazuje kupcima kada prvi put uđu na sajt?",
+    "Koji jezik sajt koristi kao osnovni za većinu kupaca?",
+    "Zašto je glavni jezik prodavnice baš taj jezik?"
+  ],
+  "b0d7d1e8a3cecc16ca28fa3d1808bb8c144850d3b65aca80427b4f50f165381a": [
+    "Which code implements the queue for incoming USB data bytes?",
+    "What happens when the receive buffer is full and a byte arrives?",
+    "How does the reader take the next byte out of the queue?",
+    "Is this queue safe between interrupt and main code without locks?",
+    "Where is the circular queue push and pop logic?",
+    "What error comes back when reading from an empty queue?"
+  ],
+  "b376a4d707678ad668af69b72c2896e6db817dcd42693c84d644f46284c493ff": [
+    "How does the app charge a customer's card?",
+    "How is money returned to a buyer after payment?",
+    "How does the code confirm a payment notice is genuine?",
+    "What happens if an incoming callback fails its check?",
+    "Which code talks to the external payment provider?",
+    "How is a refund requested for a charged order?"
+  ],
+  "b39c1beae5c81de9a9a0bf2ddd1f9d3112c3dcf69e26cb7a075710a7fc4b7090": [
+    "How are invoice numbers formatted each year?",
+    "Do invoice numbers restart every year?",
+    "Why must invoice numbering have no gaps?",
+    "Kako izgledaju brojevi faktura?",
+    "Da li numeracija računa kreće ispočetka svake godine?",
+    "Zašto računovođa traži brojeve bez praznina?"
+  ],
+  "b40292d5ec92feb5eab69a403ea8f0c7d41ff4a67274abd21c56962773658abe": [
+    "Why didn't we choose PayPal as a payment option?",
+    "Koliko košta PayPal provizija za naplatu?",
+    "Why was the payment processor fee considered too high?",
+    "Zašto smo odbili PayPal za plaćanje?",
+    "Koja je provizija PayPal-a i da li je prihvatljiva?",
+    "Da li smo probali PayPal kao drugi način plaćanja?"
+  ],
+  "b43813db6807d08b48d4e94561fd53550b77ddaa240f3fb56146655258aa5292": [
+    "Why does the hex file parser reject Windows-style line endings?",
+    "What makes the hex loader fail on files saved with CRLF?",
+    "Why does checksum break on certain text files?",
+    "Zašto parser heksadecimalnih fajlova odbija fajlove sa Windows završecima redova?",
+    "Šta uzrokuje grešku pri učitavanju fajla sa dodatnim znakom na kraju reda?",
+    "Zašto kontrolna suma ne prolazi na nekim tekstualnim fajlovima?"
+  ],
+  "b53a1b06b8d9eeb0e61c4dc27465d423fb7d79cab7319b3c8d8a33d2c211c159": [
+    "Which function computes the 16-bit checksum for CAN messages?",
+    "What checksum routine runs on each CAN frame?",
+    "Where is the two-byte integrity calculation implemented?",
+    "How do I compute a checksum over a short CAN payload?",
+    "Which file holds the 16-bit checksum logic?",
+    "What steps does the code take to fold each byte into the checksum?"
+  ],
+  "b67b951e8629d5ed696e96e9f7b60a1851ba6024a6f2ee1776acc73f092a99de": [
+    "Can the watchdog be refreshed inside an interrupt routine?",
+    "Why shouldn't the watchdog timer be reset from an ISR?",
+    "What goes wrong if interrupts keep feeding the watchdog?",
+    "Smemo li tajmer čuvar resetovati iz prekidne rutine?",
+    "Zašto se watchdog ne sme osvežavati u prekidu?",
+    "Šta se desi ako prekid stalno resetuje čuvara sistema?"
+  ],
+  "b7663cd7934ba19a431bebc7bdcf60fe25ec8f028386304e4a811dd31a6ebbe0": [
+    "Can a customer cancel an order after billing?",
+    "Until when can an order still be cancelled?",
+    "Why isn't cancelling an order after billing automatic?",
+    "Može li kupac da otkaže porudžbinu posle računa?",
+    "Do kada se porudžbina još može poništiti?",
+    "Zašto poništavanje posle računa nije automatsko?"
+  ],
+  "b9a44919398420f2a89a90aa9a43d690dfb003eeab3bce3222f4c03f6e1d9a09": [
+    "How does the page display the list of available device software files?",
+    "Which function asks the server for a product's entitlement code?",
+    "What information appears next to each file name in the list?",
+    "Where is the code that fills the device software page with entries?",
+    "What value comes back after asking for a product's entitlement code?",
+    "Could the device software page show each file's version number?"
+  ],
+  "bb51e0059d35b53ac19b0dbedfc5e049e2f548ebb189d61657d8e1d422816c96": [
+    "Which code makes activation keys for software buyers?",
+    "How long does a generated activation key stay valid?",
+    "How can a sold software key be blocked afterwards?",
+    "Where is the check that a license key is genuine?",
+    "Which signing method protects generated license keys?",
+    "How does the system remember keys that were revoked?"
+  ],
+  "bbf194fe411409ba8f31d998440db4c97242a07b6e0d3bbf61937f69fdf8ec3d": [
+    "Where is the 32-bit checksum routine implemented in the utilities?",
+    "How does the code fold new data into an existing checksum value?",
+    "Which function continues a running 32-bit checksum over more bytes?",
+    "Can the checksum be computed incrementally across multiple chunks?",
+    "What bit-by-bit method computes the 32-bit check value?",
+    "Which file contains the 32-bit integrity calculation code?"
+  ],
+  "bda575af097e90fc7e7b655446d7e3cd5da203ad0b6345152f8f9a50312307ac": [
+    "What happened when we tried a higher bcrypt cost for passwords?",
+    "Zašto smo vratili bcrypt cost na 12?",
+    "Why did login become too slow with password hashing?",
+    "Koliko dugo traje prijava ako povećamo težinu heširanja lozinki?",
+    "Šta se desilo kad smo probali jači hash za lozinke?",
+    "Da li je bcrypt cost 14 bio dobra ideja?"
+  ],
+  "bf2b8908b27dc5c636c4bbb646837064ca23c378dc342a9fe7b37184618a6e97": [
+    "How should you structure your replies when showing code?",
+    "Do I want long explanations or brief responses?",
+    "What order should answers come in: code or explanation?"
+  ],
+  "c6d7ebf05eef1f2376383adabdff4d4313769fb483523a91a527d2661f80870f": [
+    "How should money amounts be stored in the database?",
+    "Why avoid floating point numbers for product prices?",
+    "What numeric type is used for price values?",
+    "Kako čuvati cene da ne bi bilo zaokruživanja?",
+    "Zašto se novac ne čuva kao decimalni broj?",
+    "U kojoj valuti i jedinici se čuvaju iznosi cena?"
+  ],
+  "c770ae73d54036c75a68876a1484f1eab16ab689e70f42421f18f8349ea52a6d": [
+    "What happens when a line in the firmware file has a bad check value?",
+    "Which code reads the text format used for firmware images?",
+    "Which error is reported for a corrupted line in a file?",
+    "How does the parser calculate the check byte for a line?",
+    "Why does loading a firmware file fail at a specific line number?"
+  ],
+  "c8b05990a1573fb9f62a58f021936b83ec315c688ece158b4960fed6929b629c": [
+    "What currency are prices shown in by default?",
+    "How long can a visitor stay logged in while idle?",
+    "Where is the value-added tax percentage set?",
+    "Where are browser session records stored?",
+    "Which setting holds the secret for payment notifications?",
+    "What configuration file controls general shop settings?"
+  ],
+  "c9294914693df5f356b042abfd4061c9ab6fb51bf6fe3cb3680541f0343a54c3": [
+    "How does the parser verify a line in the alternative firmware format?",
+    "Where is the code for reading the second firmware file format?",
+    "What error occurs with a wrong check value in that format?",
+    "How is the check byte calculated for this line format?",
+    "Which file handles the alternative text format for firmware images?"
+  ],
+  "c99725127a14c781ae2d17ebb54bfab87281c79828aef6f0ae795637215397f9": [
+    "When does the log file get archived and started fresh?",
+    "How large can the log file grow before it rotates?",
+    "Where is the code that writes messages to the log?",
+    "What happens to the old log when the file gets too big?",
+    "How are log lines labeled with their severity level?"
+  ],
+  "d0d5055cea301b4dd91104d55a57773ecbf574495cc9dd61c711caa1bbf40472": [
+    "Does the order service on the other branch store events?",
+    "Which branch experiments with event sourcing for orders?",
+    "Why is another branch changing how order history is saved?",
+    "Da li servis za porudžbine na drugoj grani čuva događaje?",
+    "Koja grana eksperimentiše sa čuvanjem promena kao niza događaja?",
+    "Zašto se na drugoj grani menja način čuvanja porudžbina?"
+  ],
+  "d38bf2aab5870c032023ed7cb14ccce89cefa5aa64278722251701af1086b3ca": [
+    "Which functions send and receive data packets to the device?",
+    "Where is the wrapper that opens the device connection?",
+    "How do I read a device reply with a time limit?",
+    "Which code passes bytes down to the port layer?",
+    "What returns an error if opening the connection fails?"
+  ],
+  "d4269c547e259b9e09a3e2d168ba7e085feb814dd6f8336a62b9f7bcf33ec3bd": [
+    "What timezone is the user in?",
+    "Koja je vremenska zona korisnika?",
+    "Which time zone should I use for scheduling for this person?",
+    "Kako da podesim sate za korisnika u pravoj zoni?",
+    "U kojoj vremenskoj zoni se nalazi korisnik?",
+    "Da li je korisnik u srednjoevropskom vremenu?"
+  ],
+  "db3601cb9c914d3b4338b98b458d49486ef9ca372bfdd76a0c2db95b55aa1fa4": [
+    "Should I commit changes to git without asking first?",
+    "Can you make a commit on your own without my okay?",
+    "How do I want version control commits handled?"
+  ],
+  "dbf4e42eea26bf0bab29f99dababafa39d5c5a9f76ea6df72d740c3adc9a3f80": [
+    "How many times is a failed upload attempted again?",
+    "How long should I wait between repeated upload attempts?",
+    "What is the longest wait allowed between attempts?",
+    "Where is the wait time between repeated attempts calculated?",
+    "Does the waiting period grow after each failed try?"
+  ],
+  "ded5da0e92f44df6dee87a742e25d1e17b12d7b602f5a796c24bffdaf19107b1": [
+    "How do I build and release the online store on the server?",
+    "Which directory and command do I run to deploy the shop?",
+    "How do I log into the shop machine to run the release?",
+    "Kako se pravi nova verzija prodavnice na serveru?",
+    "Na kom mestu na serveru se pokreće izgradnja prodavnice?",
+    "Kako se prijaviti na server prodavnice da bih pokrenuo izdanje?"
+  ],
+  "df14025f6590c99229f91a489e7c818e7155232ab98b3ca407d2bf4bfeb7a9c0": [
+    "Which tests cover retrying a transfer after errors?",
+    "Is there a test that rejects firmware without a signature?",
+    "Where is the fake serial port for tests defined?",
+    "Does a firmware transfer recover from a couple of failed sends?",
+    "Which test simulates a device that drops messages?",
+    "What tests check transfer behaviour with unsigned images?"
+  ],
+  "eb0184c1503c8a823300c40c71482cfebd1f012ab504c82d5d449efccb797e82": [
+    "Which tool do I default to for managing Python dependencies?",
+    "Am I allowed to install packages straight into the global Python?",
+    "What is my rule for installing libraries in Python projects?"
+  ],
+  "ec244439bc35b62b4775dc59c2087ed33919180172dc13a53739e33b5ba2850d": [
+    "Are user passwords ever written to log output?",
+    "Is it okay to print credentials while debugging?",
+    "What must logging never record, even in debug mode?",
+    "Da li sistem ikad zapisuje korisničke kredencijale u dnevnik?",
+    "Sme li se šifra ispisati pri debagovanju programa?",
+    "Šta se nikad ne sme beležiti u logu, ni u test režimu?"
+  ],
+  "edf0ece24d99eb9c8bcd4c982df9c6d0486356c946c773c597c707a23208199e": [
+    "Where does the app scramble a user's password before saving?",
+    "How are typed login passwords checked against the saved version?",
+    "Which class protects customer passwords in storage?",
+    "What happens if the password typed at login is wrong?",
+    "How many rounds of scrambling protect stored passwords?",
+    "Which code decides whether a login password matches?"
+  ],
+  "ef39672bdda1eaac0c56170225db806ec0e679a42b9c36600261fe42519c9c78": [
+    "How many times is a failed email sent again?",
+    "Why do outgoing emails wait in a queue?",
+    "What happens when the mail provider temporarily rejects messages?",
+    "Koliko puta se ponovo šalje mejl koji nije prošao?",
+    "Zašto mejlovi ponekad čekaju u redu za slanje?",
+    "Šta se desi kad mail provajder privremeno odbije poruku?"
+  ],
+  "efb44db13106d7e4a8eb2490ee2aee1f74b7f20fbdc8e08de9e4034f1726d24f": [
+    "How long before an unresponsive chip reboots itself?",
+    "What is the timeout period of the safety timer?",
+    "How is the safety timer started at boot?",
+    "What does reloading the safety timer's counter accomplish?",
+    "Which function resets the countdown so the device stays running?",
+    "Where is the code that configures the reboot-on-hang timer?"
+  ],
+  "f4dd62f9aae445bb331d1e7c1b06f18be40eb257f4d6c0050be405e8be637820": [
+    "Which code emails purchase receipts to customers?",
+    "How are outgoing emails handled without delaying the page?",
+    "Where is the software key email sent from?",
+    "Does sending the emails happen right away?",
+    "Which email is sent once a customer places an order?",
+    "Who receives the email containing the activation key?"
+  ],
+  "f608fcc79e15b090a80f1e5e80b306f21f565b0802a1767e9b70223e36bae7fb": [
+    "How much time is allowed for reading the whole firmware image back?",
+    "Why does the firmware read operation get such a long wait limit?",
+    "What is the wait limit when pulling data from the controller?",
+    "Koliko vremena je dozvoljeno za čitanje celog firmvera iz kontrolera?",
+    "Zašto čitanje memorije traje tako dugo i koliki je rok?",
+    "Šta se dešava ako preuzimanje sa uređaja predugo traje?"
+  ],
+  "f658d4bad319b4c1ca4576be1c7ec16e10aff8fb11b91935a51bd0774104d222": [
+    "Where do application logs get stored on disk?",
+    "Why keep log files at a limited size?",
+    "Why are log files useful when customers report problems?",
+    "Kako se logovi čuvaju na disku i koliko su veliki?",
+    "Zašto log fajlovi moraju da budu ograničene veličine?",
+    "Zašto korisnici treba da šalju zapise uz prijavu greške?"
+  ],
+  "f68089ef33fc4d7b0e2952d67e82a3daaaf7c03b069aec56dd35b0cc12ecc2bd": [
+    "How does the diagnostic tool switch the controller into programming mode?",
+    "Which code sends the request to enter the programming session?",
+    "How is the security access key computed from the seed?",
+    "What function performs the security unlock handshake with the controller?",
+    "Where is the seed converted into a key for diagnostics?",
+    "Which file handles entering programming mode and unlocking security?"
+  ],
+  "f9689887ca99902bd300321eae38a2210f2bc8d0c3eede959fa13cae6500da3c": [
+    "Who maintains the CAN driver and approves changes to can_filter.c?",
+    "Ko održava CAN drajver i ko odobrava izmene u can_filter.c?",
+    "Which person is responsible for signing off on can_filter.c edits?",
+    "Who is the go-to owner for the CAN filter code?",
+    "Ko je zadužen za odobravanje promena u CAN filteru?",
+    "Kome se obraćamo za odobrenje izmena CAN drajvera?"
+  ],
+  "f9d7786488e6efc78eecaef31b2ef74e8e21068c7772986d7f6c6cf9ed34c818": [
+    "How long may the controller wait while sending new firmware data?",
+    "Why is the write-side wait limit thirty seconds rather than shorter?",
+    "How long does erasing the biggest memory block take?",
+    "Koliko dugo se čeka na upis firmvera pre nego što se prijavi greška?",
+    "Zašto je rok za slanje podataka pri upisu baš trideset sekundi?",
+    "Koliko traje brisanje najvećeg dela memorije uređaja?"
+  ],
+  "fc0ee190453e0ac6c5ca35bb432d2b9d74ff0b161cff8c5d7a4fbe78aacd5b5c": [
+    "What language and alphabet should replies be written in?",
+    "Which script do I want you to use when answering me?",
+    "Should answers include special letters like č and š?",
+    "Kojim pismom da pišeš odgovore meni?",
+    "Da li treba koristiti č, š i ž u odgovorima?",
+    "Na kom jeziku da ti odgovaram?"
+  ],
+  "fcb5463403b99585b95aa1e8ff98e485466496933f9081caebb503a6d5b3f039": [
+    "Where is the signing secret kept so it never lands on disk?",
+    "How does the program get its release signing key without a file?",
+    "What happens to the old signing key when it gets replaced?",
+    "Which code talks to the tamper-proof key device?",
+    "Why is the signing secret not kept in a keyfile on the computer?",
+    "How can someone regenerate the key pair for a release slot?"
+  ]
+}

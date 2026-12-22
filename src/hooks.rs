@@ -1285,11 +1285,12 @@ fn known_failure(st: &mut Store, id: &Ident, sid: &str, error: &str) -> Result<O
 }
 
 /// The parts of v3 that can be switched off (`men feature`), comma separated.
-pub const FEATURES: [(&str, &str); 4] = [
+pub const FEATURES: [(&str, &str); 5] = [
     ("habits", "how work goes in this project: usual checks, files that keep changing (counts)"),
     ("recipes", "proven fixes, shown with a similar request and when the same failure returns"),
     ("paths", "how a similar request was handled before"),
     ("validity", "memories are checked against the current code before they are shown"),
+    ("questions", "the background model writes down which questions a memory answers, so other words find it too"),
 ];
 
 pub fn features_off(st: &Store) -> String {

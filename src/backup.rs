@@ -317,6 +317,15 @@ pub fn apply_forget_target(st: &mut Store, kind: &str, target: &str, project: Op
         tx.execute("DELETE FROM links WHERE from_id=? OR to_id=?", params![m, m])?;
         tx.execute("UPDATE memories SET title='[forgotten]', body='', rationale=NULL, alternatives='[]', tombstoned=1 WHERE id=?", [m])?;
     }
+    // questions written about files may name what is forgotten
+    let gone: &str = if kind == "path" { "SELECT ref FROM asked WHERE kind='file' AND project=?1 AND (ref='file:'||?1||':'||?2 OR ref LIKE 'file:'||?1||':'||?2||'/%')" } else { "SELECT ref FROM asked WHERE ?1 IS NOT NULL AND instr(lower(qs), lower(?2))>0" };
+    if kind == "path" || kind == "text" {
+        let refs: Vec<String> = { let mut s = tx.prepare(gone)?; let v = s.query_map(params![project, target], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?; v };
+        for r in refs {
+            tx.execute("DELETE FROM asked WHERE ref=?", [&r])?;
+            tx.execute("DELETE FROM vectors WHERE ref=?", [&r])?;
+        }
+    }
     if kind == "text" {
         // titles copied from a forgotten prompt
         tx.execute("UPDATE tasks SET title='[forgotten]' WHERE project_id=?1 AND instr(title, ?2)>0", params![project, target])?;
@@ -540,6 +549,7 @@ pub fn forget_project(st: &mut Store, plan: &ProjectPlan) -> Result<()> {
         "DELETE FROM objects WHERE scope=?1".into(),
         "DELETE FROM fts_mem WHERE project=?1".into(),
         "DELETE FROM vectors WHERE project=?1".into(),
+        "DELETE FROM asked WHERE project=?1".into(),
         "DELETE FROM links WHERE from_id IN (SELECT id FROM memories WHERE project_id=?1) OR to_id IN (SELECT id FROM memories WHERE project_id=?1)".into(),
         "DELETE FROM links WHERE from_id IN (SELECT id FROM events WHERE project_id=?1)".into(),
         "DELETE FROM entity_mentions WHERE project_id=?1".into(),

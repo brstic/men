@@ -393,6 +393,15 @@ pub enum Cmd {
     },
     /// Benchmark: gen <dir> --files N | run <dir>
     Bench { action: String, args: Vec<String> },
+    /// Write down which questions memories and used files answer (normally done in the background, a batch at a time)
+    Questions {
+        /// at most this many model calls
+        #[arg(long, default_value_t = 1)]
+        calls: usize,
+        /// every current file, not only those sessions worked with
+        #[arg(long)]
+        all_files: bool,
+    },
     /// Quality evaluation: run <dataset.json> [workdir] [--lexical]
     Eval {
         action: String,
@@ -1741,6 +1750,10 @@ pub fn run(cli: Cli) -> Result<i32> {
             crate::ui::serve(port, open)?
         }
         Cmd::Bench { action, args } => crate::bench::run(&action, &args)?,
+        Cmd::Questions { calls, all_files } => {
+            let mut st = Store::open(5000)?;
+            println!("{}", serde_json::to_string_pretty(&crate::asked::run(&mut st, calls, all_files)?)?);
+        }
         Cmd::Eval { action, args } => crate::bench::eval(&action, &args, &cli.cwd)?,
     }
     Ok(0)

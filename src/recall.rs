@@ -680,6 +680,25 @@ fn weigh_groups(st: &Store, proj: &str, groups: &mut [Group], with_code: bool) {
 }
 
 
+/// Leads among the first five results.
+const MAX_LEADS: usize = 2;
+
+fn weigh_asked(st: &Store, groups: &mut [Group]) {
+    let Ok(mut s) = st.conn.prepare_cached("SELECT count(*) FROM (SELECT rowid FROM fts_ask WHERE fts_ask MATCH ?1 LIMIT 200)") else { return };
+    for g in groups.iter_mut().filter(|g| g.weight > 0.0 && g.needle.is_none() && !g.proper) {
+        let m = group_match_expr(g, true);
+        let df: i64 = if m.is_empty() { 0 } else { s.query_row([m], |r| r.get(0)).unwrap_or(0) };
+        // a word no question has says the topic is another one
+        g.weight = if df == 0 { 0.6 } else { 1.0 / (1.0 + 0.35 * (df as f64).ln()) };
+    }
+}
+
+/// Score of a record reached through a question written about it: the order is kept, the value stays
+/// below `CONFIDENT_SCORE`.
+fn lead(s: f64) -> f64 {
+    if s <= 3.5 { s } else { 3.5 + (CONFIDENT_SCORE - 0.1 - 3.5) * (1.0 - (-(s - 3.5) / 3.0).exp()) }
+}
+
 /// Best 3-line window of a file for the query concepts: (snippet, 1-based line, weighted share of concepts in the window).
 fn code_window(data: &[u8], groups: &[Group]) -> (String, usize, f64) {
     let s = String::from_utf8_lossy(data);
@@ -845,6 +864,10 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
     // without shared words. They join the lexical candidates and count as "coverage" in the re-rank.
     let mut sem: HashMap<String, f32> = HashMap::new();
     let mut sem_cands: Vec<(String, String, f32)> = vec![];
+    // what the questions written about a record add (asked.rs): closest question, words, lexical base
+    let mut sem_q: HashMap<String, f32> = HashMap::new();
+    let mut asked_text: HashMap<String, String> = HashMap::new();
+    let mut asked_base: HashMap<String, f64> = HashMap::new();
     let mut semantic_state = "off";
     // one query vector for both passes (with the resident encoder each call is a socket round trip)
     let mut qvec: Option<Option<Vec<f32>>> = None;
@@ -854,8 +877,11 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
         semantic_state = "unavailable";
         if let Some(qv) = qv_of(a.query) {
             semantic_state = "on";
-            let kinds: Vec<&str> = [("memory:", want("memory")), ("event:", want("event"))].iter().filter(|x| x.1).map(|x| x.0).collect();
-            sem_cands = crate::embed::nearest(st, &qv, &projects, &kinds, 40).unwrap_or_default();
+            let kinds: Vec<&str> = [("memory:", want("memory")), ("event:", want("event")), ("file", want("code") && as_of.is_none())].iter().filter(|x| x.1).map(|x| x.0).collect();
+            for (r, k, own, best) in crate::embed::nearest_asked(st, &qv, &projects, &kinds, 40, true).unwrap_or_default() {
+                sem_q.insert(r.clone(), best);
+                sem_cands.push((r, k, own));
+            }
             if std::env::var_os("MEN_DEBUG_SEM").is_some() {
                 for (r, k, c) in &sem_cands {
                     let t: String = st.conn.query_row("SELECT title FROM memories WHERE id=?", [r], |x| x.get(0)).unwrap_or_else(|_| r.clone());
@@ -1221,8 +1247,78 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
                 )?;
                 rows.extend(s.query_map(params![mem_q.join(" OR "), proj, pat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<Vec<_>, _>>()?);
             }
-            // semantic-only candidates: attached to the project they belong to (project-less ones to the first)
+            // questions a record answers count as words of the record itself
+            let mut file_asks: Vec<(String, f64)> = vec![];
+            let mut asked: Vec<(String, String, f64)> = vec![];
+            for (wanted, k) in [(want("memory"), "memory"), (want("code") && as_of.is_none(), "file")] {
+                if wanted && !mem_q.is_empty() {
+                    let mut s = st.conn.prepare_cached(
+                        "SELECT a.ref, a.kind, m.r FROM (SELECT rowid AS id, bm25(fts_ask) r FROM fts_ask WHERE fts_ask MATCH ?1) m CROSS JOIN asked a ON a.id=m.id
+                         WHERE a.kind=?3 AND (a.project=?2 OR a.project IS NULL) ORDER BY m.r LIMIT 30",
+                    )?;
+                    asked.extend(s.query_map(params![mem_q.join(" OR "), proj, k], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?);
+                }
+            }
+            for (rf, kind, bm) in asked {
+                if kind == "file" {
+                    file_asks.push((rf, bm));
+                } else if let Some(r) = rows.iter_mut().find(|r| r.0 == rf) {
+                    asked_base.insert(rf, (r.2 - bm).max(0.0) / 2.0);
+                } else if let Ok((k, t)) = st.conn.query_row("SELECT 'memory:'||kind, title || char(10) || body || char(10) || COALESCE(rationale,'') FROM memories WHERE id=? AND tombstoned=0", [&rf], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    asked_base.insert(rf.clone(), (-bm).clamp(0.0, 12.0) / 2.0);
+                    rows.push((rf, k, 0.0, t));
+                }
+            }
             for (rf, kind, _) in &sem_cands {
+                if kind == "file" && rf[5..].starts_with(proj.as_str()) && !file_asks.iter().any(|f| &f.0 == rf) {
+                    file_asks.push((rf.clone(), 0.0));
+                }
+            }
+            for (rf, bm) in file_asks {
+                let Some(path) = rf.strip_prefix("file:").and_then(|x| x.strip_prefix(proj.as_str())).and_then(|x| x.strip_prefix(':')) else { continue };
+                let row: Option<(i64, String)> = st
+                    .conn
+                    .query_row(
+                        "SELECT cf.snap_seq, cf.worktree_id FROM current_files cf JOIN worktrees w ON w.id=cf.worktree_id WHERE w.project_id=?1 AND cf.path=?2 AND cf.status<>'deleted' ORDER BY (cf.worktree_id=?3) DESC LIMIT 1",
+                        params![proj, path, id.worktree_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((sq, wt)) = row else { continue };
+                if wt_filter && wt != id.worktree_id {
+                    continue;
+                }
+                asked_base.insert(rf.clone(), (-bm).clamp(0.0, 12.0) / 2.0);
+                asked_text.insert(rf.clone(), crate::asked::of(st, &rf).unwrap_or_default());
+                let mut score = 1.0;
+                if it == Intent::Where {
+                    score += 1.5;
+                }
+                if wt != id.worktree_id {
+                    score -= 1.5;
+                }
+                if other_project {
+                    score -= 2.0;
+                }
+                hits.push(Hit {
+                    id: rf.clone(),
+                    kind: "path".into(),
+                    title: path.to_string(),
+                    snippet: String::new(),
+                    path: Some(path.to_string()),
+                    revision: None,
+                    snapshot: Some(format!("S#{sq}")),
+                    date: String::new(),
+                    freshness: if wt == id.worktree_id { "current".into() } else { "current(other worktree)".into() },
+                    provenance: Some("tool_observation(scan)".into()),
+                    reason: "a question this file answers".into(),
+                    score,
+                    dedup: format!("{path}:path"),
+                    text: path.to_string(),
+                });
+            }
+            // semantic-only candidates: attached to the project they belong to (project-less ones to the first)
+            for (rf, kind, _) in sem_cands.iter().filter(|c| c.1 != "file") {
                 if sem_used.contains(rf) || rows.iter().any(|r| &r.0 == rf) {
                     continue;
                 }
@@ -1245,6 +1341,11 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
                 }
             }
             for r in &rows {
+                if r.1.starts_with("memory:") {
+                    if let Some(q) = crate::asked::of(st, &r.0) {
+                        asked_text.insert(r.0.clone(), q);
+                    }
+                }
                 sem_used.insert(r.0.clone());
             }
             let t_eff = as_of.unwrap_or(now);
@@ -1458,6 +1559,15 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
         || [" sa kim ", " s kim ", " kod koga "].iter().any(|p| qjoined.starts_with(p));
     static WHO: OnceLock<Regex> = OnceLock::new();
     let who = || WHO.get_or_init(|| Regex::new(r"[\w.+-]+@[\w-]+\.[\w.]+|\b\p{Lu}\p{Ll}+ \p{Lu}\p{Ll}+(?:ić|ic|ović|ević)\b").unwrap());
+    // how telling a word is among the questions is counted among the questions
+    let asked_groups: Vec<Group> = if asked_text.is_empty() {
+        vec![]
+    } else {
+        let mut g = tm.groups.clone();
+        weigh_asked(st, &mut g);
+        g
+    };
+    let mut leads: std::collections::HashSet<String> = Default::default();
     for h in hits.iter_mut() {
         if asks_time && span().is_match(&h.text) {
             h.score += 1.5;
@@ -1466,15 +1576,25 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
             h.score += 1.5;
         }
         let hay = Hay::new(&h.text);
-        let lex_cov = coverage(&tm.groups, &hay);
+        let own = coverage(&tm.groups, &hay);
+        let own_sem = sem.get(&h.id).map(|c| crate::embed::sem_cov(*c)).unwrap_or(0.0);
+        let mut ranked = [f64::MIN; 2];
+        // first by the record itself, then with the questions written about it
+        for pass in 0..2 {
+        let (mut lex_cov, mut scov, mut base) = (own, own_sem, h.score);
+        if pass == 1 {
+            let Some(q) = asked_text.get(&h.id) else { break };
+            lex_cov = coverage(&asked_groups, &Hay::new(&format!("{}\n{q}", h.text)));
+            scov = scov.max(sem_q.get(&h.id).map(|c| crate::embed::sem_cov(*c)).unwrap_or(0.0));
+            base += asked_base.get(&h.id).copied().unwrap_or(0.0);
+        }
         // semantic closeness stands in for word coverage (paraphrase, other language)
-        let scov = sem.get(&h.id).map(|c| crate::embed::sem_cov(*c)).unwrap_or(0.0);
         let cov = lex_cov.max(0.85 * scov);
-        let mut s = h.score + if h.kind.starts_with("symbol") { 0.0 } else { 2.0 * scov };
+        let mut s = base + if h.kind.starts_with("symbol") { 0.0 } else { 2.0 * scov };
         if personal_ids.contains(&h.id) {
             s += 2.5;
         }
-        if scov > 0.0 && lex_cov < 0.5 {
+        if pass == 0 && scov > 0.0 && lex_cov < 0.5 {
             h.reason = format!("{} · semantically close ({:.2})", h.reason, sem.get(&h.id).copied().unwrap_or(0.0));
         }
         let code_side = h.kind.starts_with("symbol") || h.kind == "path" || h.kind.starts_with("code");
@@ -1499,7 +1619,15 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
             // knowledge recorded about the very symbol/constant the question names
             s += 2.0;
         }
-        h.score = if s > 0.0 { s * (0.15 + 0.85 * cov) } else { s };
+        ranked[pass] = if s > 0.0 { s * (0.15 + 0.85 * cov) } else { s };
+        }
+        // a question the model wrote is a lead, not evidence: a record found only through it is offered,
+        // never presented as a confident answer
+        h.score = ranked[0].max(lead(ranked[1]));
+        if ranked[1] > ranked[0] && h.score > ranked[0] {
+            h.reason = format!("{} · answers a similar question", h.reason);
+            leads.insert(h.id.clone());
+        }
         h.text = String::new();
     }
     crate::util::mark("recall: ranked");
@@ -1577,6 +1705,20 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
         }
         seen.insert(h.dedup.clone(), ());
         uniq.push(h);
+    }
+    // leads may not push the records with evidence of their own off the page
+    if uniq.iter().filter(|h| leads.contains(&h.id)).count() > MAX_LEADS {
+        let mut k = 0;
+        let (first, rest): (Vec<Hit>, Vec<Hit>) = uniq.into_iter().partition(|h| {
+            k += leads.contains(&h.id) as usize;
+            !leads.contains(&h.id) || k <= MAX_LEADS
+        });
+        let cut = first.len().min(5);
+        let mut it = first.into_iter();
+        uniq = it.by_ref().take(cut).collect();
+        let mut tail: Vec<Hit> = it.chain(rest).collect();
+        tail.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+        uniq.extend(tail);
     }
     let total = uniq.len();
     let mut out = vec![];

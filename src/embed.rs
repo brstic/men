@@ -355,6 +355,14 @@ pub fn dot_q(q: &[f32], blob: &[u8]) -> f32 {
     s * scale
 }
 
+/// A record may carry several vectors one after another: its own text, then the questions it answers.
+/// Returns (own, closest of all).
+fn dots(q: &[f32], blob: &[u8]) -> (f32, f32) {
+    let mut it = blob.chunks_exact(4 + q.len()).map(|b| dot_q(q, b));
+    let own = it.next().unwrap_or(0.0);
+    (own, it.fold(own, f32::max))
+}
+
 /// Map a cosine to a 0..1 semantic coverage (0 below the noise floor).
 pub fn sem_cov(cos: f32) -> f64 {
     let (floor, full) = calib();
@@ -455,6 +463,15 @@ pub fn index_pending(st: &mut Store, mode: Mode, max: usize, budget_ms: i64) -> 
                 todo.push((r.0, r.2, "entity".into(), prep(&r.1, 800)));
             }
         }
+        {
+            let mut s = st.conn.prepare_cached(
+                "SELECT a.ref, a.project FROM asked a LEFT JOIN vectors v ON v.ref=a.ref WHERE a.kind='file' AND a.qs<>'' AND (v.ref IS NULL OR v.model<>?1) LIMIT 64",
+            )?;
+            let rows = s.query_map([&mid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
+            for r in rows.flatten() {
+                todo.push((r.0, r.1, "file".into(), String::new()));
+            }
+        }
         if todo.len() < 64 {
             // symbols of the code as it is now (historical versions are reachable lexically)
             let mut s = st.conn.prepare_cached(
@@ -476,11 +493,24 @@ pub fn index_pending(st: &mut Store, mode: Mode, max: usize, budget_ms: i64) -> 
             break;
         }
         let pre = doc_prefix(&home);
-        let texts: Vec<String> = todo.iter().map(|t| format!("{pre}{}", t.3)).collect();
+        let mut texts: Vec<String> = vec![];
+        let mut spans: Vec<usize> = vec![];
+        for t in &todo {
+            let n = texts.len();
+            if t.2 != "file" {
+                texts.push(format!("{pre}{}", t.3));
+            }
+            if t.2 == "file" || t.2.starts_with("memory:") {
+                texts.extend(crate::asked::of(st, &t.0).iter().flat_map(|q| q.lines()).map(|q| format!("{pre}{q}")));
+            }
+            spans.push(texts.len() - n);
+        }
         let Some(vecs) = encode(&home, &texts, mode) else { break };
+        let mut vecs = vecs.into_iter();
         let tx = st.conn.transaction()?;
-        for ((rf, p, k, _), v) in todo.iter().zip(vecs) {
-            tx.execute("INSERT OR REPLACE INTO vectors(ref,project,kind,model,v,created_ms) VALUES(?,?,?,?,?,?)", params![rf, p, k, mid, quantize(&v), now_ms()])?;
+        for ((rf, p, k, _), n) in todo.iter().zip(spans) {
+            let blob: Vec<u8> = vecs.by_ref().take(n).flat_map(|v| quantize(&v)).collect();
+            tx.execute("INSERT OR REPLACE INTO vectors(ref,project,kind,model,v,created_ms) VALUES(?,?,?,?,?,?)", params![rf, p, k, mid, blob, now_ms()])?;
         }
         tx.commit()?;
         done += todo.len();
@@ -494,7 +524,12 @@ pub fn index_pending(st: &mut Store, mode: Mode, max: usize, budget_ms: i64) -> 
 /// Nearest stored vectors among `projects` (plus project-less = global/personal), filtered by kind
 /// prefix. Returns (ref, kind, cosine) sorted by cosine, at most `k`, above the noise floor.
 pub fn nearest(st: &Store, q: &[f32], projects: &[String], kind_prefixes: &[&str], k: usize) -> Result<Vec<(String, String, f32)>> {
-    let mut out: Vec<(String, String, f32)> = vec![];
+    Ok(nearest_asked(st, q, projects, kind_prefixes, k, false)?.into_iter().map(|(r, k, own, _)| (r, k, own)).collect())
+}
+
+/// The same, `asked`: also through the questions a record answers. Returns (ref, kind, own cosine, best cosine).
+pub fn nearest_asked(st: &Store, q: &[f32], projects: &[String], kind_prefixes: &[&str], k: usize, asked: bool) -> Result<Vec<(String, String, f32, f32)>> {
+    let mut out: Vec<(String, (String, f32), f32)> = vec![];
     let ph = projects.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     // kind prefixes as index ranges: only the rows asked for are read (symbols are ~90% of a big store)
     let kinds = kind_prefixes.iter().map(|_| "(kind >= ? AND kind < ?)").collect::<Vec<_>>().join(" OR ");
@@ -515,12 +550,15 @@ pub fn nearest(st: &Store, q: &[f32], projects: &[String], kind_prefixes: &[&str
     args.push(&mid as &dyn rusqlite::ToSql);
     let rows = s.query_map(args.as_slice(), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))?;
     for r in rows.flatten() {
-        let c = dot_q(q, &r.2);
-        if c >= sem_floor() {
-            out.push((r.0, r.1, c));
+        let (own, best) = dots(q, &r.2);
+        let best = if asked { best } else { own };
+        if best >= sem_floor() {
+            // a file has no text of its own here, only questions
+            out.push((r.0, if r.1 == "file" { (r.1, 0.0) } else { (r.1, own) }, best));
         }
     }
-    out.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<_> = out.into_iter().map(|(r, (k, own), b)| (r, k, own, b)).collect();
+    out.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
     out.truncate(k);
     Ok(out)
 }
