@@ -245,8 +245,10 @@ pub struct Spool {
 
 impl Spool {
     pub fn create(home: &Path) -> Result<Spool> {
-        let dir = home.join("spool");
-        fs::create_dir_all(&dir)?;
+        Spool::create_in(&home.join("spool"))
+    }
+    fn create_in(dir: &Path) -> Result<Spool> {
+        fs::create_dir_all(dir)?;
         let path = dir.join(format!("{:013}-{}-{:x}.jsonl", now_ms(), std::process::id(), rand_u64() & 0xffff));
         let lock = FileLock::try_lock(&path.with_extension("lock"), true)?.context("spool lock")?;
         Ok(Spool { path, _lock: lock })
@@ -270,10 +272,13 @@ impl Spool {
 
 /// Replay all spool files not locked by a live writer. Idempotent.
 pub fn replay_spool(st: &mut Store) -> Result<(usize, usize)> {
-    let dir = st.spool_dir();
-    let Ok(rd) = fs::read_dir(&dir) else { return Ok((0, 0)) };
-    let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false)).collect();
-    files.sort();
+    let mut files: Vec<PathBuf> = spool_dirs(&st.home)
+        .into_iter()
+        .filter_map(|d| fs::read_dir(d).ok())
+        .flat_map(|rd| rd.flatten().map(|e| e.path()))
+        .filter(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false))
+        .collect();
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     let mut applied = 0;
     let mut dups = 0;
     for f in files {
@@ -308,9 +313,50 @@ pub fn replay_spool(st: &mut Store) -> Result<(usize, usize)> {
 }
 
 pub fn spool_backlog(home: &Path) -> usize {
-    fs::read_dir(home.join("spool"))
+    spool_dirs(home)
+        .into_iter()
+        .filter_map(|d| fs::read_dir(d).ok())
         .map(|rd| rd.flatten().filter(|e| e.path().extension().map(|x| x == "jsonl").unwrap_or(false)).count())
-        .unwrap_or(0)
+        .sum()
+}
+
+/// Every place where events may wait for the store.
+pub fn spool_dirs(home: &Path) -> Vec<PathBuf> {
+    std::iter::once(home.join("spool")).chain(near_dir(home)).collect()
+}
+
+/// A small spool on the user's own disk, for when the disk that holds the store does not answer.
+/// Only events waiting to be moved into the store are ever here.
+fn near_dir(home: &Path) -> Option<PathBuf> {
+    let user = std::env::var_os("HOME")?;
+    Some(Path::new(&user).join(".config/men/spool").join(&crate::util::sha256_hex(home.to_string_lossy().as_bytes())[..16]))
+}
+
+/// Used by the watchdog (hooks.rs): never touches the store's disk.
+pub fn spool_near(home: &Path, ev: &mut NewEvent) -> Durability {
+    use std::os::unix::fs::PermissionsExt;
+    let write = |ev: &mut NewEvent| -> Result<()> {
+        let dir = near_dir(home).context("HOME is not set")?;
+        let s = Spool::create_in(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        s.write(ev)
+    };
+    match write(ev) {
+        Ok(()) => Durability::Spooled,
+        Err(e) => Durability::Degraded(format!("{e:#}")),
+    }
+}
+
+/// The store's disk did not answer a moment ago: for a minute hooks wait less for it.
+pub fn slow_disk(home: &Path) -> bool {
+    near_dir(home).and_then(|d| fs::metadata(d.with_extension("slow")).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() < 60).unwrap_or(false)
+}
+
+pub fn mark_slow_disk(home: &Path) {
+    if let Some(d) = near_dir(home) {
+        let _ = d.parent().map(fs::create_dir_all);
+        let _ = fs::write(d.with_extension("slow"), b"");
+    }
 }
 
 /// Write with fallback: DB transaction, else durable spool, else degraded.
@@ -322,6 +368,39 @@ pub enum Durability {
 
 pub fn append_or_spool(home: &Path, st: Option<&mut Store>, ev: &mut NewEvent) -> Durability {
     ev.sanitize();
+    if st.is_some() {
+        *IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(ev.clone()));
+    }
+    let d = append_or_spool_inner(home, st, ev);
+    let mut f = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    *f = Some(None);
+    d
+}
+
+/// The event being written right now; Some(None): the last one is safe; None: nothing was written yet.
+static IN_FLIGHT: std::sync::Mutex<Option<Option<NewEvent>>> = std::sync::Mutex::new(None);
+
+/// An event that will be written further on: saved by the watchdog if the hook never gets there.
+pub fn intend(ev: &NewEvent) {
+    let mut ev = ev.clone();
+    ev.sanitize();
+    *IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Some(ev));
+}
+
+/// What a hook that ran out of time still has to save (hooks.rs, watchdog).
+pub fn unsaved(event: &str, inp: &Value, raw: &str) -> Option<NewEvent> {
+    match IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(e) => e,
+        None => {
+            let mut ev = NewEvent::new("hook_unresolved", &format!("hook:{event}"), "system", format!("raw:{}", crate::util::sha256_hex(raw.as_bytes())));
+            ev.payload = serde_json::json!({"cwd": inp["cwd"], "event": event, "session_id": inp["session_id"]});
+            ev.sanitized = true; // nothing but the folder and two ids: no reason to open the vault
+            Some(ev)
+        }
+    }
+}
+
+fn append_or_spool_inner(home: &Path, st: Option<&mut Store>, ev: &mut NewEvent) -> Durability {
     let st = if std::env::var("MEN_FORCE_SPOOL").is_ok() { None } else { st }; // test knob: DB "unavailable"
     if let Some(st) = st {
         match append(st, ev) {

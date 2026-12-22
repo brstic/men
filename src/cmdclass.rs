@@ -622,6 +622,11 @@ pub fn is_trivial_prompt(p: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn a(c: &str) -> CmdInfo {
+        analyze(c, &[])
+    }
+
+
     #[test]
     fn verdict_from_the_log_a_check_wrote() {
         let d = std::env::temp_dir().join(format!("men-log-{}", crate::util::rand_u64()));

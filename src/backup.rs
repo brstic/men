@@ -354,7 +354,8 @@ pub fn apply_forget_target(st: &mut Store, kind: &str, target: &str, project: Op
         let _ = fs::remove_file(objects::obj_path(&home, &project, o));
     }
     // Spool: replay would be blocked by idem tombstones anyway; also scrub lines physically.
-    if let Ok(rd) = fs::read_dir(home.join("spool")) {
+    for dir in crate::journal::spool_dirs(&home) {
+        let Ok(rd) = fs::read_dir(dir) else { continue };
         for f in rd.flatten() {
             let p = f.path();
             if p.extension().map(|x| x == "jsonl").unwrap_or(false) {

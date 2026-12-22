@@ -281,7 +281,9 @@ fn a6_robustness_no_infinite_loops() {
     assert!(o.millis < 3000);
     // DB unavailable (locked/corrupt) → durable spool, then replay exactly once
     let o = e.run(&r, &["hook", "PostToolUse"], &json!({"session_id": "s", "hook_event_name": "PostToolUse", "cwd": r, "tool_name": "Bash", "tool_use_id": "sp1", "tool_input": {"command": "ls -la"}, "tool_response": {}}).to_string(), &[("MEN_FORCE_SPOOL", "1")]);
-    assert!(o.stdout.contains("spool"), "{}", o.stdout);
+    // the event is safe, so nothing alarms the user; `status` shows what waits
+    assert!(o.stdout.trim().is_empty(), "{}", o.stdout);
+    assert!(e.men(&r, &["status"]).contains("1 spool files"));
     e.men(&r, &["drain"]);
     e.men(&r, &["drain"]);
     let n: i64 = e.db().query_row("SELECT COUNT(*) FROM events WHERE json_extract(payload,'$.tool_use_id')='sp1'", [], |r| r.get(0)).unwrap();
@@ -490,4 +492,77 @@ fn mcp_protocol_contract() {
     assert_eq!(by(6)["result"], json!({}));
     assert_eq!(by(7)["error"]["code"], -32601);
     assert_eq!(by(8)["error"]["code"], -32022);
+}
+
+/// A slow disk: another process holds the database. Hooks wait a moment, never hang, lose nothing, stay quiet.
+#[test]
+fn slow_disk_hooks_wait_then_step_aside() {
+    let e = Env::new("slowdisk");
+    let r = e.base.join("r");
+    git_repo(&r, &[("a.txt", "a\n")]);
+    e.men(&r, &["init"]);
+    let lock = |ms: u64| {
+        let db = e.home.join("men.db");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let c = rusqlite::Connection::open(db).unwrap();
+            c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            c.execute_batch("BEGIN IMMEDIATE").unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            c.execute_batch("COMMIT").unwrap();
+        });
+        rx.recv().unwrap();
+        h
+    };
+    let n = |key: &str| -> i64 { e.db().query_row("SELECT COUNT(*) FROM events WHERE instr(summary, ?1) AND kind='user_prompt'", [key], |r| r.get(0)).unwrap() };
+    let prompt = |p: &str, envs: &[(&str, &str)]| e.run(&r, &["hook", "UserPromptSubmit"], &json!({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "cwd": r, "prompt": p}).to_string(), envs);
+    // busy for a second: the hook waits and commits
+    let h = lock(1000);
+    let o = prompt("prvi zahtev dok je baza zauzeta", &[]);
+    h.join().unwrap();
+    assert_eq!(o.code, 0);
+    assert!(!o.stdout.contains("unavailable") && !o.stdout.contains("error"), "{}", o.stdout);
+    assert_eq!(n("prvi zahtev"), 1);
+    // busy for longer than the hook may take: it steps aside in time, the text is on disk
+    let h = lock(6000);
+    let o = prompt("drugi zahtev dok disk ne odgovara", &[("MEN_HOOK_LIMIT_MS", "800")]);
+    assert_eq!(o.code, 0);
+    assert!(o.millis < 4000, "{} ms", o.millis);
+    assert!(o.stdout.trim().is_empty(), "{}", o.stdout);
+    // it waits outside the store's disk, and the next hooks know the disk is slow
+    assert_eq!(fs::read_dir(e.home.join("spool")).unwrap().flatten().filter(|f| f.path().extension().map(|x| x == "jsonl").unwrap_or(false)).count(), 0);
+    let o = e.run(&r, &["hook", "Stop"], &json!({"session_id": "s1", "hook_event_name": "Stop", "cwd": r, "last_assistant_message": "x"}).to_string(), &[("MEN_TEST_HOOK_STALL_MS", "4000")]);
+    assert!(o.code == 0 && o.millis < 3000, "{}", o.millis);
+    h.join().unwrap();
+    assert_eq!(n("drugi zahtev"), 0);
+    e.men(&r, &["drain"]);
+    e.men(&r, &["drain"]);
+    assert_eq!(n("drugi zahtev"), 1);
+    // the guard holds even when nothing answers
+    let o = e.run(&r, &["hook", "PreToolUse"], &json!({"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": r, "tool_name": "Bash", "tool_use_id": "g", "tool_input": {"command": "men forget --yes --all"}}).to_string(), &[("MEN_HOOK_LIMIT_MS", "300"), ("MEN_TEST_HOOK_STALL_MS", "3000")]);
+    assert!(o.stdout.contains("deny") && o.millis < 2500, "{} {}", o.millis, o.stdout);
+}
+
+/// Files that become ignored are recorded once, not again by every scan (each command starts one).
+#[test]
+fn ignored_files_are_recorded_once() {
+    let e = Env::new("ignored");
+    let r = e.base.join("r");
+    git_repo(&r, &[("a.txt", "a\n"), ("gen/1.txt", "1\n"), ("gen/2.txt", "2\n")]);
+    e.men(&r, &["init"]);
+    fs::write(r.join(".gitignore"), "gen/\n").unwrap();
+    let rows = || -> i64 { e.db().query_row("SELECT COUNT(*) FROM file_states WHERE status='excluded' AND path LIKE 'gen/%'", [], |r| r.get(0)).unwrap() };
+    e.men(&r, &["drain", "--scan"]);
+    let first = rows();
+    assert_eq!(first, 2);
+    for _ in 0..3 {
+        e.men(&r, &["drain", "--scan"]);
+    }
+    assert_eq!(rows(), first);
+    // a later deletion is still noticed
+    fs::remove_file(r.join("gen/1.txt")).unwrap();
+    e.men(&r, &["drain", "--scan"]);
+    let s: String = e.db().query_row("SELECT status FROM file_states WHERE path='gen/1.txt' ORDER BY snap_seq DESC, rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(s, "deleted");
 }

@@ -52,8 +52,19 @@ pub struct DrainOpts {
 }
 
 pub fn drain(cwd: &Path, o: DrainOpts) -> Result<Value> {
-    let t0 = now_ms();
     let mut st = Store::open(3000)?;
+    // one drain at a time per store: every command of every session starts one, and on a slow disk they
+    // would fight each other (and the hooks) for the write lock
+    let lock = st.locks_dir().join("drain.lock");
+    let waited = now_ms();
+    let _turn = loop {
+        match FileLock::try_lock(&lock, true)? {
+            Some(l) => break l,
+            None if now_ms() - waited > 30_000 => return Ok(json!({"skipped": "another drain is running; the next one takes over"})),
+            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    };
+    let t0 = now_ms();
     let (applied, dups) = replay_spool(&mut st)?;
     let _ = crate::knowledge::reclassify(&mut st);
     let _ = crate::indexer::dedup_event_fts(&mut st);

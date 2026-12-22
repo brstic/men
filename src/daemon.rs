@@ -75,7 +75,11 @@ pub fn ask(home: &Path, event: &str, global: bool, agent: &str, project_dir: Opt
     if special_env() {
         return None;
     }
-    match request(home, event, global, agent, project_dir, raw) {
+    let r = request(home, event, global, agent, project_dir, raw);
+    if !matches!(r, Ok(Some(_))) {
+        HANDED.store(false, std::sync::atomic::Ordering::SeqCst); // it did not take it: our work again
+    }
+    match r {
         Ok(r) => r,
         Err(e) => {
             if std::env::var("MEN_TIMING").is_ok() {
@@ -86,6 +90,13 @@ pub fn ask(home: &Path, event: &str, global: bool, agent: &str, project_dir: Opt
     }
 }
 
+static HANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The resident process has this event and has not declined it.
+pub fn handed_over() -> bool {
+    HANDED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn request(home: &Path, event: &str, global: bool, agent: &str, project_dir: Option<&str>, raw: &str) -> std::io::Result<Option<(String, i32)>> {
     let mut s = UnixStream::connect(sock_path(home))?;
     s.set_write_timeout(Some(Duration::from_millis(500)))?;
@@ -94,6 +105,7 @@ fn request(home: &Path, event: &str, global: bool, agent: &str, project_dir: Opt
     s.set_read_timeout(Some(Duration::from_secs(if event == "SessionStart" { 12 } else { 7 })))?;
     let req = json!({"build": build_id(), "event": event, "global": global, "agent": agent, "project_dir": project_dir, "raw": raw});
     send(&mut s, req.to_string().as_bytes())?;
+    HANDED.store(true, std::sync::atomic::Ordering::SeqCst);
     let v: Value = serde_json::from_slice(&receive(&mut s)?)?;
     if v["declined"].as_bool().unwrap_or(false) {
         return Ok(None);
