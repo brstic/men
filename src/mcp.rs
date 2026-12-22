@@ -279,7 +279,7 @@ pub fn call_tool(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Value> {
             let cfg = snapshot::policy_for(&st, &id)?.1;
             let task = s(args, "task");
             let prompt = s(args, "prompt");
-            let h = handoff::resume(
+            let mut h = handoff::resume(
                 &mut st,
                 &mut id,
                 ResumeOpts {
@@ -291,6 +291,9 @@ pub fn call_tool(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Value> {
                     bind: ctx.session.is_some(),
                 },
             )?;
+            let mut text = h.text.clone();
+            crate::desk::add(&st, &id, &h, ctx.session.as_deref(), &mut text, 12_000);
+            h.text = text;
             serde_json::to_value(&h)?
         }
         "men_recall" => {

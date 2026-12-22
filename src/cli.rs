@@ -1414,6 +1414,10 @@ pub fn run(cli: Cli) -> Result<i32> {
         Cmd::Resume { task, budget } => {
             let (mut st, mut id) = open_id(&cli.cwd)?;
             let h = handoff::resume(&mut st, &mut id, ResumeOpts { task: task.as_deref(), session: None, prompt: None, budget_tokens: budget, record_delivery: false, bind: false })?;
+            let mut h = h;
+            let mut text = h.text.clone();
+            crate::desk::add(&st, &id, &h, None, &mut text, crate::desk::HOOK_LIMIT);
+            h.text = text;
             let v = serde_json::to_value(&h)?;
             print(j, &v, || h.text.clone());
         }

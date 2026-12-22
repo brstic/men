@@ -14,22 +14,6 @@ for rep in range(a.from_rep, a.reps):
     random.Random(rep).shuffle(block)
     jobs += block
 stop = threading.Event()
-def quiet():
-    """Seconds to wait before the next run may start: the owner of this computer comes first.
-    VMB_POLITE_STORE = a MEN database; nobody typed there for 10 minutes (a prompt a
-    session repeats by itself does not count) and its disk answers fast."""
-    db = os.environ.get("VMB_POLITE_STORE")
-    if not db: return 0
-    import sqlite3, statistics, time, fcntl
-    c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
-    last = c.execute("SELECT MAX(t) FROM (SELECT MIN(observed_ms) AS t FROM events WHERE kind='user_prompt' AND seq>(SELECT MAX(seq) FROM events)-20000 GROUP BY session_id, summary)").fetchone()[0] or 0; c.close()
-    left = 600 - (time.time() - last / 1000)
-    if left > 0: return min(left, 120)
-    p = f"{ROOT}/.fsync"; f = os.open(p, os.O_CREAT | os.O_WRONLY); t = []
-    for _ in range(9):
-        os.write(f, b"x" * 4096); a0 = time.time(); fcntl.fcntl(f, 51); t.append(time.time() - a0); time.sleep(.05)
-    os.close(f); os.unlink(p)
-    return 60 if statistics.median(t) > .08 else 0
 turn = __import__('threading').Lock()
 def one(j):
     if stop.is_set():

@@ -8,6 +8,7 @@ mod compact;
 mod consolidate;
 mod context;
 mod daemon;
+mod desk;
 mod embed;
 mod entities;
 mod export;

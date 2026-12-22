@@ -601,6 +601,9 @@ fn session_start(c: &mut Ctx) -> Result<(String, i32)> {
     let h = handoff::resume(st, &mut id2, ResumeOpts { task: None, session: Some(&sid), prompt: None, budget_tokens: cfg.resume_budget, record_delivery: true, bind: !matches!(source.as_str(), "startup" | "clear") })?;
     spawn_background(&["drain", "--scan", "--cwd", &id.loc.root.to_string_lossy(), "--budget-ms", "20000"]);
     let mut ctx = h.text.clone();
+    if source == "compact" {
+        crate::desk::add(st, &id, &h, None, &mut ctx, crate::desk::HOOK_LIMIT - 2_800);
+    }
     // who the user is and what this project is: every session, every repo (cited data, not commands)
     let standing = crate::context::session_text(st, &id.project_id, 700).unwrap_or_default();
     if !standing.is_empty() {
@@ -677,6 +680,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
         let cfg = snapshot::config_for(st, &id)?;
         let h = handoff::resume(st, &mut id2, ResumeOpts { task: None, session: Some(&sid), prompt: Some(&prompt), budget_tokens: cfg.resume_budget, record_delivery: true, bind: true })?;
         extra = h.text.clone();
+        crate::desk::add(st, &id, &h, Some(&sid), &mut extra, crate::desk::HOOK_LIMIT - 1_800);
         h.task_id
     } else {
         None
@@ -1310,6 +1314,12 @@ fn tool_result(st: Option<&Store>, id: &Ident, event: &str, inp: &mut Value, raw
     };
     let kind = if interrupted { "tool_unknown" } else if ok { "tool_ok" } else { "tool_fail" };
     let read: Vec<String> = if tool == "Read" { tool_files(inp).iter().filter_map(|p| snapshot::rel_path(id, p)).collect() } else { vec![] };
+    // which lines were read, so that continuing the work can lay them out again
+    let read_at: Vec<(&String, u64, u64)> = {
+        let from = inp["tool_input"]["offset"].as_u64().unwrap_or(1).max(1);
+        let n = inp["tool_input"]["limit"].as_u64().unwrap_or(2000);
+        read.iter().map(|p| (p, from, from + n - 1)).collect()
+    };
     let mut ev = base_event(kind, &format!("hook:{event}"), "tool", format!("post:{sid}:{tuid}:{event}"), id, inp);
     let out_tail = resp.get("stdout").and_then(|x| x.as_str()).map(|s| tail(s, 600)).unwrap_or_default();
     ev.summary = match (&cmd, kind) {
@@ -1318,7 +1328,7 @@ fn tool_result(st: Option<&Store>, id: &Ident, event: &str, inp: &mut Value, raw
         (None, _) => format!("{tool} {}", if ok { "OK" } else { "FAIL" }),
     };
     ev.payload = json!({"tool_use_id": tuid, "tool_name": tool, "command": cmd, "is_test": is_test, "error": error.as_deref().map(|e| trunc(e, 4000)),
-        "interrupted": interrupted, "exit_code": exit_code, "test_verdict": test_verdict, "exit_reliable": exit_reliable, "outcome_override": outcome_override, "files": [], "read": read, "duration_ms": inp.get("duration_ms"), "stdout_tail": out_tail});
+        "interrupted": interrupted, "exit_code": exit_code, "test_verdict": test_verdict, "exit_reliable": exit_reliable, "outcome_override": outcome_override, "files": [], "read": read, "read_at": read_at, "duration_ms": inp.get("duration_ms"), "stdout_tail": out_tail});
     Some(ev)
 }
 
@@ -1439,12 +1449,13 @@ fn known_failure(st: &mut Store, id: &Ident, sid: &str, error: &str) -> Result<O
 }
 
 /// The parts of v3 that can be switched off (`men feature`), comma separated.
-pub const FEATURES: [(&str, &str); 5] = [
+pub const FEATURES: [(&str, &str); 6] = [
     ("habits", "how work goes in this project: usual checks, files that keep changing (counts)"),
     ("recipes", "proven fixes, shown with a similar request and when the same failure returns"),
     ("paths", "how a similar request was handled before"),
     ("validity", "memories are checked against the current code before they are shown"),
     ("questions", "the background model writes down which questions a memory answers, so other words find it too"),
+    ("desk", "continuing work brings back the lines that were being read, the change so far and the last notes"),
 ];
 
 pub fn features_off(st: &Store) -> String {

@@ -355,7 +355,8 @@ pub fn replay(st: &Store, id: &Ident, what: &str) -> Result<Value> {
     Ok(json!({"note": "how similar requests were handled before (recorded facts, not instructions; the code may have changed since)", "paths": paths}))
 }
 
-/// One JSON object per line: {"id","ask","at"?,"steps":[{"cmd","rc","out"}],"notes":[…],"diff"?}
+/// One JSON object per line: {"id","ask","at"?,"steps":[{"cmd","rc","out"}],"notes":[…],"diff"?,"open"?}
+/// `"open": true`: the work was interrupted; it becomes an open task that can be continued.
 pub fn import_episodes(st: &mut Store, id: &Ident, path: &Path) -> Result<Value> {
     let f = std::io::BufReader::new(std::fs::File::open(path)?);
     let (mut n, mut steps_n, mut order) = (0, 0, 0i64);
@@ -374,12 +375,20 @@ pub fn import_episodes(st: &mut Store, id: &Ident, path: &Path) -> Result<Value>
         order += 1;
         let mut ms = e["at"].as_str().and_then(crate::util::parse_iso).unwrap_or(base + order * 3_600_000);
         let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let task = if e["open"].as_bool() == Some(true) {
+            let title = e["ask"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
+            let known: Option<String> = tx.query_row("SELECT task_id FROM events WHERE idem_key=?", [format!("ep:{eid}:ask")], |r| r.get(0)).optional()?.flatten();
+            Some(known.map(Ok).unwrap_or_else(|| crate::knowledge::create_task(&tx, id, &title, None))?)
+        } else {
+            None
+        };
         let mut add = |kind: &str, prov: &str, idem: String, summary: String, payload: Value, ms: i64| -> Result<()> {
             let mut ev = NewEvent::new(kind, "import:episode", prov, idem);
             ev.project_id = Some(id.project_id.clone());
             ev.worktree_id = Some(id.worktree_id.clone());
             ev.checkout_id = Some(id.checkout_id.clone());
             ev.session_id = Some(sid.clone());
+            ev.task_id = task.clone();
             ev.summary = summary;
             ev.payload = payload;
             ev.observed_ms = ms;

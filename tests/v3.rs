@@ -445,3 +445,44 @@ fn checkpoints_are_packed_read_back_and_forgotten() {
     assert_eq!(o.code, 0, "{} {}", o.stdout, o.stderr);
     assert!(!read().to_string().contains("kornjača"));
 }
+
+#[test]
+fn continuing_lays_out_what_was_being_read() {
+    let e = Env::new("desk");
+    let r = repo(&e);
+    let long: String = (1..=300).map(|i| format!("value_{i} = {i}\n")).collect();
+    fs::write(r.join("src/table.py"), &long).unwrap();
+    let key = format!("sk-ant-api03-{}", "Zq7Xw2Lm9Rt4Bv6Nc8Kd".repeat(5)); // not a real key
+    fs::write(r.join("src/conf.py"), format!("API = '{key}'\nport = 1\n")).unwrap();
+    fs::write(r.join(".env"), "TOKEN=abcdefabcdef\n").unwrap();
+    git(&r, &["add", "-A"]);
+    git(&r, &["commit", "-qm", "more"]);
+    e.session(&r, "s1", "the table of values has a wrong entry in the middle, find it and fix it");
+    let read = |t: &str, p: &str, from: u64, n: u64| {
+        let i = json!({"file_path": r.join(p), "offset": from, "limit": n});
+        e.hook(&r, "PreToolUse", json!({"session_id": "s1", "tool_name": "Read", "tool_use_id": t, "tool_input": i}));
+        e.hook(&r, "PostToolUse", json!({"session_id": "s1", "tool_name": "Read", "tool_use_id": t, "tool_input": i, "tool_response": {"ok": true}}));
+    };
+    read("a", "src/table.py", 100, 20);
+    read("b", "src/conf.py", 1, 5);
+    read("c", ".env", 1, 5);
+    e.bash(&r, "s1", "d", "sed -n 200,210p src/table.py");
+    e.bash(&r, "s1", "f", "head -3 /etc/hosts");
+    e.edit(&r, "s1", "g", "src/other.py", "def other():\n    return 2\n");
+    // the file moves on after it was read: the desk shows it as it is now
+    fs::write(r.join("src/table.py"), long.replace("value_105 = 105\n", "value_105 = 'now'\n")).unwrap();
+
+    let c = e.men(&r, &["resume"]);
+    assert!(c.contains("src/table.py lines 100-119 of 300") && c.contains("  105  value_105 = 'now'"), "{c}");
+    assert!(c.contains("src/table.py lines 200-210 of 300") && c.contains("+    return 2"), "{c}");
+    assert!(!c.contains(&key) && !c.contains("abcdefabcdef") && !c.contains("localhost"), "nothing secret, nothing from outside: {c}");
+    assert!(c.len() <= 9_800, "{}", c.len());
+    // after a compaction the context is gone, so the same session gets it too
+    let c = e.hook_ctx(&r, "SessionStart", json!({"session_id": "s1", "source": "compact"}));
+    assert!(c.contains("On the desk when the work stopped") && c.len() <= 9_800, "{c}");
+    // a fresh start does not pay for it
+    let c = e.hook_ctx(&r, "SessionStart", json!({"session_id": "s2", "source": "startup"}));
+    assert!(!c.contains("On the desk"), "{c}");
+    e.men(&r, &["feature", "desk", "off"]);
+    assert!(!e.men(&r, &["resume"]).contains("On the desk"));
+}
