@@ -27,3 +27,7 @@ No gain: stop and change the approach before going on. All results are published
 **Tuning.** Thresholds were chosen only on the history of these repositories (`tune_paths.py`: each past request
 looked up among the ones before it), never on the targets. The memories written for the targets were checked for
 defects of form, not adjusted.
+
+**Before the first run** three defects of form were found by reading the generated memories and fixed by general
+rules: symptoms that name nothing ("could not compile … due to 7 errors"), the same check listed twice, paths
+outside the project in "also read". Recipes and counts were then made again from the same history.

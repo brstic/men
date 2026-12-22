@@ -41,6 +41,10 @@ pub fn symptom_key(project: &str, err: &str) -> Option<String> {
             Regex::new(r"\s+").unwrap(),
         ]
     });
+    // totals and stack frames look the same for every failure; an error in a scratch file is not the project's
+    if crate::util::says_nothing(err) || err.trim().starts_with("/tmp/") || err.trim().starts_with("/private/tmp/") {
+        return None;
+    }
     let l = err.to_lowercase();
     let l = r[0].replace_all(&l, "#");
     let l = r[1].replace_all(&l, "$1");

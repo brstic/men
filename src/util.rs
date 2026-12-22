@@ -227,17 +227,45 @@ pub fn crash_point(name: &str) {
 
 /// Most informative line of a failure output (assertion / error line), for short summaries.
 pub fn salient_error(e: &str) -> String {
+    static NAMED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let named = NAMED.get_or_init(|| {
+        regex::Regex::new(r"(?x)
+            \b[A-Z]\w*(?:Error|Exception|Failure)\b:\s*\S      # Python, JS, Java: TypeError: …
+            | ^error(?:\[E\d+\]|\sTS\d+)?:\s*\S               # rustc, tsc
+            | \bTS\d{4}:\s | \bpanicked\ at\b | ^panic:\s
+            | ^\S+\.go:\d+:\d+:\s | ^fatal:\s | ^ModuleNotFound").unwrap()
+    });
     let lines: Vec<&str> = e.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.chars().all(|c| c == '-' || c == '=')).collect();
     let find = |keys: &[&str]| lines.iter().rev().find(|l| {
         let x = l.to_lowercase();
-        keys.iter().any(|k| x.contains(k)) && !x.starts_with("ran ")
+        keys.iter().any(|k| x.contains(k)) && !x.starts_with("ran ") && !says_nothing(l)
     });
-    let pick = find(&["error:", "assertionerror", "assert", "panicked", "exception", "expected"])
+    // compilers put the cause first and a summary last; interpreters put the cause last
+    let compiler = lines.iter().any(|l| l.starts_with("error[E") || l.contains(" error TS") || l.starts_with("error: could not compile"));
+    let hit = |l: &&&str| named.is_match(l) && !says_nothing(l);
+    let first = if compiler { lines.iter().find(hit) } else { lines.iter().rev().find(hit) };
+    let pick = first
+        .or_else(|| find(&["error:", "assertionerror", "assert", "panicked", "exception", "expected"]))
         .or_else(|| find(&["error", "fail", "not found", "denied"]))
         .or(lines.last())
-        .map(|s| s.to_string())
+        .map(|s| s.trim_start_matches("E ").trim().to_string())
         .unwrap_or_default();
     one_line(&pick, 160)
+}
+
+/// A line of an error output that reports a failure but not what failed: totals, "aborting", stack frames.
+pub fn says_nothing(l: &str) -> bool {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        regex::Regex::new(r"(?xi)
+            could\ not\ compile | aborting\ due\ to | test\ failed,\ to\ rerun | ^error:\s*\d+\ (?:target|test)s?\ failed
+            | during\ handling\ of\ the\ above | direct\ cause\ of\ the\ following | ^test\ result: | ^test(?:s|\ suites):\s*\d+
+            | ^=*\s*\d+\ (?:failed|passed|failing|passing|errors?)\b | ^at\s\S.*[:)]\d* | ^npm\ (?:err|error|notice|warn)
+            | ^expected(?:\ value\ to\ be|\ mock\ function\ .*)?:?$ | ^received:? | ^(?:\S+:\d+:\s*)?assertionerror:?$ | ^>?\s*\d+\s*\|
+            | \d+/\d+\ tests\ passed | ^expect\(received | test\ suite\ failed\ to\ run | ^for\ more\ information | ^ran\ all\ test | ^</ | ^assertionerror:\s*expected\ \{$
+            | ^process\ completed | ^command\ failed | ^make.*\*\*\* | ^exit\ (?:code|status)").unwrap()
+    })
+    .is_match(l.trim())
 }
 
 /// Text that arrives in the user role but was not typed by the user (compaction summaries,
@@ -267,6 +295,14 @@ mod tests {
         let ms = 1_764_400_000_123;
         assert_eq!(parse_iso(&iso(ms)), Some(ms));
         assert_eq!(&iso(0)[..10], "1970-01-01");
+    }
+    #[test]
+    fn the_line_that_says_what_failed() {
+        assert_eq!(salient_error("error[E0308]: mismatched types\n --> src/a.rs:3:5\nerror: aborting due to 1 previous error\nerror: could not compile `x` (lib) due to 1 previous error"), "error[E0308]: mismatched types");
+        assert_eq!(salient_error("E       TypeError: bad thing 'x'\n\ntests/a.py:4: TypeError\n==== 1 failed, 4 passed in 1.2s ===="), "TypeError: bad thing 'x'");
+        assert_eq!(salient_error("thread 'a' panicked at src/x.rs:1:2:\ntest result: FAILED. 0 passed; 1 failed\nerror: test failed, to rerun pass `--lib`"), "thread 'a' panicked at src/x.rs:1:2:");
+        assert_eq!(salient_error("AssertionError: header length mismatch\nnpm ERR! Test failed."), "AssertionError: header length mismatch");
+        assert!(says_nothing("Tests: 1 failed, 3 skipped") && says_nothing("tests/a.py:41: AssertionError") && !says_nothing("KeyError: 'bad index'"));
     }
     #[test]
     fn ids_sort() {

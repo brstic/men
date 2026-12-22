@@ -145,7 +145,7 @@ impl Trail {
     pub fn brief(&self) -> String {
         let mut l = vec![format!(" - {} [{}] “{}”", self.ask_id, self.when, one_line(&self.ask, 150))];
         l.push(format!("   changed: {}", list(&self.changed, 5)));
-        let only_read: Vec<String> = self.opened_ranked().into_iter().filter(|p| !self.changed.contains(p)).collect();
+        let only_read: Vec<String> = self.opened_ranked().into_iter().filter(|p| !self.changed.contains(p) && !p.starts_with('/')).collect();
         if !only_read.is_empty() {
             l.push(format!("   also read: {}", list(&only_read, 4)));
         }
@@ -240,10 +240,13 @@ pub fn habits(st: &Store, project: &str, root: &str) -> Result<Option<Value>> {
     }
     let mut runs: Vec<_> = runs.into_iter().filter(|(_, (k, _))| *k >= 2).collect();
     runs.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    // `cargo test` already says `cargo test some_filter`
+    let heads: Vec<String> = runs.iter().map(|r| r.0.clone()).collect();
+    runs.retain(|(r, _)| !heads.iter().any(|h| h != r && r.starts_with(&format!("{h} "))));
     // half of the earlier requests touched it: on past work such a file was needed again in ~55% of cases
     let mut fs: Vec<_> = files.into_iter().filter(|(_, k)| *k * 2 >= n && *k >= 3).collect();
     fs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut never: Vec<_> = bad.into_iter().filter(|(r, (k, e))| *k >= 2 && !good.contains(r) && !e.is_empty()).collect();
+    let mut never: Vec<_> = bad.into_iter().filter(|(r, (k, e))| *k >= 2 && r.contains(' ') && !good.contains(r) && !e.is_empty() && !crate::util::says_nothing(e)).collect();
     never.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
     if runs.is_empty() && fs.is_empty() {
         return Ok(None);
