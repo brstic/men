@@ -21,6 +21,7 @@ mod ident;
 mod indexer;
 mod integrate;
 mod journal;
+mod judge;
 mod knowledge;
 mod maintain;
 mod mcp;

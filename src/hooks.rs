@@ -263,6 +263,7 @@ struct Ctx {
     event: String,
     /// when the hook was called, ms: part of a session start's key, wherever it is written
     started: i64,
+    agent: String,
 }
 
 fn report(d: &Durability) -> Option<String> {
@@ -300,7 +301,7 @@ fn watchdog(event: &str, agent: &str, home: PathBuf, raw: String, started: i64) 
     let limit = limit_ms(&event, &home);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(limit));
-        if ANSWERED.load(std::sync::atomic::Ordering::SeqCst) {
+        if SAVED.load(std::sync::atomic::Ordering::SeqCst) || ANSWERED.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let (mut event, mut inp) = (event, serde_json::from_str::<Value>(&raw).unwrap_or(json!({})));
@@ -356,6 +357,9 @@ fn upgrading(home: &std::path::Path) -> bool {
     matches!(store::FileLock::try_lock(&home.join("locks").join("upgrade.lock"), true), Ok(None))
 }
 
+/// The hook's own work is done and on the disk; what follows is only waiting for the judge.
+static SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn run_inner(event: &str, global: bool, agent: &str) -> (String, i32) {
     if std::env::var("MEN_IN_HOOK").is_ok() {
         return (String::new(), 0); // recursion guard (e.g. nested claude started from a Bash tool)
@@ -363,8 +367,44 @@ fn run_inner(event: &str, global: bool, agent: &str) -> (String, i32) {
     let mut raw = String::new();
     let _ = std::io::stdin().take(8 * 1024 * 1024).read_to_string(&mut raw);
     let home = store::home();
-    let project_dir = std::env::var("CLAUDE_PROJECT_DIR").ok();
     let started = now_ms();
+    let (out, code) = record(event, global, agent, &home, raw.clone(), started);
+    let before_command = event == "PreToolUse" && out.is_empty() && raw.contains("\"Bash\"");
+    if agent != "claude" || !(before_command || matches!(event, "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure")) {
+        return (out, code);
+    }
+    SAVED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let inp: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let sid = json_str(&inp, "session_id").unwrap_or_default();
+    if before_command {
+        return match crate::judge::objection(&home, &sid, started, &json_str(&inp, "tool_use_id").unwrap_or_default()) {
+            Some(t) => (
+                json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                    "permissionDecisionReason": format!("{t}The command was not run. Do it in line with the record; if the user asked for exactly this or the record no longer holds, run the same command again and tell the user.")}}).to_string(),
+                0,
+            ),
+            None => (out, code),
+        };
+    }
+    let late = if sid.is_empty() { String::new() } else { crate::judge::collect(&home, &sid, started, event == "UserPromptSubmit") };
+    (add_context(out, event, &late), code)
+}
+
+/// Adds text to what a hook hands to the agent, keeping whatever else its answer says.
+fn add_context(out: String, event: &str, text: &str) -> String {
+    if text.is_empty() {
+        return out;
+    }
+    let Ok(mut v) = serde_json::from_str::<Value>(&out) else { return if out.is_empty() { out_context(event, text) } else { out } };
+    let had = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").to_string();
+    v["hookSpecificOutput"]["hookEventName"] = json!(event);
+    v["hookSpecificOutput"]["additionalContext"] = json!(format!("{text}{had}"));
+    v.to_string()
+}
+
+fn record(event: &str, global: bool, agent: &str, home: &std::path::Path, raw: String, started: i64) -> (String, i32) {
+    let home = home.to_path_buf();
+    let project_dir = std::env::var("CLAUDE_PROJECT_DIR").ok();
     watchdog(event, agent, home.clone(), raw.clone(), started);
     // the resident process answers with the store already open; without it the work is done right here
     if let Some(r) = crate::daemon::ask(&home, event, global, agent, project_dir.as_deref(), &raw, started) {
@@ -407,7 +447,7 @@ pub fn handle(home: &std::path::Path, store: &mut Option<Store>, event: &str, gl
     }
     let sid = json_str(&inp, "session_id").unwrap_or_default();
     let cwd = json_str(&inp, "cwd").map(PathBuf::from).or_else(|| project_dir.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let mut c = Ctx { home: home.to_path_buf(), st: store.take(), id: None, inp, raw, event, started };
+    let mut c = Ctx { home: home.to_path_buf(), st: store.take(), id: None, inp, raw, event, started, agent: agent.to_string() };
     let (out, code) = handle_event(&mut c, &cwd, global, project_dir);
     *store = c.st.take();
     if agent == "claude" { (out, code) } else { (crate::agents::outward(agent, theirs, home, &sid, out), code) }
@@ -536,9 +576,12 @@ fn auto_init(st: &Store, home: &std::path::Path, cwd: &std::path::Path) -> Optio
 
 pub(crate) fn spawn_background(args: &[&str]) {
     // Detached worker for bounded background work (scan + index). Never waits.
-    if std::env::var("MEN_NO_BACKGROUND").is_ok() {
-        return;
+    if std::env::var("MEN_NO_BACKGROUND").is_err() {
+        spawn_detached(args);
     }
+}
+
+pub(crate) fn spawn_detached(args: &[&str]) {
     if let Ok(exe) = std::env::current_exe() {
         let mut cmd = std::process::Command::new(exe);
         cmd.args(args).env("MEN_IN_HOOK", "1").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -758,6 +801,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
     ev.payload = json!({"chars": prompt.len(), "continue": cont});
     let d = append_or_spool(&home, Some(st), &mut ev);
     crate::util::mark("user_prompt: event appended");
+    let judged = c.agent == "claude" && matches!(d, Durability::Committed(_)) && !prompt.trim_start().to_lowercase().starts_with("men ") && crate::judge::start(st, &id, &sid, &ev.id, &crate::policy::redact(&prompt, "prompt").0);
     // A task named after a trivial first prompt ("does it work?") takes the first substantive request as its title.
     if let (Some(t), false) = (&task_id, crate::cmdclass::is_trivial_prompt(&prompt)) {
         let cur: Option<String> = st.conn.query_row("SELECT title FROM tasks WHERE id=?", [t], |r| r.get(0)).ok();
@@ -842,7 +886,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
     crate::util::mark("user_prompt: statements extracted");
     crate::daemon::flush_ahead(&home); // everything the user said is committed; from here on only search
     if extra.is_empty() || extra.contains("MEN already recorded") {
-        let d = delta(st, &id, &sid, &prompt, false)?;
+        let d = delta(st, &id, &sid, &prompt, false, if judged { Part::Rest } else { Part::All })?;
         crate::util::mark("user_prompt: delta recall");
         extra.push_str(&d);
     }
@@ -859,20 +903,33 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
 /// Similarity of meaning above which an earlier request counts as "the same kind of task".
 const PATH_MIN_COS: f32 = 0.70;
 
+/// Which part of the addition: the records are chosen by the judge (judge.rs) when it can be asked.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Part {
+    All,
+    Records,
+    Rest,
+}
+
 /// Small relevant context delta (budget ~250 tokens). Same evidence is re-sent only if changed
 /// or after a context reset (epoch bump on compact/clear/resume).
-pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool) -> Result<String> {
+pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool, part: Part) -> Result<String> {
     let off = features_off(st);
     let cfg = snapshot::config_for(st, id)?;
     let budget = cfg.delta_budget;
     let epoch: i64 = st.conn.query_row("SELECT context_epoch FROM sessions WHERE id=?", [sid], |r| r.get(0)).unwrap_or(0);
     // hybrid when the resident encoder answers (a few ms), lexical otherwise; personal and global
     // knowledge (project_id NULL) is part of the project scope
-    let r = crate::recall::recall(
-        st,
-        id,
-        &crate::recall::RecallArgs { query: prompt, kind: Some("memory"), scope: "project", as_of: None, budget: 900, cursor: 0, limit: 8, lexical_only: false },
-    )?;
+    let r = if part == Part::Rest {
+        json!({"results": []})
+    } else {
+        crate::recall::recall(
+            st,
+            id,
+            &crate::recall::RecallArgs { query: prompt, kind: Some("memory"), scope: "project", as_of: None, budget: 900, cursor: 0, limit: 8, lexical_only: false },
+        )?
+    };
+    let rest = part != Part::Records;
     crate::util::mark("delta: recall done");
     // the trial (see trial.rs): for some prompts the additions are only noted, not shown
     let held = !dry && crate::trial::held_back(crate::trial::percent(st), &format!("{sid}:{}", sha256_hex(prompt.as_bytes())));
@@ -889,7 +946,7 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool) -> 
     let mut tried_tokens = 0;
     // people / servers / devices named in the prompt: a short card each
     let mut cards = vec![];
-    for eid in crate::entities::named_in(st, prompt, 3).unwrap_or_default() {
+    for eid in if rest { crate::entities::named_in(st, prompt, 3).unwrap_or_default() } else { vec![] } {
         let prev = seen(st, &format!("ent:{eid}"));
         let Some(card) = crate::entities::card(st, &eid)? else { continue };
         let ver = format!("{}:{}", card["mentions"], card["memories"].as_array().map(|a| a.len()).unwrap_or(0));
@@ -961,7 +1018,7 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool) -> 
     // how a similar request was handled before (only a clearly similar one, once per context)
     let mut path_lines = vec![];
     let mut habit = String::new();
-    if !off.contains("habits") && !crate::cmdclass::is_trivial_prompt(prompt) && seen(st, "habits").is_none() {
+    if rest && !off.contains("habits") && !crate::cmdclass::is_trivial_prompt(prompt) && seen(st, "habits").is_none() {
         if let Some(h) = crate::replay::habit_lines(st, id) {
             tried_tokens += crate::util::est_tokens(&h);
             tried.push("habits".into());
@@ -971,7 +1028,7 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool) -> 
             }
         }
     }
-    if !off.contains("paths") && !crate::cmdclass::is_trivial_prompt(prompt) && prompt.chars().count() >= 40 {
+    if rest && !off.contains("paths") && !crate::cmdclass::is_trivial_prompt(prompt) && prompt.chars().count() >= 40 {
         let root = id.loc.root.to_string_lossy().to_string();
         for (eid, _) in crate::replay::similar(st, id, prompt, Some(sid), 3, PATH_MIN_COS).unwrap_or_default() {
             let item = format!("path:{eid}");
@@ -1023,7 +1080,7 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool) -> 
     }
     // a request for a credential: name the matching vault entries (never values)
     let mut vault_lines = vec![];
-    if crate::vault::asks_for_credentials(prompt) {
+    if rest && crate::vault::asks_for_credentials(prompt) {
         for v in crate::vault::find(prompt, Some(&id.project_id), false, 4).unwrap_or_default() {
             vault_lines.push(format!(" - {}", crate::vault::line(&v)));
         }
@@ -1095,6 +1152,11 @@ fn pre_tool(c: &mut Ctx) -> Result<(String, i32)> {
                 .to_string(),
                 0,
             ));
+        }
+    }
+    if c.agent == "claude" && tool == "Bash" {
+        if let (Some(st), Some(cmd)) = (c.st.as_ref(), cmd.as_deref()) {
+            crate::judge::start_action(st, &id, &sid, &tuid, cmd);
         }
     }
     // Strict mode preflight (only at this supported boundary, only for mutations).
@@ -1396,6 +1458,12 @@ fn post_tool(c: &mut Ctx) -> Result<(String, i32)> {
         // Unknown set of files may have changed: background reconciliation scan attributes with uncertainty.
         spawn_background(&["drain", "--scan", "--cwd", &id.loc.root.to_string_lossy(), "--budget-ms", "15000", "--session", &sid, "--tool-use-id", &tuid]);
     }
+    if c.agent == "claude" && kind != "tool_fail" {
+        if let (Some(st), Some(t)) = (c.st.as_ref(), crate::judge::change_text(&tool, &c.inp["tool_input"])) {
+            let what = if files_changed.is_empty() { "files, through the shell".to_string() } else { files_changed.join(", ") };
+            crate::judge::changed(st, &id, &sid, &tuid, &what, &t, false);
+        }
+    }
     if let Some(m) = report(&d) {
         return Ok((json!({"systemMessage": m}).to_string(), 0));
     }
@@ -1449,7 +1517,8 @@ fn known_failure(st: &mut Store, id: &Ident, sid: &str, error: &str) -> Result<O
 }
 
 /// The parts of v3 that can be switched off (`men feature`), comma separated.
-pub const FEATURES: [(&str, &str); 6] = [
+pub const FEATURES: [(&str, &str); 7] = [
+    ("judge", "for every request a model reads the titles of all records and names the ones that matter"),
     ("habits", "how work goes in this project: usual checks, files that keep changing (counts)"),
     ("recipes", "proven fixes, shown with a similar request and when the same failure returns"),
     ("paths", "how a similar request was handled before"),
@@ -1458,10 +1527,13 @@ pub const FEATURES: [(&str, &str); 6] = [
     ("desk", "continuing work brings back the lines that were being read, the change so far and the last notes"),
 ];
 
+/// Off until somebody switches them on: they showed no gain when measured (docs/BENCHMARKS.md).
+pub const UNPROVEN: &str = "habits,paths,desk";
+
 pub fn features_off(st: &Store) -> String {
     match std::env::var("MEN_FEATURES_OFF") {
         Ok(v) => v,
-        Err(_) => st.meta_get("features_off").ok().flatten().unwrap_or_default(),
+        Err(_) => st.meta_get("features_off").ok().flatten().unwrap_or_else(|| UNPROVEN.into()),
     }
 }
 
@@ -1469,7 +1541,7 @@ pub fn set_feature(st: &Store, name: &str, on: bool) -> Result<()> {
     if !FEATURES.iter().any(|f| f.0 == name) {
         anyhow::bail!("unknown feature: {name} ({})", FEATURES.map(|f| f.0).join(", "));
     }
-    let mut off: Vec<String> = st.meta_get("features_off")?.unwrap_or_default().split(',').filter(|x| !x.is_empty() && *x != name).map(String::from).collect();
+    let mut off: Vec<String> = st.meta_get("features_off")?.unwrap_or_else(|| UNPROVEN.into()).split(',').filter(|x| !x.is_empty() && *x != name).map(String::from).collect();
     if !on {
         off.push(name.into());
     }
@@ -1583,6 +1655,10 @@ fn stop(c: &mut Ctx) -> Result<(String, i32)> {
         spawn_background(&["consolidate", "--session", &sid]);
     }
     let Some(st) = c.st.as_mut() else { return Ok((String::new(), 0)) };
+    if c.agent == "claude" {
+        // what was changed since the last look; an objection comes with the next message
+        crate::judge::changed(st, &id, &sid, &format!("stop{}", now_ms()), "", "", true);
+    }
     let task: Option<String> = st.conn.query_row("SELECT active_task FROM sessions WHERE id=?", [&sid], |r| r.get(0)).ok().flatten();
     let Some(task) = task else { return Ok((String::new(), 0)) };
     let last_cp: i64 = st.conn.query_row("SELECT COALESCE(MAX(created_ms),0) FROM checkpoints WHERE task_id=?", [&task], |r| r.get(0)).unwrap_or(0);

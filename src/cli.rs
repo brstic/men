@@ -269,7 +269,18 @@ pub enum Cmd {
         #[arg(long)]
         failure: bool,
     },
-    /// Parts of MEN that can be switched off: habits, recipes, paths, validity
+    /// Choose the records that matter for a request (internal; --ask <file> only prints the choice)
+    #[command(hide = true)]
+    Judge {
+        #[arg(long)]
+        job: Option<PathBuf>,
+        #[arg(long)]
+        ask: Option<PathBuf>,
+        /// the text is a command: what it goes against
+        #[arg(long)]
+        action: bool,
+    },
+    /// Parts of MEN that can be switched on and off
     Feature {
         name: Option<String>,
         /// on | off
@@ -991,6 +1002,19 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
             }
         }
+        Cmd::Judge { job, ask, action } => {
+            if let Some(p) = job {
+                crate::judge::run_job(&p)?;
+            } else if let Some(p) = ask {
+                let (st, id) = open_id(&cli.cwd)?;
+                let v: Value = serde_json::from_slice(&fs::read(p)?)?;
+                let before = v["before"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+                let t = now_ms();
+                let q = crate::judge::Ask { prompt: v["prompt"].as_str().unwrap_or(""), before, at: v["at"].as_i64() };
+                let picks = if action { json!(crate::judge::against(&st, &id, &q)?) } else { json!(crate::judge::choose(&st, &id, &q)?) };
+                println!("{}", json!({"picks": picks, "ms": now_ms() - t}));
+            }
+        }
         Cmd::Preview { prompt, failure } => {
             let (mut st, id) = open_id(&cli.cwd)?;
             if failure {
@@ -998,7 +1022,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 return Ok(0);
             }
             crate::embed::set_mode(crate::embed::Mode::RemoteThenLocal);
-            print!("{}", crate::hooks::delta(&mut st, &id, "preview", &prompt.join(" "), true)?);
+            print!("{}", crate::hooks::delta(&mut st, &id, "preview", &prompt.join(" "), true, crate::hooks::Part::All)?);
         }
         Cmd::Feature { name, state } => {
             let st = Store::open(5000)?;
@@ -1689,7 +1713,7 @@ pub fn run(cli: Cli) -> Result<i32> {
         Cmd::Vault { action, args } => return vault_cmd(&cli.cwd, j, &action, &args),
         Cmd::Settings { action, args } => {
             let st = Store::open(5000)?;
-            const KEYS: &[&str] = &["llm_consolidation", "llm_daily_limit", "auto_backup_hours", "auto_backup_dest", "auto_backup_dest2", "auto_review", "llm_model", "llm_effort", "review_model", "review_effort"];
+            const KEYS: &[&str] = &["llm_consolidation", "llm_daily_limit", "judge_model", "judge_daily_limit", "auto_backup_hours", "auto_backup_dest", "auto_backup_dest2", "auto_review", "llm_model", "llm_effort", "review_model", "review_effort"];
             match action.as_str() {
                 "get" => {
                     let mut o = serde_json::Map::new();
@@ -1709,10 +1733,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                     }
                     let v = args[1].as_str();
                     let valid = match args[0].as_str() {
-                        "llm_model" | "review_model" => crate::consolidate::MODELS.contains(&v) || v.starts_with("claude-"),
+                        "llm_model" | "review_model" | "judge_model" => crate::consolidate::MODELS.contains(&v) || v.starts_with("claude-"),
                         "llm_effort" | "review_effort" => crate::consolidate::EFFORTS.contains(&v),
                         "llm_consolidation" | "auto_review" => ["on", "off"].contains(&v),
                         "llm_daily_limit" => v.parse::<i64>().map(|n| (1..=500).contains(&n)).unwrap_or(false),
+                        "judge_daily_limit" => v.parse::<i64>().map(|n| (0..=5000).contains(&n)).unwrap_or(false),
                         _ => true,
                     };
                     if !valid {

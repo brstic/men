@@ -450,6 +450,7 @@ fn checkpoints_are_packed_read_back_and_forgotten() {
 fn continuing_lays_out_what_was_being_read() {
     let e = Env::new("desk");
     let r = repo(&e);
+    e.men(&r, &["feature", "desk", "on"]); // off by default: no gain when measured
     let long: String = (1..=300).map(|i| format!("value_{i} = {i}\n")).collect();
     fs::write(r.join("src/table.py"), &long).unwrap();
     let key = format!("sk-ant-api03-{}", "Zq7Xw2Lm9Rt4Bv6Nc8Kd".repeat(5)); // not a real key
@@ -485,4 +486,115 @@ fn continuing_lays_out_what_was_being_read() {
     assert!(!c.contains("On the desk"), "{c}");
     e.men(&r, &["feature", "desk", "off"]);
     assert!(!e.men(&r, &["resume"]).contains("On the desk"));
+}
+
+/// A stand-in for `claude -p`: names the records whose title contains $PICK, after $SLOW seconds; $AGAINST
+/// makes it object. What it was asked is kept in asked.txt.
+fn fake_claude(e: &Env) -> String {
+    let p = e.base.join("claude.sh");
+    let asked = e.base.join("asked.txt");
+    fs::write(&p, format!(r##"#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = "--system-prompt-file" ] && list="$2"; shift; done
+q=$(cat); echo "$q" >> {asked}; echo "=====" >> {asked}
+conf={conf}; . $conf
+sleep ${{SLOW:-0}}
+[ -n "$DOWN" ] && {{ echo "boom"; exit 1; }}
+n=$( (cat "$list"; echo "$q") | grep "$PICK" | head -1 | sed 's/\..*//')
+case "$q" in *'"against"'*) [ -n "$AGAINST" ] && a="{{\\\"n\\\":$n,\\\"why\\\":\\\"$AGAINST\\\"}}"; r="{{\\\"against\\\":[$a],\\\"needed\\\":[]}}";; *) r="{{\\\"needed\\\":[$n]}}";; esac
+echo "{{\"is_error\":false,\"result\":\"$r\"}}"
+"##, asked = asked.display(), conf = e.base.join("conf.sh").display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p.to_string_lossy().into()
+}
+
+fn judged(e: &mut Env) {
+    let c = fake_claude(e);
+    e.extra.push(("MEN_CLAUDE_BIN".into(), c));
+    e.extra.push(("MEN_JUDGE".into(), "1".into()));
+}
+
+fn conf(e: &Env, s: &str) {
+    fs::write(e.base.join("conf.sh"), s).unwrap();
+}
+
+#[test]
+fn a_model_names_the_records_that_matter() {
+    let mut e = Env::new("judge");
+    let r = repo(&e);
+    judged(&mut e);
+    e.tool(&r, "men_remember", json!({"kind": "decision", "text": "Releases go out only on Tuesdays", "rationale": "support is there"}));
+    e.tool(&r, "men_remember", json!({"kind": "fact", "text": "The parser reads UTF-8 headers"}));
+    conf(&e, "PICK=Tuesdays");
+    e.hook(&r, "SessionStart", json!({"session_id": "s1", "source": "startup"}));
+    // no word in common with the record: word search could not find it
+    let ask = |t: &str| e.hook_ctx(&r, "UserPromptSubmit", json!({"session_id": "s1", "prompt": t}));
+    let c = ask("ajde pusti to napolje");
+    assert!(c.contains("only on Tuesdays") && c.contains("why: support is there") && !c.contains("UTF-8"), "{c}");
+    assert!(!ask("ajde jos jednom").contains("Tuesdays"), "not twice in one context");
+    // a record added later is known at once, and one that no longer holds is not offered
+    e.tool(&r, "men_remember", json!({"kind": "decision", "text": "Archives are signed with minisign"}));
+    conf(&e, "PICK=minisign");
+    assert!(ask("spakuj").contains("minisign"));
+
+    // late answer: the prompt goes on, the records come with the next tool result, once
+    conf(&e, "PICK=UTF-8 SLOW=3");
+    e.extra.push(("MEN_JUDGE_WAIT_MS".into(), "600".into()));
+    let ask = |t: &str| e.hook(&r, "UserPromptSubmit", json!({"session_id": "s1", "prompt": t}));
+    let o = ask("sta sa zaglavljima");
+    assert!(o.millis < 3000 && !o.stdout.contains("UTF-8"), "{} ms {}", o.millis, o.stdout);
+    std::thread::sleep(std::time::Duration::from_millis(4500));
+    let tool = |t: &str| {
+        let i = json!({"file_path": r.join("src/other.py")});
+        e.hook_ctx(&r, "PostToolUse", json!({"session_id": "s1", "tool_name": "Read", "tool_use_id": t, "tool_input": i, "tool_response": {"ok": true}}))
+    };
+    assert!(tool("t1").contains("UTF-8 headers"));
+    assert_eq!(tool("t2"), "");
+
+    // the model cannot be reached: the prompt is recorded all the same and search answers
+    conf(&e, "DOWN=1");
+    e.extra.pop();
+    let ask = |t: &str| e.hook(&r, "UserPromptSubmit", json!({"session_id": "s1", "prompt": t}));
+    e.tool(&r, "men_remember", json!({"kind": "decision", "text": "Invoices are numbered per calendar year, never globally"}));
+    let c = ask("how are the invoices numbered per calendar year?").stdout;
+    assert!(c.contains("never globally"), "{c}");
+    let n: i64 = e.db().query_row("SELECT COUNT(*) FROM events WHERE kind='user_prompt'", [], |x| x.get(0)).unwrap();
+    assert_eq!(n, 5);
+    let left = fs::read_dir(e.home.join("judge/s1")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "nothing is left behind");
+}
+
+#[test]
+fn a_command_against_a_decision_is_stopped_once() {
+    let mut e = Env::new("against");
+    let r = repo(&e);
+    judged(&mut e);
+    e.tool(&r, "men_remember", json!({"kind": "constraint", "text": "Push only to the remote lan, never to origin"}));
+    conf(&e, "PICK=lan");
+    e.session(&r, "s1", "finish the parser");
+    let key = "api_key=sk-ant-api03-Zq7Xw2Lm9Rt4Bv6Nc8KdZq7Xw2Lm9Rt4Bv6Nc8Kd"; // not a real key
+    let pre = |t: &str, c: &str| e.hook(&r, "PreToolUse", json!({"session_id": "s1", "tool_name": "Bash", "tool_use_id": t, "tool_input": {"command": c}})).stdout;
+    // nothing against it
+    assert_eq!(pre("a", "git push lan main"), "");
+    conf(&e, "PICK=lan AGAINST='the record says lan, this goes to origin'");
+    let o = pre("b", &format!("{key} git push origin main"));
+    let v: Value = serde_json::from_str(&o).expect(&o);
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    let why = v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+    assert!(why.contains("never to origin") && why.contains("this goes to origin") && why.contains("run the same command again"), "{why}");
+    assert_eq!(pre("c", &format!("{key} git push origin main")), "", "the same command goes through the second time");
+    // commands that stay here are not looked at
+    let before = fs::read_to_string(e.base.join("asked.txt")).unwrap();
+    assert_eq!(pre("d", "git status"), "");
+    assert_eq!(fs::read_to_string(e.base.join("asked.txt")).unwrap(), before);
+    assert!(!before.contains("Zq7Xw2Lm9"), "secrets are redacted before anything is sent");
+
+    // a change of a file: looked at afterwards, without waiting
+    let i = json!({"file_path": r.join("src/other.py"), "content": "REMOTE = 'origin'\n"});
+    fs::write(r.join("src/other.py"), "REMOTE = 'origin'\n").unwrap();
+    let post = |t: &str, i: &Value| e.hook_ctx(&r, "PostToolUse", json!({"session_id": "s1", "tool_name": "Write", "tool_use_id": t, "tool_input": i, "tool_response": {"ok": true}}));
+    post("w1", &i);
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let c = post("w2", &i);
+    assert!(c.contains("one of the last changes seems to go against") && c.contains("never to origin"), "{c}");
 }
