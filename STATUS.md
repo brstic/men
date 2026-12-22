@@ -18,6 +18,12 @@ The user's measure is reliability on large projects, not speed. Results and how 
 - **Export** after a session has a budget and commits pages in groups (it kept a USB disk busy for minutes).
 - Secrets handed over in a sentence are recognized; older ones go to the vault on the first background run. What is already in
   the store in clear text is hidden when shown but **not rewritten**.
+- **Incident 2026-12-22 13:36**: a rehearsal on a clone of the store made its due automatic backup into the real destination
+  (the clone had kept the setting), replacing `manifest.json`, `tombstones.json` and `vault.db` there with its older state.
+  Put back the same hour from the real store; no real snapshot was lost. Now a copied store refuses
+  (`belongs_to_another` in `src/backup.rs`, test `a_copied_store_does_not_overwrite_the_backup_of_the_original`). The installed
+  v8 does not have this guard: clear `auto_backup_dest` in a clone. A full trial restore was stopped unfinished after
+  ~18 minutes (slow disk): the database and vault copies were checked, the objects were not.
 - Off by default, unproven: `habits`, `paths`, `desk`.
 - Open: the judge works only in Claude Code sessions (Codex, Gemini, Cursor get word search); beyond 8,000 records per
   project the oldest facts are reached by search only.
