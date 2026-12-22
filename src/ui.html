@@ -263,6 +263,7 @@ details.tech{margin-top:22px}details.tech>summary{font-size:13px;font-weight:500
     <button class="nav" id="nav-me" onclick="go('#/me')"></button>
     <button class="nav" id="nav-kb" onclick="go('#/knowledge')"></button>
     <button class="nav" id="nav-vault" onclick="go('#/vault')"></button>
+    <button class="nav" id="nav-impact" onclick="go('#/impact')"></button>
     <div class="sect">Projects</div>
     <div id="nav-projects"></div>
     <div class="sect"></div>
@@ -374,7 +375,7 @@ const pname=id=>(HOME?.projects||[]).find(p=>p.id==id)?.name||'';
 let route={v:'home'};
 // ids are interpolated into inline handlers: anything that did not come from MEN's own generator is reduced to id characters
 const sid=x=>String(x??'').replace(/[^\w.:#@-]/g,'');
-function parse(){ const h=location.hash.replace(/^#\/?/,'').split('/'); if(h[0]=='p'&&h[1]) return {v:'project',pid:sid(h[1]),tab:sid(h[2]||'overview'),arg:decodeURIComponent(h.slice(3).join('/'))}; if(h[0]=='system') return {v:'system'}; if(h[0]=='me') return {v:'me'}; if(h[0]=='vault') return {v:'vault'}; if(h[0]=='knowledge') return {v:'kb',arg:sid(h[1]||'')}; return {v:'home'} }
+function parse(){ const h=location.hash.replace(/^#\/?/,'').split('/'); if(h[0]=='p'&&h[1]) return {v:'project',pid:sid(h[1]),tab:sid(h[2]||'overview'),arg:decodeURIComponent(h.slice(3).join('/'))}; if(h[0]=='system') return {v:'system'}; if(h[0]=='impact') return {v:'impact'}; if(h[0]=='me') return {v:'me'}; if(h[0]=='vault') return {v:'vault'}; if(h[0]=='knowledge') return {v:'kb',arg:sid(h[1]||'')}; return {v:'home'} }
 function go(h){ if(location.hash==h) show(); else location.hash=h }
 window.addEventListener('hashchange',show);
 function sidebar(){
@@ -383,6 +384,7 @@ function sidebar(){
   $('#nav-me').innerHTML=svg('person')+'Me'+(HOME?.people?`<span class="cnt">${fmt(HOME.people)}</span>`:''); $('#nav-me').classList.toggle('on',route.v=='me');
   const rv=(HOME?.attention||[]).find(a=>a.type=='review'); $('#nav-kb').innerHTML=svg('bulb')+'Knowledge'+(rv?`<span class="cnt badge b-blue">${rv.n}</span>`:''); $('#nav-kb').classList.toggle('on',route.v=='kb');
   $('#nav-vault').innerHTML=svg('vault')+'Vault'; $('#nav-vault').classList.toggle('on',route.v=='vault');
+  $('#nav-impact').innerHTML=svg('check')+'Impact'; $('#nav-impact').classList.toggle('on',route.v=='impact');
   $('#nav-system').innerHTML=svg('gear')+'System'; $('#nav-help').innerHTML=svg('quest')+'How it works'; $('#nav-system').classList.toggle('on',route.v=='system');
   const PS=HOME?.projects||[], cut=window._allProj?PS.length:Math.max(6,PS.findIndex(p=>p.id==route.pid)+1);
   $('#nav-projects').innerHTML=PS.slice(0,cut).map(p=>`<button class="nav ${route.v=='project'&&route.pid==p.id?'on':''}" onclick="go('#/p/${p.id}/overview')"><span class="pdot" style="background:${pcol(p.id)}"></span><span class="pname">${esc(p.name)}</span>${p.last_ms&&Date.now()-p.last_ms<180000?'<span class="live"></span>':''}</button>`).join('')+(PS.length>cut||window._allProj&&PS.length>6?`<button class="nav dim small" onclick="window._allProj=!window._allProj;sidebar()" style="padding-left:16px">${window._allProj?'Show less':(PS.length-cut)+' more…'}</button>`:'')||'<div class="small dim" style="padding:6px 12px">no projects yet<br><code>men init</code></div>';
@@ -393,6 +395,7 @@ async function show(){ route=parse(); if(!HOME){ try{ HOME=await api('/api/home'
   if(route.v=='system') return renderSystem();
   if(route.v=='me') return renderMe();
   if(route.v=='vault') return renderVault();
+  if(route.v=='impact') return renderImpact();
   if(route.v=='kb') return renderKB();
   return renderProject(true) }
 // ---------- home ----------
@@ -567,6 +570,25 @@ async function tabTests(){ const r=await api('/api/tests?project='+route.pid); i
       <div class="dots" style="margin-top:12px">${t.runs.slice().reverse().map(x=>`<span class="tdot ${x.outcome}" title="${new Date(x.ended_ms).toLocaleString('en-US')} · ${(L[x.outcome]||[x.outcome])[0]} · ${(x.git_head||'').slice(0,8)}" onclick="openItem('${route.pid}','${sid(x.event_id)}')"></span>`).join('')}<span class="small dim" style="margin-left:6px">${pl(t.runs.length,'run','runs')}</span></div></div>`}).join('')}</div>`
    :'<div class="card empty" style="margin-top:18px"><b>No tests observed yet</b>As soon as Claude runs a test command, the outcome shows up here.</div>' }
 // ---------- system ----------
+// ---------- impact ----------
+async function renderImpact(){
+  const r=await api('/api/impact'); if(route.v!='impact') return; const t=r.trial||{}, hb=t.held_back_percent||0, n2=x=>(+x||0).toFixed(2);
+  const verdict={'not enough data':['Not enough data yet','gray'],'memory helps':['Helps','green'],'memory hurts':['Hurts','red'],'no clear difference yet':['No clear difference yet','gray']};
+  $('#view').innerHTML=`<header class="top"><h1>Impact</h1><div class="sub">Does memory help? In a share of your prompts MEN only notes what it would have added, and compares how the work went. Rules, personal knowledge and handoffs are never held back.</div></header>
+  <div class="grid g2" style="margin-top:18px">
+    <div class="card"><b class="small">Compare in this share of prompts</b><div class="seg small" style="margin-top:8px;display:flex">${[0,5,15,30].map(p=>`<button style="flex:1" class="${hb==p?'on':''}" onclick="impactHold(${p})">${p?p+'%':'Off'}</button>`).join('')}</div>
+      <div class="small muted" style="margin-top:8px">${hb?`${pl(t.turns_with_memory,'prompt','prompts')} with memory, ${fmt(t.turns_without)} without so far.`:'Off: everything relevant is added, nothing is compared.'}</div></div>
+    <div class="card"><b class="small">Added so far</b><div style="font-size:22px;font-weight:600;margin-top:4px">${fmt(t.added?.times||0)}<span class="small muted" style="font-weight:400"> times · about ${fmt(t.added?.tokens||0)} tokens</span></div>
+      <div class="small muted" style="margin-top:6px">${fmt(t.added?.recipes_at_failure||0)} at the moment a command failed · ${pl(t.demoted||0,'memory','memories')} moved back because work went worse with them</div></div>
+  </div>
+  <div class="card" style="margin-top:14px;overflow-x:auto"><table style="width:100%;border-collapse:collapse" class="small"><thead><tr class="dim" style="text-align:left"><th style="padding:6px 8px">Per prompt</th><th>With memory</th><th>Without</th><th>Difference (95%)</th><th></th></tr></thead><tbody>${(t.measures||[]).map(m=>{const v=verdict[m.verdict]||[m.verdict,'gray'], d=m.difference_95; return `<tr style="border-top:1px solid var(--sep,rgba(128,128,128,.18))"><td style="padding:8px">${esc(m.measure)}</td><td>${t.turns_with_memory?n2(m.with_memory):'—'}</td><td>${t.turns_without?n2(m.without):'—'}</td><td>${d?`${n2(d[0])} … ${n2(d[1])}`:'—'}</td><td><span class="badge b-${v[1]}">${esc(v[0])}</span></td></tr>`}).join('')}</tbody></table></div>
+  <div class="small dim" style="margin:22px 4px 8px;font-weight:600">What is added</div>
+  <div class="card" style="padding:4px 0">${(r.features||[]).map(f=>`<div class="row" style="padding:10px 16px;align-items:center"><div style="flex:1"><b class="small">${esc(f.name)}</b><div class="small muted">${esc(f.what)}</div></div><div class="seg small"><button class="${f.on?'on':''}" data-n="${esc(f.name)}" onclick="impactFeature(this.dataset.n,1)">On</button><button class="${f.on?'':'on'}" data-n="${esc(f.name)}" onclick="impactFeature(this.dataset.n,0)">Off</button></div></div>`).join('')}</div>
+  <div class="small dim" style="margin:22px 4px 8px;font-weight:600">Proven recipes <span style="opacity:.6">${fmt(r.recipes_total||0)}</span></div>
+  ${(r.recipes||[]).length?r.recipes.map(m=>`<div class="card" style="margin-bottom:8px;cursor:pointer" data-k="${esc(m.key)}" data-p="${esc(m.project_id||'')}" onclick="openItem(this.dataset.p,this.dataset.k)"><div class="row" style="align-items:center"><b class="small" style="flex:1;min-width:0;overflow-wrap:anywhere">${esc(m.title)}</b><span class="small dim">${esc(m.project||'')} · ${rel(m.created_ms)}</span></div><pre class="mono small muted" style="white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0">${esc(m.body)}</pre></div>`).join(''):'<div class="card empty" style="padding:30px"><b>None yet</b><div class="small muted" style="margin-top:6px">A recipe is written when a check fails, files change, and the same check passes.</div></div>'}`;
+}
+async function impactHold(n){ const r=await api('/api/impact/hold_back?n='+n,true); toast(r.ok?(n?`MEN compares in ${n}% of prompts`:'Comparison is off'):r.error||'Failed'); renderImpact() }
+async function impactFeature(n,on){ const r=await api(`/api/impact/feature?name=${encodeURIComponent(n)}&on=${on}`,true); if(!r.ok) toast(r.error||'Failed'); renderImpact() }
 // ---------- vault ----------
 let VQ={q:'',old:false,open:{},note:''};
 const VKIND={env:'from a settings file',key_file:'key file',manual:'saved',prose_secret:'from a message',mysql_password_flag:'MySQL command',cli_password_flag:'command',cli_user_password:'command',url_credentials:'URL',authorization_header:'header',bearer_token:'token',assignment_secret:'assignment',assignment_secret_quoted:'assignment',env_token:'token',github_token:'GitHub token',anthropic_key:'Anthropic key',openai_key:'OpenAI key',aws_access_key:'AWS key',slack_token:'Slack token',google_api_key:'Google key',stripe_key:'Stripe key',npm_token:'npm token',jwt:'JWT',private_key_block:'private key'};

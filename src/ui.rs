@@ -874,6 +874,20 @@ fn err(m: impl std::fmt::Display) -> Value {
     json!({"error": m.to_string()})
 }
 
+/// Does memory help: the quiet trial over every project, the proven recipes, what is switched on.
+fn impact(st: &Store) -> Value {
+    let off = crate::hooks::features_off(st);
+    let recipes = q(
+        &st.conn,
+        "SELECT m.key, m.title, m.body, m.created_ms, m.penalty, m.project_id, p.name AS project FROM memories m LEFT JOIN projects p ON p.id=m.project_id
+         WHERE m.kind='recipe' AND m.status='active' AND m.tombstoned=0 ORDER BY m.created_ms DESC LIMIT 40",
+        &[],
+    );
+    json!({"trial": crate::trial::report(st, None).unwrap_or(Value::Null), "recipes": recipes,
+        "recipes_total": one(&st.conn, "SELECT COUNT(*) FROM memories WHERE kind='recipe' AND status='active' AND tombstoned=0", &[]),
+        "features": crate::hooks::FEATURES.iter().map(|(n, what)| json!({"name": n, "what": what, "on": !off.split(',').any(|x| x == *n)})).collect::<Vec<_>>()})
+}
+
 fn route(method: &str, path: &str, query: &str, token_ok: bool, local: bool) -> (u16, &'static str, Vec<u8>) {
     let js = |v: Value| (200u16, "application/json; charset=utf-8", serde_json::to_vec(&v).unwrap_or_default());
     if path == "/" || path == "/index.html" {
@@ -895,6 +909,12 @@ fn route(method: &str, path: &str, query: &str, token_ok: bool, local: bool) -> 
         ("GET", "/api/timeline") => js(timeline(&st, &p)),
         ("GET", "/api/knowledge") => js(knowledge(&st, &pid)),
         ("GET", "/api/tests") => js(json!({"tests": tests_by_signature(&st.conn, &pid, 12)})),
+        ("GET", "/api/impact") => js(impact(&st)),
+        ("POST", "/api/impact/hold_back") => js(match g("n").parse::<i64>() {
+            Ok(n) if (0..=50).contains(&n) => crate::trial::set_percent(&st, n).map(|_| json!({"ok": true})).unwrap_or_else(|e| err(&e.to_string())),
+            _ => err("0 to 50"),
+        }),
+        ("POST", "/api/impact/feature") => js(crate::hooks::set_feature(&st, &g("name"), g("on") == "1").map(|_| json!({"ok": true})).unwrap_or_else(|e| err(&e.to_string()))),
         ("GET", "/api/system") => js(system(&st)),
         // read-only: where stored content would be redacted by today's secret rules (never the values)
         ("GET", "/api/audit") => js(crate::cli::audit_secrets(&st, None).unwrap_or_else(|e| err(e.to_string()))),

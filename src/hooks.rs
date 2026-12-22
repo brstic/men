@@ -1299,6 +1299,17 @@ pub fn features_off(st: &Store) -> String {
     }
 }
 
+pub fn set_feature(st: &Store, name: &str, on: bool) -> Result<()> {
+    if !FEATURES.iter().any(|f| f.0 == name) {
+        anyhow::bail!("unknown feature: {name} ({})", FEATURES.map(|f| f.0).join(", "));
+    }
+    let mut off: Vec<String> = st.meta_get("features_off")?.unwrap_or_default().split(',').filter(|x| !x.is_empty() && *x != name).map(String::from).collect();
+    if !on {
+        off.push(name.into());
+    }
+    st.meta_set("features_off", &off.join(","))
+}
+
 /// ("release", what) for tagging/publishing a version, ("deploy", where) for shipping to an environment.
 fn release_or_deploy(cmd: &str) -> Option<(&'static str, String)> {
     use regex::Regex;

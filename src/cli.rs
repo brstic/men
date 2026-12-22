@@ -993,19 +993,15 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Feature { name, state } => {
             let st = Store::open(5000)?;
-            let mut off: Vec<String> = crate::hooks::features_off(&st).split(',').filter(|x| !x.is_empty()).map(String::from).collect();
             if let Some(n) = name {
-                if !crate::hooks::FEATURES.iter().any(|f| f.0 == n) {
-                    bail!("unknown feature: {n} (habits, recipes, paths, validity)");
-                }
                 match state.as_deref() {
-                    Some("on") => off.retain(|x| *x != n),
-                    Some("off") if !off.contains(&n) => off.push(n),
-                    Some("off") | None => {}
+                    Some("on") => crate::hooks::set_feature(&st, &n, true)?,
+                    Some("off") => crate::hooks::set_feature(&st, &n, false)?,
+                    None => {}
                     _ => bail!("men feature {n} on|off"),
                 }
-                st.meta_set("features_off", &off.join(","))?;
             }
+            let off: Vec<String> = crate::hooks::features_off(&st).split(',').map(String::from).collect();
             for (n, what) in crate::hooks::FEATURES {
                 println!("{:<9} {:<3} {what}", n, if off.iter().any(|x| x == n) { "off" } else { "on" });
             }
