@@ -232,8 +232,19 @@ const STOP: &[&str] = &[
 ];
 
 fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
+    let mut o = String::with_capacity(s.len());
+    fold_into(s, &mut o);
+    o
+}
+
+fn fold_into(s: &str, out: &mut String) {
+    if s.is_ascii() {
+        let at = out.len();
+        out.push_str(s);
+        out[at..].make_ascii_lowercase();
+        return;
+    }
+    out.extend(s.chars().map(|c| match c {
             'č' | 'ć' => 'c',
             'š' => 's',
             'ž' => 'z',
@@ -243,8 +254,7 @@ fn fold(s: &str) -> String {
             'Ž' => 'z',
             'Đ' => 'd',
             c => c.to_ascii_lowercase(),
-        })
-        .collect()
+        }));
 }
 
 /// Light suffix stripping for (folded) Serbian inflections and English plurals. The result is only
@@ -523,40 +533,61 @@ pub fn terms(q: &str) -> Terms {
 /// split on `_` and camelCase boundaries so "cancelOrder" covers both "cancel" and "order").
 struct Hay {
     folded: String,
-    tokens: std::collections::BTreeSet<String>,
+    /// folded words and parts of camelCase words, back to back; `words` are sorted ranges into it
+    buf: String,
+    words: Vec<(u32, u32)>,
 }
 
 impl Hay {
     fn new(text: &str) -> Hay {
-        let mut tokens = std::collections::BTreeSet::new();
+        let mut buf = String::with_capacity(text.len() * 3 / 2);
+        let mut words: Vec<(u32, u32)> = Vec::with_capacity(text.len() / 5);
         for tok in text.split(|c: char| !c.is_alphanumeric()) {
             if tok.is_empty() {
                 continue;
             }
-            let chars: Vec<char> = tok.chars().collect();
-            let mut cur = String::new();
+            let whole = buf.len();
+            fold_into(tok, &mut buf);
+            words.push((whole as u32, buf.len() as u32));
+            // parts of a camelCase word: folding keeps the order of characters, so walk the original
+            let mut part = 0;
             let mut parts = 0;
-            for (i, &c) in chars.iter().enumerate() {
-                let boundary = i > 0 && c.is_uppercase() && (chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit() || (i + 1 < chars.len() && chars[i + 1].is_lowercase()));
-                if boundary && !cur.is_empty() {
-                    tokens.insert(fold(&std::mem::take(&mut cur)));
-                    parts += 1;
+            let mut prev: Option<char> = None;
+            let mut it = tok.char_indices().peekable();
+            while let Some((i, c)) = it.next() {
+                if let Some(p) = prev {
+                    let next_lower = it.peek().map(|n| n.1.is_lowercase()).unwrap_or(false);
+                    if c.is_uppercase() && (p.is_lowercase() || p.is_ascii_digit() || next_lower) {
+                        let at = buf.len();
+                        fold_into(&tok[part..i], &mut buf);
+                        words.push((at as u32, buf.len() as u32));
+                        part = i;
+                        parts += 1;
+                    }
                 }
-                cur.push(c);
+                prev = Some(c);
             }
             if parts > 0 {
-                tokens.insert(fold(&cur));
+                let at = buf.len();
+                fold_into(&tok[part..], &mut buf);
+                words.push((at as u32, buf.len() as u32));
             }
-            tokens.insert(fold(tok));
         }
-        Hay { folded: fold(text), tokens }
+        words.sort_unstable_by(|a, b| buf[a.0 as usize..a.1 as usize].cmp(&buf[b.0 as usize..b.1 as usize]));
+        Hay { folded: fold(text), buf, words }
+    }
+
+    fn word(&self, w: &(u32, u32)) -> &str {
+        &self.buf[w.0 as usize..w.1 as usize]
     }
 
     fn has_prefix(&self, p: &str, min: usize) -> bool {
-        if p.chars().count() < min {
-            return self.tokens.contains(p);
+        let i = self.words.partition_point(|w| self.word(w) < p);
+        match self.words.get(i) {
+            Some(w) if p.chars().count() < min => self.word(w) == p,
+            Some(w) => self.word(w).starts_with(p),
+            None => false,
         }
-        self.tokens.range::<str, _>((std::ops::Bound::Included(p), std::ops::Bound::Unbounded)).next().map(|t| t.starts_with(p)).unwrap_or(false)
     }
 
     fn covers(&self, g: &Group) -> bool {
@@ -632,7 +663,7 @@ fn weigh_groups(st: &Store, proj: &str, groups: &mut [Group], with_code: bool) {
         if !m.is_empty() {
             df += st
                 .conn
-                .query_row("SELECT count(*) FROM (SELECT rowid FROM fts_mem WHERE fts_mem MATCH ?1 AND (project=?2 OR project IS NULL) LIMIT 30)", params![m, proj], |r| r.get::<_, i64>(0))
+                .query_row("SELECT count(*) FROM (SELECT m.rowid FROM fts_mem m CROSS JOIN fts_mem_content k INDEXED BY ftsm_scope ON k.id=m.rowid WHERE fts_mem MATCH ?1 AND (k.c3=?2 OR k.c3 IS NULL) LIMIT 30)", params![m, proj], |r| r.get::<_, i64>(0))
                 .unwrap_or(0);
         }
         let c = if with_code { group_match_expr(g, false) } else { String::new() };
@@ -1181,7 +1212,12 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
                     continue;
                 }
                 let mut s = st.conn.prepare_cached(
-                    "SELECT ref, kind, bm25(fts_mem) r, text FROM fts_mem WHERE fts_mem MATCH ?1 AND (project=?2 OR project IS NULL) AND kind LIKE ?3 ORDER BY r LIMIT 50",
+                    // project and kind come from the covering index ftsm_scope (store.rs): asking the FTS table for
+                    // them would read the whole text of every match, thousands of random reads on a large store
+                    "SELECT f.ref, f.kind, t.r, f.text FROM
+                       (SELECT m.rowid AS id, bm25(fts_mem) r FROM fts_mem m CROSS JOIN fts_mem_content k INDEXED BY ftsm_scope ON k.id=m.rowid
+                        WHERE fts_mem MATCH ?1 AND (k.c3=?2 OR k.c3 IS NULL) AND k.c1 LIKE ?3 ORDER BY r LIMIT 50) t
+                     JOIN fts_mem f ON f.rowid=t.id ORDER BY t.r",
                 )?;
                 rows.extend(s.query_map(params![mem_q.join(" OR "), proj, pat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<Vec<_>, _>>()?);
             }
@@ -1466,6 +1502,7 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
         h.score = if s > 0.0 { s * (0.15 + 0.85 * cov) } else { s };
         h.text = String::new();
     }
+    crate::util::mark("recall: ranked");
     // "Where …?": a recorded fact that names the file it is about leads to that file (one hop in the
     // knowledge graph). The file inherits most of the fact's score, unless it already ranks higher.
     if it == Intent::Where && want("code") && as_of.is_none() {
@@ -1556,7 +1593,9 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
         out.push(j);
     }
     let why = if it == Intent::Why { why_block(st, id, &tm, &projects[0]).unwrap_or(Value::Null) } else { Value::Null };
+    crate::util::mark("recall: results chosen");
     let backlog = crate::indexer::backlog(st).unwrap_or(0);
+    crate::util::mark("recall: backlog");
     let last_seq: i64 = st.conn.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
     let searchable = crate::indexer::cursor(st, "fts_events")?;
     tm.raw.truncate(12);
@@ -1786,4 +1825,20 @@ pub fn recall_in_period(st: &Store, id: &Ident, a: &RecallArgs, from: i64, to: i
     v["results"] = json!(rows);
     v["note"] = json!("the question names only a period: everything recorded in it, newest first");
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hay_finds_words_and_camel_case_parts() {
+        let h = Hay::new("parseHTTPHeader Čuvaj_ključeve retry2Count ABc, x");
+        for w in ["parsehttpheader", "parse", "http", "header", "cuvaj", "kljucev", "retry2", "count", "retry2count", "abc"] {
+            assert!(h.has_prefix(w, 3), "{w}");
+        }
+        assert!(h.has_prefix("x", 3) && !h.has_prefix("p", 3) && !h.has_prefix("zzz", 3) && !h.has_prefix("httpx", 3));
+        assert_eq!(h.folded, "parsehttpheader cuvaj_kljuceve retry2count abc, x");
+        assert!(!Hay::new("").has_prefix("a", 1));
+    }
 }

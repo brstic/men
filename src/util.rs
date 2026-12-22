@@ -262,7 +262,8 @@ pub fn says_nothing(l: &str) -> bool {
             | during\ handling\ of\ the\ above | direct\ cause\ of\ the\ following | ^test\ result: | ^test(?:s|\ suites):\s*\d+
             | ^=*\s*\d+\ (?:failed|passed|failing|passing|errors?)\b | ^at\s\S.*[:)]\d* | ^npm\ (?:err|error|notice|warn)
             | ^expected(?:\ value\ to\ be|\ mock\ function\ .*)?:?$ | ^received:? | ^(?:\S+:\d+:\s*)?assertionerror:?$ | ^>?\s*\d+\s*\|
-            | \d+/\d+\ tests\ passed | ^expect\(received | test\ suite\ failed\ to\ run | ^for\ more\ information | ^ran\ all\ test | ^</ | ^assertionerror:\s*expected\ \{$
+            | ^executed\ \d+\ tests? | ^\+\ actual\ -\ expected | \d+/\d+\ tests\ passed | ^expect\(received | test\ suite\ failed\ to\ run | ^for\ more\ information | ^ran\ all\ test | ^</ | ^assertionerror:\s*expected\ \{$
+            | ^\(exit\ code\ 0\ through | evaluated\ to\ a\ falsy\ value:$ | expected\ values\ to\ be\ strictly\ (?:deep-)?equal:$ | ^import\s | ^question:\s | ^\d+:\s | ^\(timeout
             | ^process\ completed | ^command\ failed | ^make.*\*\*\* | ^exit\ (?:code|status)").unwrap()
     })
     .is_match(l.trim())
@@ -277,6 +278,7 @@ pub fn is_synthetic_prompt(t: &str) -> bool {
         || t.starts_with("[Request interrupted")
         || t.starts_with("Caveat: The messages below")
         || t.starts_with("[SYSTEM NOTIFICATION")
+        || t.starts_with("[Cross-session ")
         || t.starts_with("Another Claude session sent a message")
         || t.starts_with("A session-scoped Stop hook is now active")
         || t.starts_with("[Image:")
@@ -302,7 +304,7 @@ mod tests {
         assert_eq!(salient_error("E       TypeError: bad thing 'x'\n\ntests/a.py:4: TypeError\n==== 1 failed, 4 passed in 1.2s ===="), "TypeError: bad thing 'x'");
         assert_eq!(salient_error("thread 'a' panicked at src/x.rs:1:2:\ntest result: FAILED. 0 passed; 1 failed\nerror: test failed, to rerun pass `--lib`"), "thread 'a' panicked at src/x.rs:1:2:");
         assert_eq!(salient_error("AssertionError: header length mismatch\nnpm ERR! Test failed."), "AssertionError: header length mismatch");
-        assert!(says_nothing("Tests: 1 failed, 3 skipped") && says_nothing("tests/a.py:41: AssertionError") && !says_nothing("KeyError: 'bad index'"));
+        assert!(says_nothing("Tests: 1 failed, 3 skipped") && says_nothing("tests/a.py:41: AssertionError") && says_nothing("Executed 16 tests, with 5 failures (0 unexpected) in 320.2 seconds") && says_nothing("+ actual - expected") && !says_nothing("KeyError: 'bad index'"));
     }
     #[test]
     fn ids_sort() {

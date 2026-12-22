@@ -395,6 +395,11 @@ CREATE TABLE sync_peers(inst TEXT PRIMARY KEY, name TEXT, first_ms INTEGER NOT N
     (
         9,
         r#"
+-- v9: project and kind of each search entry without its text. fts_mem_content is the ordinary table in
+-- which FTS5 keeps the rows, so SQLite maintains the index on every write.
+CREATE INDEX IF NOT EXISTS ftsm_scope ON fts_mem_content(id, c3, c1);
+-- what still waits for indexing is counted on every search
+CREATE INDEX IF NOT EXISTS oi_pending ON object_index(tri) WHERE tri=0;
 -- v9: trial ledger (what was added to the context, or held back), priority lost by memories that hurt
 CREATE TABLE trial(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, project_id TEXT NOT NULL, at_ms INTEGER NOT NULL,
   place TEXT NOT NULL, arm TEXT NOT NULL, items TEXT NOT NULL DEFAULT '[]', tokens INTEGER NOT NULL DEFAULT 0);

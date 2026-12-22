@@ -15,8 +15,10 @@ use crate::store::Store;
 use crate::util::{one_line, salient_error, sha256_hex, trunc};
 
 pub const KIND: &str = "recipe";
+/// More files than this changed between the failure and the pass: no single fix can be named.
+const MAX_FILES: usize = 8;
 /// Longest recipe shown in context.
-pub const MAX_LINES: usize = 8;
+const MAX_LINES: usize = 8;
 const PAIR_WINDOW_MS: i64 = 6 * 3_600_000;
 
 #[derive(Debug, Clone, Default)]
@@ -274,8 +276,20 @@ fn calls(st: &Store, wt: &str, sid: &str, since: i64) -> Result<Vec<Call>> {
     })?;
     Ok(rows
         .flatten()
-        .filter_map(|(tuid, cmd, o, err, start, end, end_seq)| is_check(&cmd).map(|sig| Call { tuid, cmd, ok: o == "ok", err, start, end, end_seq, sig }))
+        .filter_map(|(tuid, cmd, o, err, start, end, end_seq)| is_check(&cmd).filter(|sig| !is_scratch(sig)).map(|sig| Call { tuid, cmd, ok: o == "ok", err, start, end, end_seq, sig }))
         .collect())
+}
+
+/// Files written by tools and servers while the work went on: never the reason a check began to pass.
+fn not_a_cause(p: &str) -> bool {
+    let l = p.to_lowercase();
+    [".crt", ".key", ".pem", ".log", ".db", ".db-wal", ".db-shm", ".sqlite", ".xcuserstate", ".ds_store", ".snap.new", ".tsbuildinfo", ".pyc"].iter().any(|x| l.ends_with(x))
+        || l.split('/').any(|d| matches!(d, "node_modules" | "deriveddata" | "__pycache__" | ".cache"))
+}
+
+/// A check that lives in a scratch folder is gone tomorrow: it proves nothing one could repeat.
+fn is_scratch(cmd: &str) -> bool {
+    ["/tmp/", "/scratchpad/", "/var/folders/"].iter().any(|x| cmd.contains(x))
 }
 
 /// `cargo test x` failing is answered by `cargo test x` or the wider `cargo test` passing.
@@ -367,7 +381,9 @@ pub fn mine_session(st: &mut Store, id: &Ident, sid: &str, since: i64) -> Result
             None => changes_between(st, id, sid, first.end, pass.end, &symptom)?,
         };
         // no change on disk: the check is flaky or the fix was outside the project — nothing is proven
-        if ch.is_empty() || ch.len() > 25 {
+        // many files at once: a stretch of work, not the fix of this failure
+        ch.retain(|c| !not_a_cause(&c.path));
+        if ch.is_empty() || ch.len() > MAX_FILES {
             continue;
         }
         rank(&mut ch, &symptom);

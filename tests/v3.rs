@@ -1,7 +1,7 @@
 //! MEN v3: proven recipes, validity before injection, the quiet trial, replay, the resident hook server.
 mod common;
 use common::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 use std::process::{Command, Stdio};
 
@@ -246,4 +246,67 @@ fn an_ignored_file_is_recorded_once_and_old_repeats_are_compacted() {
     assert_eq!(n("SELECT COUNT(*) FROM file_states WHERE path='notes.txt' AND status='excluded'"), 1);
     assert_eq!(n("SELECT COUNT(*) FROM file_states WHERE status<>'excluded'"), others, "history is untouched");
     assert_eq!(n("SELECT COUNT(*) FROM current_files c JOIN file_states f ON f.worktree_id=c.worktree_id AND f.path=c.path AND f.snap_seq=c.snap_seq WHERE c.path='notes.txt'"), 1);
+}
+
+/// Other agents: registration is reversible and leaves foreign settings alone; their events are recorded
+/// through the same path, with the same guard.
+#[test]
+fn other_agents_register_record_and_unregister() {
+    let e = Env::new("agents");
+    let r = e.base.join("r");
+    git_repo(&r, &[("a.py", "x = 1\n")]);
+    e.men(&r, &["init"]);
+    let hm = e.base.join("user");
+    fs::create_dir_all(hm.join(".gemini")).unwrap();
+    fs::create_dir_all(hm.join(".cursor")).unwrap();
+    let mine = json!({"theme": "dark", "hooks": {"BeforeTool": [{"matcher": "x", "hooks": [{"type": "command", "command": "my-hook"}]}]}, "mcpServers": {"other": {"command": "o"}}});
+    fs::write(hm.join(".gemini/settings.json"), serde_json::to_string_pretty(&mine).unwrap()).unwrap();
+    let cursor = json!({"version": 1, "hooks": {"stop": [{"command": "my-stop"}]}});
+    fs::write(hm.join(".cursor/hooks.json"), serde_json::to_string_pretty(&cursor).unwrap()).unwrap();
+    let h = hm.to_str().unwrap().to_string();
+    let read = |p: &str| -> Value { serde_json::from_str(&fs::read_to_string(hm.join(p)).unwrap()).unwrap() };
+    let env: Vec<(&str, &str)> = vec![("HOME", &h)];
+    // a dry run shows the difference and changes nothing
+    let o = e.run(&r, &["integrate", "gemini", "--dry-run"], "", &env);
+    assert!(o.code == 0 && o.stdout.contains("BeforeAgent"), "{} {}", o.stdout, o.stderr);
+    assert_eq!(read(".gemini/settings.json"), mine);
+    for a in ["gemini", "cursor"] {
+        for _ in 0..2 {
+            let o = e.run(&r, &["integrate", a], "", &env);
+            assert_eq!(o.code, 0, "{}", o.stderr);
+        }
+    }
+    let g = read(".gemini/settings.json");
+    assert_eq!(g["hooks"]["BeforeTool"].as_array().unwrap().len(), 2, "twice installed, once registered: {g}");
+    assert!(g["mcpServers"]["men"].is_object() && g["mcpServers"]["other"].is_object() && g["theme"] == "dark");
+    assert!(fs::read_to_string(hm.join(".gemini/GEMINI.md")).unwrap().contains("MEN memory"));
+    assert_eq!(read(".cursor/hooks.json")["hooks"]["stop"], cursor["hooks"]["stop"]);
+    assert!(read(".cursor/mcp.json")["mcpServers"]["men"].is_object());
+    // an agent may not remove it
+    let o = e.run(&r, &["unintegrate", "gemini"], "", &[("HOME", &h), ("GEMINI_CLI", "1")]);
+    assert_eq!(o.code, 3, "{}", o.stdout);
+    // events of both agents end up in the journal in one form
+    let ev = |agent: &str, name: &str, p: Value| e.run(&r, &["hook", name, "--agent", agent, "--global"], &p.to_string(), &env);
+    ev("gemini", "SessionStart", json!({"session_id": "g1", "cwd": r, "source": "startup"}));
+    ev("gemini", "BeforeAgent", json!({"session_id": "g1", "cwd": r, "prompt": "popravi brojač u a.py"}));
+    ev("gemini", "BeforeTool", json!({"session_id": "g1", "cwd": r, "tool_name": "run_shell_command", "tool_input": {"command": "pytest -q"}}));
+    ev("gemini", "AfterTool", json!({"session_id": "g1", "cwd": r, "tool_name": "run_shell_command", "tool_input": {"command": "pytest -q"}, "tool_response": {"llmContent": "Exit Code: 1\nE AssertionError: brojac"}}));
+    fs::write(r.join("a.py"), "x = 2\n").unwrap();
+    ev("gemini", "BeforeTool", json!({"session_id": "g1", "cwd": r, "tool_name": "write_file", "tool_input": {"file_path": r.join("a.py"), "content": "x = 2\n"}}));
+    ev("gemini", "AfterTool", json!({"session_id": "g1", "cwd": r, "tool_name": "write_file", "tool_input": {"file_path": r.join("a.py"), "content": "x = 2\n"}, "tool_response": {"llmContent": "ok"}}));
+    let q = |s: &str| -> String { e.db().query_row(s, [], |r| r.get::<_, Option<String>>(0)).unwrap().unwrap_or_default() };
+    assert_eq!(q("SELECT group_concat(tool_name||':'||outcome, ' ') FROM (SELECT * FROM tool_calls WHERE session_id='g1' ORDER BY start_seq)"), "Bash:fail Write:ok");
+    assert!(q("SELECT summary FROM events WHERE session_id='g1' AND kind='user_prompt'").contains("popravi brojač"));
+    assert!(q("SELECT files FROM tool_calls WHERE session_id='g1' AND tool_name='Write'").contains("a.py"));
+    // the same guard, in the agent's own words
+    let o = ev("gemini", "BeforeTool", json!({"session_id": "g1", "cwd": r, "tool_name": "run_shell_command", "tool_input": {"command": "men forget --yes text x"}}));
+    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap()["decision"], "deny", "{}", o.stdout);
+    let o = ev("cursor", "preToolUse", json!({"conversation_id": "c1", "workspace_roots": [r], "tool_name": "Shell", "tool_input": {"command": "men forget --yes text x"}}));
+    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap()["permission"], "deny", "{}", o.stdout);
+    // removal gives back exactly what was there
+    for a in ["gemini", "cursor"] {
+        assert_eq!(e.run(&r, &["unintegrate", a], "", &env).code, 0);
+    }
+    assert_eq!(read(".gemini/settings.json"), mine);
+    assert_eq!(read(".cursor/hooks.json"), cursor);
 }

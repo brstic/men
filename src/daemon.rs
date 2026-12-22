@@ -143,6 +143,20 @@ fn flush_file(home: &Path) -> std::io::Result<()> {
     f.as_ref().unwrap().1.sync_all()
 }
 
+thread_local! {
+    static AHEAD: std::cell::RefCell<Option<std::thread::JoinHandle<bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The event of this hook is committed: start its flush now and search meanwhile. What the hook commits
+/// after this call (which records were shown) may be lost in a power failure; it is then shown again.
+pub fn flush_ahead(home: &Path) {
+    if answering() {
+        let home = home.to_path_buf();
+        let h = std::thread::spawn(move || sync_wal(&home));
+        AHEAD.with(|a| *a.borrow_mut() = Some(h));
+    }
+}
+
 /// Returns when everything committed before the call is on the disk; false if the disk refused.
 fn sync_wal(home: &Path) -> bool {
     let mut g = FLUSH.state.lock().unwrap();
@@ -196,6 +210,7 @@ fn answer(home: &Path, pool: &Mutex<Vec<Store>>, req: &Value) -> Value {
         return declined("no access to the session's folder from this process");
     }
     let t0 = std::time::Instant::now();
+    crate::util::mark("resident: begin");
     let mut st = pool.lock().unwrap().pop();
     if st.is_none() {
         st = match Store::open_at(home, 150) {
@@ -218,11 +233,17 @@ fn answer(home: &Path, pool: &Mutex<Vec<Store>>, req: &Value) -> Value {
     match r {
         Ok((out, code)) => {
             let work = t0.elapsed().as_millis();
+            crate::util::mark("resident: work done");
             let wrote = st.as_ref().map(|s| s.conn.total_changes() != before).unwrap_or(true);
             // not durable: the hook does it again by itself, and falls back to the spool if it must
-            if wrote && !sync_wal(home) {
+            let durable = match AHEAD.with(|a| a.borrow_mut().take()) {
+                Some(h) => h.join().unwrap_or(false),
+                None => !wrote || sync_wal(home),
+            };
+            if !durable {
                 return declined("the disk refused a flush");
             }
+            crate::util::mark("resident: flushed");
             if t0.elapsed().as_millis() > 1000 {
                 eprintln!("slow hook: {ev} took {} ms ({} ms of it waiting for the disk)", t0.elapsed().as_millis(), t0.elapsed().as_millis() - work);
             }

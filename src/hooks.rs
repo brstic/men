@@ -785,6 +785,7 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
     }
     // Delta package: rules/decisions relevant to the prompt that were not delivered in this context epoch.
     crate::util::mark("user_prompt: statements extracted");
+    crate::daemon::flush_ahead(&home); // everything the user said is committed; from here on only search
     if extra.is_empty() || extra.contains("MEN already recorded") {
         let d = delta(st, &id, &sid, &prompt, false)?;
         crate::util::mark("user_prompt: delta recall");

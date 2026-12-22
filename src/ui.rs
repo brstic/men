@@ -1008,7 +1008,7 @@ fn route(method: &str, path: &str, query: &str, token_ok: bool, local: bool) -> 
             // the user's one-click decision: every global fact/decision goes back to the project it was written in
             // (rules are left alone — each rule's scope is confirmed individually)
             let r = (|| -> anyhow::Result<usize> {
-                let tx = st.conn.unchecked_transaction()?;
+                let tx = rusqlite::Transaction::new_unchecked(&st.conn, rusqlite::TransactionBehavior::Immediate)?;
                 tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS _mv(id TEXT PRIMARY KEY, pid TEXT); DELETE FROM _mv;")?;
                 tx.execute(
                     "INSERT INTO _mv SELECT m.id, w.project_id FROM memories m JOIN worktrees w ON w.id=m.worktree_id

@@ -135,9 +135,18 @@ fn men() -> PathBuf {
 }
 
 fn run_timed(home: &Path, cwd: &Path, args: &[&str], stdin: &str) -> Result<(f64, String, i64)> {
-    let t = Instant::now();
+    run_timed_in(home, cwd, args, stdin, true)
+}
+
+/// `alone`: the process does the work itself; otherwise the resident process may answer (it ignores
+/// hooks that carry MEN_* settings of their own).
+fn run_timed_in(home: &Path, cwd: &Path, args: &[&str], stdin: &str, alone: bool) -> Result<(f64, String, i64)> {
     let mut c = Command::new(men());
-    c.args(args).current_dir(cwd).env("MEN_HOME", home).env("MEN_NO_BACKGROUND", "1").env_remove("MEN_IN_HOOK");
+    c.args(args).current_dir(cwd).env("MEN_HOME", home).env_remove("MEN_IN_HOOK");
+    if alone {
+        c.env("MEN_NO_BACKGROUND", "1");
+    }
+    let t = Instant::now();
     let mut ch = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     ch.stdin.take().unwrap().write_all(stdin.as_bytes())?;
     let o = ch.wait_with_output()?;
@@ -251,23 +260,26 @@ fn hooks_bench(home: &Path, repo: &Path, reps: usize) -> Result<Value> {
         bail!("no model for {}: men vectors install", home.display());
     }
     let sock = crate::embed::sock_path(home);
+    let run = now_ms();
     let measure = |label: &str| -> Result<Value> {
+        let alone = label == "lex";
         let mut prompt = vec![];
         let mut post = vec![];
         let mut start = vec![];
         for i in 0..reps {
-            let sid = format!("hb-{label}-{}", i / 10);
+            // new sessions in every run: a repeated prompt would be recognised as a duplicate and not written
+            let sid = format!("hb-{label}-{run}-{}", i / 10);
             let p = json!({"session_id": sid, "hook_event_name": "UserPromptSubmit", "cwd": repo, "prompt": PROMPTS[i % PROMPTS.len()]});
-            prompt.push(run_timed(home, repo, &["hook", "UserPromptSubmit"], &p.to_string())?.0);
-            let p = json!({"session_id": sid, "hook_event_name": "PostToolUse", "cwd": repo, "tool_name": "Bash", "tool_use_id": format!("hb-{label}-{i}"),
+            prompt.push(run_timed_in(home, repo, &["hook", "UserPromptSubmit"], &p.to_string(), alone)?.0);
+            let p = json!({"session_id": sid, "hook_event_name": "PostToolUse", "cwd": repo, "tool_name": "Bash", "tool_use_id": format!("hb-{label}-{run}-{i}"),
                 "tool_input": {"command": "git status --short"}, "tool_response": {"stdout": "", "stderr": "", "interrupted": false}});
-            post.push(run_timed(home, repo, &["hook", "PostToolUse"], &p.to_string())?.0);
+            post.push(run_timed_in(home, repo, &["hook", "PostToolUse"], &p.to_string(), alone)?.0);
             // real hooks start a background drain (indexing + WAL checkpoint); do the same, unmeasured,
             // so the WAL does not grow without bound and inflate the next store open
             run_timed(home, repo, &["drain", "--budget-ms", "3000"], "")?;
             if i % 6 == 0 {
-                let p = json!({"session_id": format!("hb-{label}-s{i}"), "hook_event_name": "SessionStart", "cwd": repo, "source": "startup"});
-                start.push(run_timed(home, repo, &["hook", "SessionStart"], &p.to_string())?.0);
+                let p = json!({"session_id": format!("hb-{label}-{run}-s{i}"), "hook_event_name": "SessionStart", "cwd": repo, "source": "startup"});
+                start.push(run_timed_in(home, repo, &["hook", "SessionStart"], &p.to_string(), alone)?.0);
             }
         }
         Ok(json!({"user_prompt_submit_ms": stats(prompt), "post_tool_use_bash_ms": stats(post), "session_start_ms": stats(start)}))
@@ -275,7 +287,7 @@ fn hooks_bench(home: &Path, repo: &Path, reps: usize) -> Result<Value> {
     let lexical = measure("lex")?;
     // the resident encoder lives in the UI server; start one on a free port for this store
     let port = 30_000 + (now_ms() % 20_000) as u16;
-    let mut ui = Command::new(men()).args(["ui", "--port", &port.to_string()]).current_dir(repo).env("MEN_HOME", home).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let mut ui = Command::new(men()).args(["ui", "--port", &port.to_string()]).current_dir(repo).env("MEN_HOME", home).env("MEN_NO_BACKGROUND", "1").stdout(Stdio::null()).stderr(if std::env::var_os("MEN_TIMING").is_some() { Stdio::inherit() } else { Stdio::null() }).spawn()?;
     let t0 = Instant::now();
     let mut ready = false;
     while t0.elapsed().as_secs() < 60 {
@@ -290,7 +302,7 @@ fn hooks_bench(home: &Path, repo: &Path, reps: usize) -> Result<Value> {
     let _ = ui.kill();
     let _ = ui.wait();
     Ok(json!({"store": home, "reps": reps, "environment": env_info(home.parent().unwrap_or(home)),
-        "lexical_only": lexical, "with_resident_encoder": semantic?, "encoder_ready_after_ms": model_ready_ms, "target": "UserPromptSubmit p95 <= 35 ms"}))
+        "lexical_only": lexical, "with_resident_encoder": semantic?, "encoder_ready_after_ms": model_ready_ms, "target": "UserPromptSubmit p95 <= 12 ms on a 1 GB store"}))
 }
 
 fn ack_bench(home: &Path, n: usize) -> Result<Value> {
