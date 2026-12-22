@@ -1,8 +1,9 @@
 """One agent run: Claude Code headless (no settings, hooks or built-in tools) working only through
 the container's shell. argv: instance condition repetition"""
-import json, os, sys, time, uuid
+import json, os, sys, tempfile, time, uuid
 from common import *
 
+EMPTY = tempfile.mkdtemp(prefix="vmb-empty-")  # no CLAUDE.md in any parent folder
 MODEL = os.environ.get("VMB_MODEL", "haiku")
 SYSTEM = ("You are a software engineer working in a repository through one tool, `bash`, which runs commands in its container (no network). "
           "Implement what the request asks in the source code. Do not edit existing tests or configuration files such as pyproject.toml, setup.cfg or package.json unless the request is about them. "
@@ -14,7 +15,6 @@ def main(iid, cond, rep):
     if os.path.exists(f"{out}/result.json"):
         return json.load(open(f"{out}/result.json"))
     os.makedirs(out, exist_ok=True)
-    os.makedirs(f"{ROOT}/tmp/empty", exist_ok=True)
     mem = ""
     if cond != "off":
         p = f"{ROOT}/memory/{cond}/{iid}.txt"
@@ -33,11 +33,12 @@ def main(iid, cond, rep):
     a = time.time()
     try:
         here = os.path.dirname(os.path.abspath(__file__))
-        cfg = json.dumps({"mcpServers": {"box": {"command": sys.executable, "args": ["-I", f"{here}/box_mcp.py", box, wd], "env": {k: os.environ[k] for k in ("DOCKER_HOST", "DOCKER_CONFIG", "PATH") if k in os.environ}}}})
+        fail = {"VMB_FAIL_MEN": os.environ["VMB_MEN"], "VMB_FAIL_REPO": f"{ROOT}/stores/{iid}/repo", "MEN_HOME": f"{ROOT}/stores/{iid}/home"} if cond.startswith("v3") else {}
+        cfg = json.dumps({"mcpServers": {"box": {"command": sys.executable, "args": ["-I", f"{here}/box_mcp.py", box, wd], "env": dict({k: os.environ[k] for k in ("DOCKER_HOST", "DOCKER_CONFIG", "PATH", "HOME") if k in os.environ}, **fail)}}})
         env = dict(os.environ, MCP_TOOL_TIMEOUT="700000", MEN_IN_HOOK="1")
         try:
             r = sh("claude", "-p", "--model", MODEL, "--restricted", "--strict-mcp-config", "--mcp-config", cfg, "--tools", "", "--allowedTools", "mcp__box__bash",
-                   "--system-prompt", SYSTEM, "--no-session-persistence", "--max-budget-usd", "1.5", "--output-format", "stream-json", "--verbose", input=ask, cwd=f"{ROOT}/tmp/empty", env=env, timeout=2400)
+                   "--system-prompt", SYSTEM, "--no-session-persistence", "--max-budget-usd", "1.5", "--output-format", "stream-json", "--verbose", input=ask, cwd=EMPTY, env=env, timeout=2400)
             log, err = r.stdout, r.stderr
         except Exception as e:
             log, err = (getattr(e, "stdout", None) or b""), str(e)[-400:]

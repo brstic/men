@@ -94,7 +94,7 @@ fn strip_ours(settings: &mut Value) {
     }
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     if s.chars().all(|c| c.is_alphanumeric() || "/._-".contains(c)) { s.to_string() } else { format!("'{}'", s.replace('\'', "'\\''")) }
 }
 
@@ -293,6 +293,11 @@ pub fn plan_global(claude_dir: &Path, exe: &str, install: bool) -> Result<Plan> 
     let mdnew = if install { md_add_with(&mdold, &format!("{GLOBAL_NOTE}\n{CLAUDE_BLOCK}")) } else { md_strip(&mdold) };
     files.push((md_p, mdold, mdnew));
     Ok(Plan { files })
+}
+
+/// The guide block in another agent's global instructions file.
+pub fn guide(old: &str, install: bool) -> String {
+    if install { md_add_with(old, &format!("{GLOBAL_NOTE}\n{CLAUDE_BLOCK}")) } else { md_strip(old) }
 }
 
 /// Register / remove the user-scope MCP server `men` with the `claude` CLI (Claude Code owns ~/.claude.json).

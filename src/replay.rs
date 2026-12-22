@@ -169,6 +169,134 @@ impl Trail {
     }
 }
 
+/// The part of a check command that stays the same from request to request: `python -m pytest`, `cargo test`.
+fn runner(sig: &str) -> String {
+    let mut out: Vec<&str> = vec![];
+    for w in sig.split_whitespace() {
+        let w = if out.is_empty() && w == "python3" { "python" } else { w };
+        // `python tests/x.py`: the interpreter alone says nothing
+        if out.len() == 1 && matches!(out[0], "python" | "node" | "sh" | "bash" | "ruby" | "php" | "deno" | "bun") && !w.starts_with('-') {
+            out.push(w);
+            break;
+        }
+        if !out.is_empty() && (w.contains(['/', '.', ':', '*', '"', '\'', '=']) || (w.starts_with('-') && w != "-m") || out.len() >= 4) {
+            break;
+        }
+        out.push(w);
+    }
+    out.join(" ")
+}
+
+/// How work goes in this project, counted over its earlier requests: what it is checked with, which files
+/// keep changing, what never worked. Counts only, no model involved. None until there is enough to count.
+pub fn habits(st: &Store, project: &str, root: &str) -> Result<Option<Value>> {
+    let ids: Vec<(String, String)> = {
+        let mut q = st.conn.prepare("SELECT id, summary FROM events WHERE project_id=? AND kind='user_prompt' AND tombstoned=0 ORDER BY seq DESC LIMIT 400")?;
+        q.query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect()
+    };
+    let (mut n, mut checked) = (0, 0);
+    let mut runs: std::collections::HashMap<String, (usize, String)> = Default::default(); // requests, latest full command
+    let mut files: std::collections::HashMap<String, usize> = Default::default();
+    let mut bad: std::collections::HashMap<String, (usize, String)> = Default::default();
+    let mut good: std::collections::HashSet<String> = Default::default();
+    for (e, text) in ids.iter().filter(|x| !cmdclass::is_trivial_prompt(&x.1) && !crate::util::is_synthetic_prompt(&x.1)) {
+        let _ = text;
+        let t = trail(st, project, root, e)?;
+        if !t.useful() {
+            continue;
+        }
+        n += 1;
+        for f in &t.changed {
+            *files.entry(f.clone()).or_default() += 1;
+        }
+        let (mut ok_here, mut bad_here): (Vec<(String, String)>, Vec<(String, String)>) = (vec![], vec![]);
+        for (sig, ok, err) in &t.steps {
+            if cmdclass::analyze(sig, &[]).class != Class::Test {
+                continue;
+            }
+            let r = runner(sig);
+            if *ok {
+                good.insert(r.clone());
+                if !ok_here.iter().any(|x| x.0 == r) {
+                    ok_here.push((r, sig.clone()));
+                }
+            } else if !bad_here.iter().any(|x| x.0 == r) {
+                bad_here.push((r, err.clone()));
+            }
+        }
+        checked += !ok_here.is_empty() as usize;
+        for (r, sig) in ok_here {
+            runs.entry(r).or_insert((0, sig)).0 += 1;
+        }
+        for (r, err) in bad_here {
+            bad.entry(r).or_insert((0, err)).0 += 1;
+        }
+        if n >= 60 {
+            break;
+        }
+    }
+    if n < 3 {
+        return Ok(None);
+    }
+    let mut runs: Vec<_> = runs.into_iter().filter(|(_, (k, _))| *k >= 2).collect();
+    runs.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    // half of the earlier requests touched it: on past work such a file was needed again in ~55% of cases
+    let mut fs: Vec<_> = files.into_iter().filter(|(_, k)| *k * 2 >= n && *k >= 3).collect();
+    fs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut never: Vec<_> = bad.into_iter().filter(|(r, (k, e))| *k >= 2 && !good.contains(r) && !e.is_empty()).collect();
+    never.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    if runs.is_empty() && fs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(json!({"requests": n, "checked": checked,
+        "checks": runs.iter().take(2).map(|(r, (k, sig))| json!({"run": r, "times": k, "last": sig})).collect::<Vec<_>>(),
+        "files": fs.iter().take(4).map(|(f, k)| json!({"path": f, "times": k})).collect::<Vec<_>>(),
+        "never": never.iter().take(1).map(|(r, (k, e))| json!({"run": r, "times": k, "error": one_line(e, 100)})).collect::<Vec<_>>()})))
+}
+
+fn habits_key(project: &str) -> String {
+    format!("habits:{project}")
+}
+
+/// Recount in the background, at most every half hour.
+pub fn refresh_habits(st: &Store, id: &Ident) -> Result<()> {
+    let k = habits_key(&id.project_id);
+    let at = st.meta_get(&k)?.and_then(|v| serde_json::from_str::<Value>(&v).ok()).and_then(|v| v["at"].as_i64()).unwrap_or(0);
+    if now_ms() - at < 1_800_000 {
+        return Ok(());
+    }
+    let mut v = habits(st, &id.project_id, &id.loc.root.to_string_lossy())?.unwrap_or(json!({}));
+    v["at"] = json!(now_ms());
+    st.meta_set(&k, &v.to_string())
+}
+
+/// The counted facts as at most four short lines (stored by `refresh_habits`).
+pub fn habit_lines(st: &Store, id: &Ident) -> Option<String> {
+    let v: Value = serde_json::from_str(&st.meta_get(&habits_key(&id.project_id)).ok()??).ok()?;
+    let n = v["requests"].as_i64()?;
+    let mut l = vec![format!("how earlier work went in this repository (counted over {n} requests):")];
+    let checks: Vec<String> = v["checks"]
+        .as_array()?
+        .iter()
+        .map(|c| {
+            let (r, last) = (c["run"].as_str().unwrap_or(""), c["last"].as_str().unwrap_or(""));
+            format!("`{r}` ({} of {} requests that ran tests{})", c["times"], v["checked"], if last != r { format!(", last `{}`", one_line(last, 90)) } else { String::new() })
+        })
+        .collect();
+    if !checks.is_empty() {
+        l.push(format!(" - checked with {}", checks.join("; ")));
+    }
+    let alive = |p: &str| id.loc.root.join(p).exists();
+    let files: Vec<String> = v["files"].as_array()?.iter().filter(|f| alive(f["path"].as_str().unwrap_or(""))).map(|f| format!("{} ({}/{n})", f["path"].as_str().unwrap_or(""), f["times"])).collect();
+    if !files.is_empty() {
+        l.push(format!(" - changed most often: {}", files.join(", ")));
+    }
+    for x in v["never"].as_array()? {
+        l.push(format!(" - never passed here: `{}` ({} requests) — {}", x["run"].as_str().unwrap_or(""), x["times"], x["error"].as_str().unwrap_or("")));
+    }
+    (l.len() > 1).then(|| l.join("\n"))
+}
+
 /// Earlier requests of this project closest in meaning (needs the encoder) or words to `query`.
 pub fn similar(st: &Store, id: &Ident, query: &str, not_session: Option<&str>, k: usize, min_cos: f32) -> Result<Vec<(String, f32)>> {
     let mut out = vec![];
@@ -256,7 +384,7 @@ pub fn import_episodes(st: &mut Store, id: &Ident, path: &Path) -> Result<Value>
             Ok(())
         };
         add("session_start", "system", format!("ep:{eid}:start"), String::new(), json!({"source": "import"}), ms)?;
-        add("user_prompt", "user", format!("ep:{eid}:ask"), trunc(e["ask"].as_str().unwrap_or(""), 4000), json!({"imported": true}), ms)?;
+        add("user_prompt", "tool", format!("ep:{eid}:ask"), trunc(e["ask"].as_str().unwrap_or(""), 4000), json!({"imported": true}), ms)?;
         for (i, s) in e["steps"].as_array().into_iter().flatten().enumerate() {
             let Some(cmd) = s["cmd"].as_str() else { continue };
             ms += 1000;
@@ -308,6 +436,15 @@ mod tests {
         assert_eq!(read_paths("sed -n 1,80p src/a.rs; cat ./lib/b.py | head"), vec!["src/a.rs", "lib/b.py"]);
         assert!(read_paths("cargo test x.rs && ls -la").is_empty());
         assert_eq!(read_paths("grep -n 'foo.bar' src/c.ts"), vec!["foo.bar", "src/c.ts"]);
+    }
+    #[test]
+    fn runner_is_the_stable_part() {
+        assert_eq!(runner("python -m pytest tests/test_a.py -q"), "python -m pytest");
+        assert_eq!(runner("python3 -m pytest tests/"), "python -m pytest");
+        assert_eq!(runner("python3 tests/t.py -v"), "python tests/t.py");
+        assert_eq!(runner("cargo test --release foo"), "cargo test");
+        assert_eq!(runner("npm run test"), "npm run test");
+        assert_eq!(runner("./run.sh x"), "./run.sh x");
     }
     #[test]
     fn brief_is_short() {

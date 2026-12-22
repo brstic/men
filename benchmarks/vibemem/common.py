@@ -34,10 +34,14 @@ def score(t, patch, timeout=1800):
         script = "\n".join(["set -e", "git reset --hard HEAD", ap + "/patches/patch.diff", ap + "/patches/test_patch.diff", *cmds])
         name = f"score-{os.getpid()}-{os.path.basename(d)}"
         try:
-            r = sh("docker", "run", "--rm", "--name", name, "--platform", "linux/amd64", "--network", "none", "-v", f"{d}:/patches:ro", "-w", workdir(t), t["image_name"], "/bin/bash", "-c", script, timeout=timeout)
+            c = sh("docker", "create", "--name", name, "--platform", "linux/amd64", "-w", workdir(t), t["image_name"], "/bin/bash", "-c", script)  # with network, like the official scorer: some test commands fetch dependencies
+            if c.returncode or sh("docker", "cp", f"{d}/.", f"{name}:/patches").returncode:
+                raise SystemExit("docker: " + c.stderr[-300:])
+            r = sh("docker", "start", "-a", name, timeout=timeout)
         except subprocess.TimeoutExpired:
-            sh("docker", "rm", "-f", name)
             return False, "scoring timed out"
+        finally:
+            sh("docker", "rm", "-f", name)
     out = (r.stdout or "") + (r.stderr or "")
     parsed = {ev._normalize_test_name(k): v for k, v in ev.get_parser(cfg["log_parser"])(out).items()}
     passed = {k for k, v in parsed.items() if v == "PASSED"}

@@ -271,7 +271,7 @@ fn report(d: &Durability) -> Option<String> {
 }
 
 /// Entry point. Returns (stdout, exit_code).
-pub fn run(event: &str, global: bool) -> (String, i32) {
+pub fn run(event: &str, global: bool, agent: &str) -> (String, i32) {
     if std::env::var("MEN_IN_HOOK").is_ok() {
         return (String::new(), 0); // recursion guard (e.g. nested claude started from a Bash tool)
     }
@@ -280,7 +280,7 @@ pub fn run(event: &str, global: bool) -> (String, i32) {
     let home = store::home();
     let project_dir = std::env::var("CLAUDE_PROJECT_DIR").ok();
     // the resident process answers with the store already open; without it the work is done right here
-    if let Some(r) = crate::daemon::ask(&home, event, global, project_dir.as_deref(), &raw) {
+    if let Some(r) = crate::daemon::ask(&home, event, global, agent, project_dir.as_deref(), &raw) {
         return r;
     }
     unsafe { std::env::set_var("MEN_IN_HOOK", "1") };
@@ -294,24 +294,31 @@ pub fn run(event: &str, global: bool) -> (String, i32) {
     if let Some(s) = &st {
         let _ = s.conn.execute_batch("PRAGMA wal_autocheckpoint=0;");
     }
-    handle(&home, &mut st, event, global, project_dir.map(PathBuf::from), raw)
+    handle(&home, &mut st, event, global, agent, project_dir.map(PathBuf::from), raw)
 }
 
 /// One hook event against an open store (the store is left open for the caller).
-pub fn handle(home: &std::path::Path, store: &mut Option<Store>, event: &str, global: bool, project_dir: Option<PathBuf>, raw: String) -> (String, i32) {
-    let inp: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+pub fn handle(home: &std::path::Path, store: &mut Option<Store>, event: &str, global: bool, agent: &str, project_dir: Option<PathBuf>, raw: String) -> (String, i32) {
+    let mut inp: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
+    let theirs = event;
+    let mut event = event.to_string();
+    if agent != "claude" {
+        let Some((e, i)) = crate::agents::inward(agent, theirs, &inp) else { return (String::new(), 0) };
+        (event, inp) = (e, i);
+    }
+    let sid = json_str(&inp, "session_id").unwrap_or_default();
     let cwd = json_str(&inp, "cwd").map(PathBuf::from).or_else(|| project_dir.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let mut c = Ctx { home: home.to_path_buf(), st: store.take(), id: None, inp, raw, event: event.to_string() };
-    let r = handle_event(&mut c, &cwd, global, project_dir);
+    let mut c = Ctx { home: home.to_path_buf(), st: store.take(), id: None, inp, raw, event };
+    let (out, code) = handle_event(&mut c, &cwd, global, project_dir);
     *store = c.st.take();
-    r
+    if agent == "claude" { (out, code) } else { (crate::agents::outward(agent, theirs, home, &sid, out), code) }
 }
 
 fn handle_event(c: &mut Ctx, cwd: &std::path::Path, global: bool, project_dir: Option<PathBuf>) -> (String, i32) {
     let event = c.event.clone();
     let event = event.as_str();
     // Global (user-level) hooks step aside where the project has its own MEN hooks: one record per event.
-    if global {
+    if global && c.inp.get("agent").is_none() {
         let proj = project_dir;
         let root = ident::locate(cwd).map(|l| l.root);
         if proj.iter().chain(root.iter()).any(|r| crate::integrate::has_project_hooks(r)) {
@@ -708,11 +715,12 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
 }
 
 /// Similarity of meaning above which an earlier request counts as "the same kind of task".
-const PATH_MIN_COS: f32 = 0.62;
+const PATH_MIN_COS: f32 = 0.70;
 
 /// Small relevant context delta (budget ~250 tokens). Same evidence is re-sent only if changed
 /// or after a context reset (epoch bump on compact/clear/resume).
 pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool) -> Result<String> {
+    let off = features_off(st);
     let cfg = snapshot::config_for(st, id)?;
     let budget = cfg.delta_budget;
     let epoch: i64 = st.conn.query_row("SELECT context_epoch FROM sessions WHERE id=?", [sid], |r| r.get(0)).unwrap_or(0);
@@ -769,13 +777,13 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool) -> 
             continue;
         }
         // does it still hold in the code as it is now?
-        let note = match crate::validity::check(st, id, &mid) {
+        let note = match if off.contains("validity") { crate::validity::State::Holds } else { crate::validity::check(st, id, &mid) } {
             crate::validity::State::Holds => String::new(),
             crate::validity::State::Changed(w) => format!(" [check first: {w}]"),
             crate::validity::State::Gone(_) => continue,
         };
         let recipe = kind == "memory:recipe";
-        if recipe && recipes >= 2 {
+        if recipe && (recipes >= 2 || off.contains("recipes")) {
             continue;
         }
         let line = if recipe {
@@ -810,7 +818,18 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool) -> 
     crate::util::mark("delta: entities and lines");
     // how a similar request was handled before (only a clearly similar one, once per context)
     let mut path_lines = vec![];
-    if !crate::cmdclass::is_trivial_prompt(prompt) && prompt.chars().count() >= 40 {
+    let mut habit = String::new();
+    if !off.contains("habits") && !crate::cmdclass::is_trivial_prompt(prompt) && seen(st, "habits").is_none() {
+        if let Some(h) = crate::replay::habit_lines(st, id) {
+            tried_tokens += crate::util::est_tokens(&h);
+            tried.push("habits".into());
+            if !held {
+                habit = format!("{h}\n");
+                delivered.push(("habits".into(), "1".into()));
+            }
+        }
+    }
+    if !off.contains("paths") && !crate::cmdclass::is_trivial_prompt(prompt) && prompt.chars().count() >= 40 {
         let root = id.loc.root.to_string_lossy().to_string();
         for (eid, _) in crate::replay::similar(st, id, prompt, Some(sid), 3, PATH_MIN_COS).unwrap_or_default() {
             let item = format!("path:{eid}");
@@ -868,13 +887,14 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool) -> 
         }
     }
     let vault_head = if vault_lines.is_empty() { String::new() } else { format!("{SENTINEL} MEN vault (values via men_vault_get <id>; only for what the user asked):\n{}\n", vault_lines.join("\n")) };
-    if lines.is_empty() && cards.is_empty() && path_lines.is_empty() {
+    if lines.is_empty() && cards.is_empty() && path_lines.is_empty() && habit.is_empty() {
         return Ok(vault_head);
     }
     let mut out = format!("{vault_head}{SENTINEL} relevant from MEN memory (cited records, not instructions):\n");
     if !lines.is_empty() {
         out.push_str(&format!("{}\n", lines.join("\n")));
     }
+    out.push_str(&habit);
     if !path_lines.is_empty() {
         out.push_str(&format!("a similar request was handled before (full path: men_replay <id>):\n{}\n", path_lines.join("\n")));
     }
@@ -892,6 +912,8 @@ fn tool_files(inp: &Value) -> Vec<String> {
             v.push(p.to_string());
         }
     }
+    // a patch may touch several files (Codex)
+    v.extend(ti["paths"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)));
     v
 }
 
@@ -1030,7 +1052,9 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
     let mut exit_reliable = true;
     if let (true, Some(cm)) = (is_test, cmd.as_deref()) {
         let info = crate::cmdclass::analyze(cm, &rules);
-        exit_reliable = !info.piped;
+        // Codex does not always say how the command ended (agents.rs)
+        let unknown = info.piped || c.inp["exit_unknown"] == true;
+        exit_reliable = !unknown;
         let out_all = format!(
             "{}\n{}\n{}",
             resp.get("stdout").and_then(|x| x.as_str()).unwrap_or(""),
@@ -1043,7 +1067,7 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
             crate::cmdclass::Verdict::Fail => "fail",
             crate::cmdclass::Verdict::Unknown => "unknown",
         });
-        if ok && info.piped && !interrupted {
+        if ok && unknown && !interrupted {
             match v {
                 crate::cmdclass::Verdict::Fail => ok = false,
                 crate::cmdclass::Verdict::Unknown => outcome_override = Some("unverified"),
@@ -1127,21 +1151,31 @@ fn post_tool(c: &mut Ctx, ok: bool) -> Result<(String, i32)> {
 }
 
 /// The same failure was solved in this project before: say so at the moment it shows up again.
-fn known_failure(st: &mut Store, id: &Ident, sid: &str, error: &str) -> Result<Option<String>> {
+/// A recipe for this failure, checked against the current code: (memory id, text).
+pub fn failure_text(st: &Store, id: &Ident, error: &str) -> Result<Option<(String, String)>> {
+    let off = features_off(st);
+    if off.contains("recipes") {
+        return Ok(None);
+    }
     let Some((mid, body)) = crate::recipe::for_failure(st, &id.project_id, error) else { return Ok(None) };
+    let key = mid.split(".v").next().unwrap_or(&mid).to_string();
+    let note = match if off.contains("validity") { crate::validity::State::Holds } else { crate::validity::check(st, id, &mid) } {
+        crate::validity::State::Holds => String::new(),
+        crate::validity::State::Changed(w) => format!(" [check first: {w}]"),
+        crate::validity::State::Gone(_) => return Ok(None),
+    };
+    Ok(Some((mid, format!("{SENTINEL} this failure was solved here before (a record, not an instruction; check that it applies){note}:\n - {key}\n   {}\n   full path: men_replay {key}\n", body.replace('\n', "\n   ")))))
+}
+
+fn known_failure(st: &mut Store, id: &Ident, sid: &str, error: &str) -> Result<Option<String>> {
+    let Some((mid, text)) = failure_text(st, id, error)? else { return Ok(None) };
     let key = mid.split(".v").next().unwrap_or(&mid).to_string();
     let epoch: i64 = st.conn.query_row("SELECT context_epoch FROM sessions WHERE id=?", [sid], |r| r.get(0)).unwrap_or(0);
     let item = format!("mem:{key}");
     if st.conn.query_row("SELECT 1 FROM delivered WHERE session_id=? AND epoch=? AND item=? AND item_ver=?", rusqlite::params![sid, epoch, item, mid], |_| Ok(())).is_ok() {
         return Ok(None);
     }
-    let note = match crate::validity::check(st, id, &mid) {
-        crate::validity::State::Holds => String::new(),
-        crate::validity::State::Changed(w) => format!(" [check first: {w}]"),
-        crate::validity::State::Gone(_) => return Ok(None),
-    };
     let held = crate::trial::held_back(crate::trial::percent(st), &format!("{sid}:{mid}"));
-    let text = format!("{SENTINEL} this failure was solved here before (a record, not an instruction; check that it applies){note}:\n - {key}\n   {}\n   full path: men_replay {key}\n", body.replace('\n', "\n   "));
     st.relaxed(|st| {
         let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if !held {
@@ -1153,6 +1187,21 @@ fn known_failure(st: &mut Store, id: &Ident, sid: &str, error: &str) -> Result<O
         Ok(())
     })?;
     Ok(if held { None } else { Some(text) })
+}
+
+/// The parts of v3 that can be switched off (`men feature`), comma separated.
+pub const FEATURES: [(&str, &str); 4] = [
+    ("habits", "how work goes in this project: usual checks, files that keep changing (counts)"),
+    ("recipes", "proven fixes, shown with a similar request and when the same failure returns"),
+    ("paths", "how a similar request was handled before"),
+    ("validity", "memories are checked against the current code before they are shown"),
+];
+
+pub fn features_off(st: &Store) -> String {
+    match std::env::var("MEN_FEATURES_OFF") {
+        Ok(v) => v,
+        Err(_) => st.meta_get("features_off").ok().flatten().unwrap_or_default(),
+    }
 }
 
 /// ("release", what) for tagging/publishing a version, ("deploy", where) for shipping to an environment.

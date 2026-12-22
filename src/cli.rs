@@ -256,9 +256,25 @@ pub enum Cmd {
     /// Import work recorded by another agent (JSON lines: id, ask, steps[{cmd,rc,out}], diff)
     ImportEpisodes { path: PathBuf },
     /// How a similar task was handled before (a request E-…, a recipe RC-…, or a description)
-    Replay { what: Vec<String> },
+    Replay {
+        what: Vec<String>,
+        /// only list the closest earlier requests with their similarity (for tuning)
+        #[arg(long)]
+        candidates: bool,
+    },
     /// What MEN would add to a prompt right now (records nothing; for tests and benchmarks)
-    Preview { prompt: Vec<String> },
+    Preview {
+        prompt: Vec<String>,
+        /// the text is the output of a failed command: what would be shown at that moment
+        #[arg(long)]
+        failure: bool,
+    },
+    /// Parts of MEN that can be switched off: habits, recipes, paths, validity
+    Feature {
+        name: Option<String>,
+        /// on | off
+        state: Option<String>,
+    },
     /// Does memory help? Results of the quiet trial; --hold-back N keeps memory out of N% of prompts (0 = off)
     Impact {
         #[arg(long)]
@@ -412,7 +428,8 @@ fn print(json_mode: bool, v: &Value, text: impl FnOnce() -> String) {
 /// escape hatch for the user and the test suite (the PreToolUse hook denies setting it from Bash).
 pub fn agent_shell() -> bool {
     let nonempty = |k: &str| std::env::var_os(k).map(|v| !v.is_empty()).unwrap_or(false);
-    nonempty("CLAUDECODE") && std::env::var_os("MEN_TRUST_SHELL").map(|v| v != "1").unwrap_or(true)
+    // Codex, Gemini CLI and Cursor mark the shells they start too
+    (nonempty("CLAUDECODE") || nonempty("CODEX_THREAD_ID") || nonempty("CODEX_SANDBOX") || nonempty("GEMINI_CLI") || nonempty("CURSOR_AGENT")) && std::env::var_os("MEN_TRUST_SHELL").map(|v| v != "1").unwrap_or(true)
 }
 
 /// "user" in the user's own terminal, "model" in an agent's shell.
@@ -938,7 +955,17 @@ pub fn run(cli: Cli) -> Result<i32> {
             let v = crate::replay::import_episodes(&mut st, &id, &path)?;
             println!("{}", serde_json::to_string(&v)?);
         }
-        Cmd::Replay { what } => {
+        Cmd::Replay { what, candidates: true } => {
+            let (st, id) = open_id(&cli.cwd)?;
+            crate::embed::set_mode(crate::embed::Mode::RemoteThenLocal);
+            let root = id.loc.root.to_string_lossy().to_string();
+            for (e, cos) in crate::replay::similar(&st, &id, &what.join(" "), None, 40, 0.2)? {
+                let t = crate::replay::trail(&st, &id.project_id, &root, &e)?;
+                let sid: Option<String> = st.conn.query_row("SELECT session_id FROM events WHERE id=?", [&e], |r| r.get(0)).ok();
+                println!("{}", json!({"id": e, "session": sid, "cos": cos, "changed": t.changed, "useful": t.useful()}));
+            }
+        }
+        Cmd::Replay { what, .. } => {
             let (st, id) = open_id(&cli.cwd)?;
             crate::embed::set_mode(crate::embed::Mode::RemoteThenLocal);
             let v = crate::replay::replay(&st, &id, &what.join(" "))?;
@@ -955,14 +982,37 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Cmd::Preview { prompt } => {
+        Cmd::Preview { prompt, failure } => {
             let (mut st, id) = open_id(&cli.cwd)?;
+            if failure {
+                print!("{}", crate::hooks::failure_text(&st, &id, &prompt.join(" "))?.map(|x| x.1).unwrap_or_default());
+                return Ok(0);
+            }
             crate::embed::set_mode(crate::embed::Mode::RemoteThenLocal);
             print!("{}", crate::hooks::delta(&mut st, &id, "preview", &prompt.join(" "), true)?);
         }
+        Cmd::Feature { name, state } => {
+            let st = Store::open(5000)?;
+            let mut off: Vec<String> = crate::hooks::features_off(&st).split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+            if let Some(n) = name {
+                if !crate::hooks::FEATURES.iter().any(|f| f.0 == n) {
+                    bail!("unknown feature: {n} (habits, recipes, paths, validity)");
+                }
+                match state.as_deref() {
+                    Some("on") => off.retain(|x| *x != n),
+                    Some("off") if !off.contains(&n) => off.push(n),
+                    Some("off") | None => {}
+                    _ => bail!("men feature {n} on|off"),
+                }
+                st.meta_set("features_off", &off.join(","))?;
+            }
+            for (n, what) in crate::hooks::FEATURES {
+                println!("{:<9} {:<3} {what}", n, if off.iter().any(|x| x == n) { "off" } else { "on" });
+            }
+        }
         Cmd::Impact { hold_back, all } => return impact(&cli.cwd, hold_back, all, j),
         Cmd::Hook { event, rest } => {
-            let (out, code) = crate::hooks::run(&event, rest.iter().any(|r| r == "--global"));
+            let (out, code) = crate::hooks::run(&event, rest.iter().any(|r| r == "--global"), rest.iter().position(|r| r == "--agent").and_then(|i| rest.get(i + 1)).map(|s| s.as_str()).unwrap_or("claude"));
             if !out.is_empty() {
                 println!("{out}");
             }
@@ -1065,9 +1115,16 @@ pub fn run(cli: Cli) -> Result<i32> {
             }
         }
         Cmd::Setup { dry_run, no_auto_init, no_vectors, no_ui } => return integrate_global(true, dry_run, no_auto_init, !no_vectors, !no_ui),
+        Cmd::Integrate { target, dry_run, .. } if crate::agents::AGENTS.contains(&target.as_str()) => return other_agent(&target, true, dry_run),
+        Cmd::Unintegrate { target, dry_run, .. } if crate::agents::AGENTS.contains(&target.as_str()) => {
+            if !dry_run && agent_shell() {
+                return refuse_agent(j, "removing the MEN integration (men unintegrate)");
+            }
+            return other_agent(&target, false, dry_run);
+        }
         Cmd::Integrate { target, dry_run, shared, global, no_auto_init, no_vectors, no_ui } => {
             if target != "claude" {
-                bail!("supported: claude");
+                bail!("supported: claude, codex, gemini, cursor");
             }
             if global {
                 return integrate_global(true, dry_run, no_auto_init, !no_vectors, !no_ui);
@@ -1100,7 +1157,7 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Unintegrate { target, dry_run, global } => {
             if target != "claude" {
-                bail!("supported: claude");
+                bail!("supported: claude, codex, gemini, cursor");
             }
             if !dry_run && agent_shell() {
                 return refuse_agent(j, "removing the MEN integration (men unintegrate)");
@@ -1946,5 +2003,25 @@ fn impact(cwd: &Option<PathBuf>, hold_back: Option<i64>, all: bool, json_out: bo
         println!(" - {:<22} {:>6.2} with · {:>6.2} without{ci} → {}", m["measure"].as_str().unwrap_or(""), m["with_memory"].as_f64().unwrap_or(0.0), m["without"].as_f64().unwrap_or(0.0), m["verdict"].as_str().unwrap_or(""));
     }
     println!("Added {} times, ~{} tokens in all; recipes shown at the moment of a failure: {}; memories that lost priority: {}", v["added"]["times"], v["added"]["tokens"], v["added"]["recipes_at_failure"], v["demoted"]);
+    Ok(0)
+}
+
+/// Hooks, MCP server and guide for another agent (user level: every project of that agent).
+fn other_agent(agent: &str, install: bool, dry_run: bool) -> Result<i32> {
+    let p = crate::agents::plan(agent, &exe(), install)?;
+    print!("{}", p.diff());
+    if dry_run {
+        return Ok(0);
+    }
+    let st = Store::open(5000)?;
+    let bdir = st.home.join("integrations").join(format!("{agent}-{}{}", if install { "" } else { "undo-" }, now_ms()));
+    if agent == "codex" {
+        println!("{}", crate::agents::codex_mcp(&exe(), install)?);
+    }
+    let n = p.apply(&bdir)?;
+    println!("{n} file(s) changed; backups: {}", bdir.display());
+    if install && agent == "codex" {
+        println!("One step is yours: in Codex type /hooks and trust the MEN hooks. Until then Codex skips them.");
+    }
     Ok(0)
 }

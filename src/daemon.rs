@@ -71,11 +71,11 @@ fn special_env() -> bool {
 }
 
 /// Client side. `None`: do it yourself.
-pub fn ask(home: &Path, event: &str, global: bool, project_dir: Option<&str>, raw: &str) -> Option<(String, i32)> {
+pub fn ask(home: &Path, event: &str, global: bool, agent: &str, project_dir: Option<&str>, raw: &str) -> Option<(String, i32)> {
     if special_env() {
         return None;
     }
-    match request(home, event, global, project_dir, raw) {
+    match request(home, event, global, agent, project_dir, raw) {
         Ok(r) => r,
         Err(e) => {
             if std::env::var("MEN_TIMING").is_ok() {
@@ -86,13 +86,13 @@ pub fn ask(home: &Path, event: &str, global: bool, project_dir: Option<&str>, ra
     }
 }
 
-fn request(home: &Path, event: &str, global: bool, project_dir: Option<&str>, raw: &str) -> std::io::Result<Option<(String, i32)>> {
+fn request(home: &Path, event: &str, global: bool, agent: &str, project_dir: Option<&str>, raw: &str) -> std::io::Result<Option<(String, i32)>> {
     let mut s = UnixStream::connect(sock_path(home))?;
     s.set_write_timeout(Some(Duration::from_millis(500)))?;
     // normally milliseconds; a disk busy with something else can hold a flush for seconds, and doing the
     // same work here would only add to its queue
     s.set_read_timeout(Some(Duration::from_secs(if event == "SessionStart" { 12 } else { 7 })))?;
-    let req = json!({"build": build_id(), "event": event, "global": global, "project_dir": project_dir, "raw": raw});
+    let req = json!({"build": build_id(), "event": event, "global": global, "agent": agent, "project_dir": project_dir, "raw": raw});
     send(&mut s, req.to_string().as_bytes())?;
     let v: Value = serde_json::from_slice(&receive(&mut s)?)?;
     if v["declined"].as_bool().unwrap_or(false) {
@@ -198,10 +198,11 @@ fn answer(home: &Path, pool: &Mutex<Vec<Store>>, req: &Value) -> Value {
     }
     let ev = req["event"].as_str().unwrap_or("").to_string();
     let pd = req["project_dir"].as_str().map(PathBuf::from);
+    let agent = req["agent"].as_str().unwrap_or("claude").to_string();
     let global = req["global"].as_bool().unwrap_or(false);
     ANSWERING.with(|a| a.set(true)); // the thread serves one hook and ends
     let before = st.as_ref().map(|s| s.conn.total_changes()).unwrap_or(0);
-    let r = crate::vault::isolated(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::hooks::handle(home, &mut st, &ev, global, pd, raw))));
+    let r = crate::vault::isolated(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::hooks::handle(home, &mut st, &ev, global, &agent, pd, raw))));
     match r {
         Ok((out, code)) => {
             let work = t0.elapsed().as_millis();
