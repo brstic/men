@@ -18,7 +18,7 @@ pub const LEXICON_VERSION: i64 = 3;
 
 /// Results scoring below this are weak partial matches; the evaluation treats a page without any
 /// result at or above it as "nothing relevant found".
-pub const CONFIDENT_SCORE: f64 = 5.0;
+pub const CONFIDENT_SCORE: f64 = 5.5;
 
 /// Serbian → English developer vocabulary (stems, matched diacritic-insensitively as word prefixes;
 /// multi-word entries match consecutive words by prefix). Versioned; extend via `expansions` table.
@@ -513,7 +513,8 @@ pub fn terms(q: &str) -> Terms {
         groups.push(Group { exact: vec![], prefix: vec![], needle: Some(fold(n)), needle_parts: vec![], proper: true, weight: 2.0 });
     }
     let wants_tests = folded.iter().any(|w| w.starts_with("test") || w.starts_with("spec") || w.starts_with("mock"));
-    let asks_failure = groups.iter().any(|g| g.needle.is_none() && g.exact.iter().any(|e| e.starts_with("fail") || e.starts_with("crash")));
+    let asks_failure = groups.iter().any(|g| g.needle.is_none() && g.exact.iter().any(|e| e.starts_with("fail") || e.starts_with("crash")))
+        || folded.iter().any(|w| ["broke", "break", "broken", "breaks", "breaking", "puklo", "pukla", "pukao", "palo", "srusio", "srusila", "srusilo"].contains(&w.as_str()));
     // "who asked what" scaffolding carries the intent, not the topic: keep it from diluting coverage
     const SAID: &[&str] = &["traz", "zatraz", "rekao", "rekla", "rekli", "pitao", "pitala", "zahteva", "asked", "ask", "requested", "said", "told", "wanted"];
     let asks_prompt = folded.iter().any(|w| SAID.iter().any(|p| w.starts_with(p) && (p.len() >= 4 || w == p)));
@@ -1300,11 +1301,19 @@ pub fn recall(st: &Store, id: &Ident, a: &RecallArgs) -> Result<Value> {
                 if other_project {
                     score -= 2.0;
                 }
+                // "which function …": the file was found by its purpose, its names say the rest
+                let names: Vec<String> = {
+                    let mut s = st.conn.prepare_cached(
+                        "SELECT DISTINCT s.name FROM current_files cf JOIN symbols s ON s.object=cf.object AND s.scope=?1 WHERE cf.worktree_id=?2 AND cf.path=?3 ORDER BY s.start_line LIMIT 12",
+                    )?;
+                    let v = s.query_map(params![proj, wt, path], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
+                    v
+                };
                 hits.push(Hit {
                     id: rf.clone(),
                     kind: "path".into(),
                     title: path.to_string(),
-                    snippet: String::new(),
+                    snippet: if names.is_empty() { String::new() } else { format!("defines: {}", names.join(", ")) },
                     path: Some(path.to_string()),
                     revision: None,
                     snapshot: Some(format!("S#{sq}")),

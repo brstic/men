@@ -379,7 +379,11 @@ fn event_text(kind: &str, summary: &str) -> Option<String> {
     if s.chars().count() < 12 || crate::util::is_synthetic_prompt(s) {
         return None;
     }
-    let cap = if kind == "assistant_message" { 1200 } else { 1500 };
+    let cap = match kind {
+        "assistant_message" => 1200,
+        "tool_fail" => 500,
+        _ => 1500,
+    };
     Some(prep(s, cap))
 }
 
@@ -434,7 +438,7 @@ pub fn index_pending(st: &mut Store, mode: Mode, max: usize, budget_ms: i64) -> 
         if todo.len() < 64 {
             let mut s = st.conn.prepare_cached(
                 "SELECT e.id, e.project_id, e.kind, e.summary FROM events e LEFT JOIN vectors v ON v.ref=e.id
-                 WHERE e.kind IN ('user_prompt','assistant_message','checkpoint','commit','release','deploy') AND e.tombstoned=0 AND (v.ref IS NULL OR v.model<>?1)
+                 WHERE e.kind IN ('user_prompt','assistant_message','checkpoint','commit','release','deploy','tool_fail') AND e.tombstoned=0 AND (v.ref IS NULL OR v.model<>?1)
                  ORDER BY e.seq DESC LIMIT 256",
             )?;
             let rows = s.query_map([&mid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
