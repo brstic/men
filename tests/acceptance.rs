@@ -617,3 +617,33 @@ fn ignored_files_are_recorded_once() {
     let s: String = e.db().query_row("SELECT status FROM file_states WHERE path='gen/1.txt' ORDER BY snap_seq DESC, rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
     assert_eq!(s, "deleted");
 }
+
+/// A copy of a store (made for a test, or on another machine) has the same backup settings: it must not
+/// write its own state over the backup of the store it was copied from.
+#[test]
+fn a_copied_store_does_not_overwrite_the_backup_of_the_original() {
+    let e = Env::new("bkcopy");
+    let r = e.base.join("repo");
+    git_repo(&r, &[("a.py", "x=1\n")]);
+    e.men(&r, &["init"]);
+    let dest = e.base.join("bk");
+    e.men(&r, &["settings", "set", "auto_backup_dest", dest.to_str().unwrap()]);
+    e.men(&r, &["remember", "decision", "Prva odluka o bekapu"]);
+    e.men(&r, &["drain"]);
+    let manifest = || fs::read_to_string(dest.join("men-backup/manifest.json")).unwrap();
+    let first = manifest();
+    let copy = e.base.join("copy");
+    std::process::Command::new("cp").arg("-R").arg(&e.home).arg(&copy).status().unwrap();
+    let db = rusqlite::Connection::open(copy.join("men.db")).unwrap();
+    db.execute("UPDATE backups SET created_ms=0", []).unwrap(); // a day later
+    e.run(&r, &["remember", "decision", "Odluka samo u kopiji"], "", &[("MEN_HOME", copy.to_str().unwrap())]);
+    e.run(&r, &["drain"], "", &[("MEN_HOME", copy.to_str().unwrap())]);
+    assert_eq!(first, manifest(), "the copy left the backup alone");
+    let why: String = db.query_row("SELECT detail FROM health WHERE component='auto_backup'", [], |r| r.get(0)).unwrap_or_default();
+    assert!(why.is_empty() || why.contains("another store"), "{why}");
+    // the original goes on
+    rusqlite::Connection::open(e.home.join("men.db")).unwrap().execute("UPDATE backups SET created_ms=0", []).unwrap();
+    e.men(&r, &["remember", "decision", "Druga odluka o bekapu"]);
+    e.men(&r, &["drain"]);
+    assert_ne!(first, manifest());
+}

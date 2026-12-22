@@ -124,7 +124,7 @@ fn backup_keep(st: &mut Store, dest: &Path, keep_last_3: bool) -> Result<Value> 
     let ledger = tombstone_ledger(st)?;
     fs::write(root.join("tombstones.json"), serde_json::to_string_pretty(&ledger)?)?;
     let manifest = json!({"backup_id": bid, "created_at": now_iso(), "db": format!("db/{bid}.db"), "db_sha256": db_hash, "last_event_seq": last_seq,
-        "objects_copied": n, "bytes_copied": bytes, "corrupt_objects_skipped": bad, "schema": crate::store::SCHEMA_VERSION, "vault": vault_copied});
+        "objects_copied": n, "bytes_copied": bytes, "corrupt_objects_skipped": bad, "schema": crate::store::SCHEMA_VERSION, "vault": vault_copied, "home": st.home});
     let tmp = root.join("manifest.json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(&manifest)?)?;
     fs::rename(&tmp, root.join("manifest.json"))?;
@@ -416,6 +416,20 @@ pub fn auto_backup_if_due(st: &mut Store) -> Option<Value> {
     first
 }
 
+/// A copy of a store keeps its settings: run once (a test, a second machine), it would put its own older
+/// state in place of the real backup and rotate the real one out.
+fn belongs_to_another(st: &Store, dest: &Path, cur_seq: i64) -> Option<String> {
+    let m: Value = serde_json::from_str(&fs::read_to_string(dest.join("men-backup/manifest.json")).ok()?).ok()?;
+    if let Some(h) = m["home"].as_str() {
+        // a store that was moved or restored elsewhere goes on with its backup
+        let same = Path::new(h) == st.home || fs::canonicalize(h).ok().is_some_and(|a| fs::canonicalize(&st.home).ok() == Some(a));
+        return (!same && Path::new(h).join("men.db").exists()).then(|| h.to_string());
+    }
+    // written before backups named their store
+    let ours: bool = st.conn.query_row("SELECT EXISTS(SELECT 1 FROM backups WHERE id=?)", [m["backup_id"].as_str().unwrap_or("")], |r| r.get(0)).unwrap_or(true);
+    (!ours && m["last_event_seq"].as_i64().unwrap_or(0) > cur_seq).then(|| "it covers more than this store holds".to_string())
+}
+
 fn backup_one_if_due(st: &mut Store, dest: &str, health: &str, hours: i64) -> Option<Value> {
     let path = Path::new(dest);
     let canon = path.to_string_lossy().to_string();
@@ -428,6 +442,10 @@ fn backup_one_if_due(st: &mut Store, dest: &str, health: &str, hours: i64) -> Op
     if !path.parent().map(|p| p.exists()).unwrap_or(false) && !path.exists() {
         crate::store::set_health(&st.conn, health, &format!("destination unavailable: {dest}"));
         return None; // e.g. external disk not mounted: try again next time
+    }
+    if let Some(other) = belongs_to_another(st, path, cur_seq) {
+        crate::store::set_health(&st.conn, health, &format!("error: {dest} holds the backup of another store ({other}); choose another destination: men settings set auto_backup_dest <path>"));
+        return None;
     }
     match backup_keep(st, path, false) {
         Ok(v) => {
