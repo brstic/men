@@ -209,3 +209,54 @@ fn vault_works_in_untracked_folders() {
     let n: i64 = e.db().query_row("SELECT COUNT(*) FROM events WHERE summary LIKE '%downloads%' OR payload LIKE '%downloads%'", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 0);
 }
+
+#[test]
+fn secrets_left_in_old_records_are_replaced_by_their_reference() {
+    let e = Env::new("vault-mask");
+    let r = e.base.join("shop");
+    git_repo(&r, &[("app.py", "print(1)\n")]);
+    fs::write(r.join(".env"), format!("DB_HOST=database-host-one\nDB_PASSWORD=\"{DB_PASS}\"\n")).unwrap();
+    e.men(&r, &["init", "--name", "shop"]);
+    e.men(&r, &["snapshot"]);
+    e.session(&r, "s1", "sredi izvestaj o prodaji na database-host-one");
+    e.men(&r, &["remember", "decision", "Izvestaj o prodaji ide petkom"]);
+    e.men(&r, &["drain"]);
+    // as an older version left it: the password in the message, in a record and in the search index
+    let db = e.db();
+    let leak = format!("sredi izvestaj, lozinka {DB_PASS} vazi");
+    assert!(db.execute("UPDATE events SET summary=?1, payload=json_object('prompt', ?1) WHERE kind='user_prompt'", [&leak]).unwrap() > 0);
+    assert!(db.execute("UPDATE fts_mem SET text=?1 WHERE kind='event:user_prompt'", [&leak]).unwrap() > 0);
+    assert!(db.execute("UPDATE memories SET body=?1", [&leak]).unwrap() > 0);
+
+    let count = || -> i64 {
+        ["SELECT count(*) FROM events WHERE instr(summary||payload, ?1)", "SELECT count(*) FROM fts_mem WHERE instr(text, ?1)", "SELECT count(*) FROM memories WHERE instr(body, ?1)"]
+            .iter()
+            .map(|q| db.query_row(q, [DB_PASS], |r| r.get::<_, i64>(0)).unwrap())
+            .sum()
+    };
+    let before = count();
+    let dry = e.men_json(&r, &["audit", "--mask"]);
+    assert_eq!(dry["applied"], false);
+    assert_eq!(dry["found"].as_array().unwrap().len(), 1, "the host is not a secret: {dry}");
+    assert!(!dry.to_string().contains(DB_PASS));
+    assert_eq!(count(), before, "looking changes nothing");
+    let id = dry["found"][0]["id"].as_str().unwrap().to_string();
+    e.men_json(&r, &["audit", "--mask", "--apply", "--skip", &id]);
+    assert_eq!(count(), before, "a skipped entry is left alone");
+
+    e.men_json(&r, &["audit", "--mask", "--apply"]);
+    assert_eq!(count(), 0);
+    let p: String = db.query_row("SELECT payload FROM events WHERE kind='user_prompt'", [], |r| r.get(0)).unwrap();
+    let p: serde_json::Value = serde_json::from_str(&p).unwrap();
+    assert_eq!(p["prompt"], json!(format!("sredi izvestaj, lozinka [REDACTED:vault {id}] vazi")));
+    // the value is still there for the user, the rest of the text is still found, the file has no trace
+    assert_eq!(e.men(&r, &["vault", "get", &id]).trim(), DB_PASS);
+    let n: i64 = db.query_row("SELECT count(*) FROM fts_mem WHERE fts_mem MATCH 'izvestaj AND vazi'", [], |r| r.get(0)).unwrap();
+    assert!(n > 0);
+    assert_eq!(e.men_json(&r, &["audit", "--mask"])["found"], json!([]));
+    drop(db);
+    for f in ["men.db", "men.db-wal"] {
+        let raw = fs::read(e.home.join(f)).unwrap_or_default();
+        assert!(!raw.windows(DB_PASS.len()).any(|w| w == DB_PASS.as_bytes()), "{f} still holds it");
+    }
+}

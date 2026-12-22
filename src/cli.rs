@@ -123,6 +123,15 @@ pub enum Cmd {
         /// All projects in the store (default: this project)
         #[arg(long)]
         all: bool,
+        /// Secrets the vault knows that old records still hold in clear text (the whole store; counts only)
+        #[arg(long)]
+        mask: bool,
+        /// With --mask: replace them by their reference (the values stay in the vault)
+        #[arg(long, requires = "mask")]
+        apply: bool,
+        /// With --mask: leave this entry alone (V-…; repeatable)
+        #[arg(long, requires = "mask")]
+        skip: Vec<String>,
     },
     /// Search (code, symbols, decisions, events)
     Search {
@@ -1225,7 +1234,19 @@ pub fn run(cli: Cli) -> Result<i32> {
             let v = status(&cli.cwd, all)?;
             print(j, &v, || render_status(&v));
         }
-        Cmd::Audit { all } => {
+        Cmd::Audit { mask: true, apply, skip, .. } => {
+            let mut st = Store::open(20000)?;
+            let v = crate::mask::run(&mut st, &skip, apply)?;
+            print(j, &v, || {
+                let mut o = format!("{} secrets of the vault compared with every record\n", v["known_secrets"]);
+                for f in v["found"].as_array().into_iter().flatten() {
+                    o.push_str(&format!("  {} · {} · {} time(s)\n", f["id"].as_str().unwrap_or(""), f["title"].as_str().unwrap_or(""), f["times"]));
+                }
+                o.push_str(&format!("places: {}\n{}\n", v["places"], if apply { "Replaced by their references. Older backups still hold them." } else { "Nothing changed. To replace them: men audit --mask --apply" }));
+                o
+            });
+        }
+        Cmd::Audit { all, .. } => {
             let (st, id) = open_id(&cli.cwd)?;
             let v = audit_secrets(&st, if all { None } else { Some(id.project_id.as_str()) })?;
             print(j, &v, || {

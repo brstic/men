@@ -155,6 +155,10 @@ The secret rules apply to new writes. `men audit` shows what was stored earlier 
 hits are ordinary assignments in code, e.g. `secret_key = get_option(…)`). Removal: `men forget path <path> --yes`, then
 `men snapshot` (also deletes the version history of that file), or `men forget text "<secret>" --yes`.
 
+`men audit --mask` lists secrets that are in the vault and still stand in clear text in older records (entry and number of
+times, never the value); `--apply` replaces each by its reference, `--skip V-…` leaves one alone. Only exact values from the
+vault are replaced, so nothing is lost. It does not touch stored versions of files, nor older backups.
+
 ## Embedding model
 
 The default is `potion-multilingual-128M` (static, fast). An optional transformer, `multilingual-e5-small`, finds more

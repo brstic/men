@@ -901,6 +901,28 @@ pub fn find(query: &str, project_id: Option<&str>, include_old: bool, limit: usi
     Ok(scored.into_iter().take(limit).map(|(_, v)| v).collect())
 }
 
+/// (id, title, value) of entries that are secrets in themselves: not the addresses, names and switches that
+/// came along from an `.env` file, nor a value that is an ordinary word.
+pub fn secret_values() -> Result<Vec<(String, String, String)>> {
+    let Some(c) = open_existing() else { return Ok(vec![]) };
+    let Some(k) = key(false) else { bail!("the vault key is not available") };
+    let secret_name = regex::Regex::new(r"(?i)pass|pwd|secret|token|key|salt|credential|auth|lozink|sifr|šifr|private|dsn")?;
+    let mut q = c.prepare("SELECT id, COALESCE(title,name), name, kind, nonce, ct FROM secrets")?;
+    let rows: Vec<(String, String, String, String, Vec<u8>, Vec<u8>)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut out = vec![];
+    for (id, title, name, kind, n, ct) in rows {
+        let Ok(v) = open_sealed(&k, &id, &n, &ct) else { continue };
+        let v = v.trim().to_string();
+        let mixed = v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_alphabetic());
+        let plain = v.starts_with('/') || v.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ':') || (v.contains("://") && !v.contains('@'));
+        if v.len() < 8 || plain || (kind == "env" && !secret_name.is_match(&name)) || (!mixed && kind != "manual" && kind != "key_file") {
+            continue;
+        }
+        out.push((id, title, v));
+    }
+    Ok(out)
+}
+
 pub fn list(project_id: Option<&str>, include_old: bool, limit: usize) -> Result<Vec<Value>> {
     let Some(c) = open_existing() else { return Ok(vec![]) };
     ensure_titles(&c);

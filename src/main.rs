@@ -24,6 +24,7 @@ mod journal;
 mod judge;
 mod knowledge;
 mod maintain;
+mod mask;
 mod mcp;
 mod merge;
 mod near;
