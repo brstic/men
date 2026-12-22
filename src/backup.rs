@@ -372,6 +372,7 @@ pub fn apply_forget_target(st: &mut Store, kind: &str, target: &str, project: Op
         }
     }
     tx.commit()?;
+    crate::near::drop_all(&home);
     // the WAL still holds the pre-forget page images: fold it into the database and truncate it
     let _ = st.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     for o in &plan.objects_to_delete {

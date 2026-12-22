@@ -111,11 +111,15 @@ pub fn drain(cwd: &Path, o: DrainOpts) -> Result<Value> {
     }
     let remaining = (o.budget_ms - (now_ms() - t0)).max(200);
     let idx = crate::indexer::drain(&mut st, remaining)?;
+    if std::env::var("MEN_NO_BACKGROUND").is_err() {
+        let _ = crate::near::mirror(&st, &id);
+    }
     let recipes = crate::recipe::mine(&mut st, &id, 1500).unwrap_or(0);
     let _ = crate::replay::refresh_habits(&st, &id);
     let mut exp = Value::Null;
     if o.export {
-        let e = crate::export::export(&mut st, &id)?;
+        let left = (o.budget_ms - (now_ms() - t0)).max(1000);
+        let e = crate::export::export_within(&mut st, &id, Some(left))?;
         crate::export::export_now(&mut st, &id)?;
         exp = json!({"dir": e.dir, "written": e.written, "unchanged": e.unchanged, "conflicts": e.conflicts, "notes_imported": e.notes_imported});
     }

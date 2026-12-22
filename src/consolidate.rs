@@ -75,7 +75,7 @@ scope "personal" = about the user themselves and valid in every project (persona
 Rules:
 - Do not invent anything; every item must have evidence with exact E-IDs from the input.
 - Do not record Claude's claims of success as fact unless the user or a tool's output confirmed them.
-- Do not repeat what is already remembered; if something CHANGED, put the existing record's key in "updates" (e.g. D-01AB…) and give the new version.
+- Do not repeat what is already remembered; if something CHANGED or a new decision goes against an old record, put the existing record's key in "updates" (e.g. D-01AB…) and give the new version.
 - Write title and body in the language the conversation uses (e.g. Serbian Latin script if the conversation is in Serbian, English if it is in English).
 - Title: one precise sentence (up to ~140 characters). Body: details, names, numbers, paths.
 - valid_from: the date the fact started to hold, if stated (YYYY-MM-DD).
@@ -90,6 +90,8 @@ struct Batch {
     user_chars: usize,
     project_id: Option<String>,
     worktree: Option<String>,
+    /// there is more of the conversation after this part
+    more: bool,
 }
 
 fn gather(st: &Store, sid: &str, after: i64) -> Result<Batch> {
@@ -103,18 +105,19 @@ fn gather(st: &Store, sid: &str, after: i64) -> Result<Batch> {
     let mut ids = vec![];
     let (mut last, mut user_chars) = (after, 0usize);
     let (mut proj, mut wt) = (None, None);
+    let mut size = 0usize;
+    let mut more = false;
     for (seq, id, kind, summary, p, w, ms) in rows {
-        last = seq;
         if proj.is_none() {
             proj = p.clone();
             wt = w.clone();
         }
         let who = match kind.as_str() {
-            "user_prompt" if crate::util::is_synthetic_prompt(&summary) => continue,
-            "user_prompt" => {
-                user_chars += summary.len();
-                "USER"
+            "user_prompt" if crate::util::is_synthetic_prompt(&summary) => {
+                last = seq;
+                continue;
             }
+            "user_prompt" => "USER",
             "assistant_message" => "CLAUDE",
             "remember" => "ALREADY REMEMBERED",
             "checkpoint" => "CHECKPOINT",
@@ -127,28 +130,60 @@ fn gather(st: &Store, sid: &str, after: i64) -> Result<Batch> {
             _ => 3000,
         };
         let body: String = summary.chars().take(cap).collect();
-        parts.push(format!("[{id}] {} {who}: {body}", crate::util::iso(ms).get(..16).unwrap_or("").replace('T', " ")));
+        let part = format!("[{id}] {} {who}: {body}", crate::util::iso(ms).get(..16).unwrap_or("").replace('T', " "));
+        // a long conversation is read in parts, oldest first: nothing said in it is left out
+        if size + part.len() > MAX_INPUT_CHARS && !parts.is_empty() {
+            more = true;
+            break;
+        }
+        last = seq;
+        size += part.len() + 2;
+        if who == "USER" {
+            user_chars += summary.len();
+        }
+        parts.push(part);
         ids.push(id);
     }
-    // newest content wins when the batch is too long
-    let mut text = parts.join("\n\n");
-    if text.len() > MAX_INPUT_CHARS {
-        let cut = text.len() - MAX_INPUT_CHARS;
-        let cut = (cut..text.len()).find(|i| text.is_char_boundary(*i)).unwrap_or(cut);
-        text = format!("[…older content omitted…]\n{}", &text[cut..]);
-    }
-    let (text, _) = crate::policy::redact(&text, "consolidate");
-    Ok(Batch { text, ids, last_seq: last, user_chars, project_id: proj, worktree: wt })
+    let (text, _) = crate::policy::redact(&parts.join("\n\n"), "consolidate");
+    Ok(Batch { text, ids, last_seq: last, user_chars, project_id: proj, worktree: wt, more })
 }
 
-fn known_context(st: &Store, project: Option<&str>) -> Result<String> {
+fn known_context(st: &Store, b: &Batch) -> Result<String> {
+    let project = b.project_id.as_deref();
     let mut lines = vec![];
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    let line = |k: &str, kind: &str, scope: &str, title: &str| format!("{k} [{kind}|{scope}] {}", one_line(title, 150));
+    // The newest records are not enough once there are hundreds: a decision can change one from a year ago,
+    // and what is not named here is stored beside the old one instead of replacing it.
+    if let Some(id) = b.worktree.as_deref().and_then(|w| crate::ident::ident_for_worktree(st, w)) {
+        let parts: Vec<&str> = b.text.split("\n\n[E-").collect();
+        let step = parts.len().div_ceil(40).max(1);
+        for p in parts.iter().step_by(step) {
+            let said = p.split_once(": ").map(|x| x.1).unwrap_or(p);
+            let args = crate::recall::RecallArgs { query: &crate::util::trunc(said, 500), kind: Some("memory"), scope: "project", as_of: None, budget: 4000, cursor: 0, limit: 5, lexical_only: false };
+            let Ok(r) = crate::recall::recall(st, &id, &args) else { continue };
+            for h in r["results"].as_array().into_iter().flatten() {
+                let row = st.conn.query_row(
+                    "SELECT key, kind, scope, title FROM memories WHERE id=? AND tombstoned=0 AND status IN ('active','proposed') AND kind<>'recipe'",
+                    [h["id"].as_str().unwrap_or("")],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+                );
+                if let Ok(x) = row {
+                    if seen.len() < 80 && seen.insert(x.0.clone()) {
+                        lines.push(line(&x.0, &x.1, &x.2, &x.3));
+                    }
+                }
+            }
+        }
+    }
     let mut s = st.conn.prepare(
         "SELECT key, kind, scope, title FROM memories WHERE tombstoned=0 AND status IN ('active','proposed') AND (project_id IS ?1 OR scope IN ('personal','global'))
          ORDER BY created_ms DESC LIMIT 80",
     )?;
     for r in s.query_map([project], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.flatten() {
-        lines.push(format!("{} [{}|{}] {}", r.0, r.1, r.2, one_line(&r.3, 150)));
+        if seen.insert(r.0.clone()) {
+            lines.push(line(&r.0, &r.1, &r.2, &r.3));
+        }
     }
     let mut es = st.conn.prepare("SELECT type, name FROM entities WHERE tombstoned=0 AND origin<>'auto' ORDER BY mentions DESC LIMIT 60")?;
     let ents: Vec<String> = es.query_map([], |r| Ok(format!("{} ({})", r.get::<_, String>(1)?, r.get::<_, String>(0)?)))?.flatten().collect();
@@ -236,8 +271,33 @@ fn set_state(st: &Store, sid: &str, project: Option<&str>, last_seq: Option<i64>
     );
 }
 
+/// Parts of one conversation read in one go; the rest is taken by the next run (`pending_sessions`).
+const MAX_PARTS: usize = 6;
+
 /// Consolidate one session. `final_run`: the session ended or is being compacted (no debounce).
 pub fn run_session(st: &mut Store, sid: &str, final_run: bool, force: bool) -> Result<Value> {
+    let mut all = run_part(st, sid, final_run, force)?;
+    let mut parts = 1;
+    while all["more"] == true && parts < MAX_PARTS {
+        let r = match run_part(st, sid, true, force) {
+            Ok(r) if r.get("skipped").is_none() || r["more"] == true => r,
+            _ => break, // the daily limit or an error: what is done stays done, the rest waits
+        };
+        for k in ["memories", "added", "updated", "duplicates", "entities"] {
+            all[k] = json!(all[k].as_u64().unwrap_or(0) + r[k].as_u64().unwrap_or(0));
+        }
+        for k in ["ids", "rejected"] {
+            let mut v = all[k].as_array().cloned().unwrap_or_default();
+            v.extend(r[k].as_array().cloned().unwrap_or_default());
+            all[k] = json!(v);
+        }
+        all["more"] = r["more"].clone();
+        parts += 1;
+    }
+    Ok(all)
+}
+
+fn run_part(st: &mut Store, sid: &str, final_run: bool, force: bool) -> Result<Value> {
     if !enabled(st) && !force {
         return Ok(json!({"skipped": "disabled"}));
     }
@@ -252,6 +312,11 @@ pub fn run_session(st: &mut Store, sid: &str, final_run: bool, force: bool) -> R
     if b.ids.is_empty() {
         return Ok(json!({"skipped": "no new content"}));
     }
+    if b.user_chars < 20 && b.more {
+        // a stretch without the user (long autonomous work): go on with what follows
+        set_state(st, sid, b.project_id.as_deref(), Some(b.last_seq), "idle", "", 0, false);
+        return Ok(json!({"skipped": "nothing from the user in this part", "more": true}));
+    }
     if b.user_chars < 20 || (!final_run && !force && b.text.len() < MIN_NEW_CHARS) {
         if final_run && b.user_chars < 20 {
             set_state(st, sid, b.project_id.as_deref(), Some(b.last_seq), "idle", "too little content", 0, false);
@@ -263,7 +328,7 @@ pub fn run_session(st: &mut Store, sid: &str, final_run: bool, force: bool) -> R
         return Ok(json!({"skipped": "daily LLM call limit reached"}));
     }
     let pname: String = b.project_id.as_deref().and_then(|p| st.conn.query_row("SELECT name FROM projects WHERE id=?", [p], |r| r.get(0)).ok()).unwrap_or_else(|| "?".into());
-    let prompt = format!("{INSTRUCTIONS}\n\nPROJECT: {pname}\nTODAY: {}\n\n{}\n\nNEW PART OF THE CONVERSATION:\n{}\n", today(), known_context(st, b.project_id.as_deref())?, b.text);
+    let prompt = format!("{INSTRUCTIONS}\n\nPROJECT: {pname}\nTODAY: {}\n\n{}\n\nNEW PART OF THE CONVERSATION:\n{}\n", today(), known_context(st, &b)?, b.text);
     set_state(st, sid, b.project_id.as_deref(), None, "running", "", 0, false);
     // MEN_LLM_REPLAY=<file written by MEN_DEBUG_LLM>: apply a recorded answer again (debugging, tests)
     let replay = std::env::var("MEN_LLM_REPLAY").ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| v["output"].clone());
@@ -282,7 +347,8 @@ pub fn run_session(st: &mut Store, sid: &str, final_run: bool, force: bool) -> R
     if std::env::var_os("MEN_DEBUG_LLM").is_some() {
         let _ = std::fs::write(st.home.join("tmp").join(format!("consolidate-{}.json", now_ms())), json!({"prompt": prompt, "output": out}).to_string());
     }
-    let applied = apply(st, sid, &b, &out)?;
+    let mut applied = apply(st, sid, &b, &out)?;
+    applied["more"] = json!(b.more);
     set_state(st, sid, b.project_id.as_deref(), Some(b.last_seq), "done", "", applied["memories"].as_u64().unwrap_or(0) as usize, true);
     crate::store::set_health(&st.conn, "consolidation", "ok");
     Ok(applied)

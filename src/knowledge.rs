@@ -349,6 +349,13 @@ pub fn remember(st: &mut Store, id: &Ident, a: RememberArgs) -> Result<RememberO
                 tx.execute("UPDATE memories SET status='superseded', superseded_ms=? WHERE key=? AND id<>? AND status IN ('active','proposed')", params![ms, key, mid])?;
             }
             add_link(&tx, &mid, "supersedes", "memory", &cur.id)?;
+            // said first as a new record, then again under the key it replaces: one of them is enough
+            if status == "active" {
+                tx.execute(
+                    "UPDATE memories SET status='superseded', superseded_ms=? WHERE key<>? AND kind=? AND project_id IS ? AND status='active' AND tombstoned=0 AND lower(title)=?",
+                    params![ms, key, a.kind, project_id, title.to_lowercase()],
+                )?;
+            }
         }
     }
     for (s, rel) in &source_links {
@@ -378,6 +385,28 @@ pub fn remember(st: &mut Store, id: &Ident, a: RememberArgs) -> Result<RememberO
         },
         conflict_with,
     })
+}
+
+/// Records in force that speak about nearly the same thing as a new one: on a large project nobody
+/// remembers that a decision from a year ago has just been changed.
+pub fn similar_in_force(st: &Store, id: &Ident, new: &str, text: &str) -> Vec<Value> {
+    let args = crate::recall::RecallArgs { query: text, kind: Some("memory"), scope: "project", as_of: None, budget: 4000, cursor: 0, limit: 8, lexical_only: false };
+    let Ok(r) = crate::recall::recall(st, id, &args) else { return vec![] };
+    let mut out = vec![];
+    for h in r["results"].as_array().into_iter().flatten() {
+        let i = h["id"].as_str().unwrap_or("");
+        if i == new {
+            continue;
+        }
+        let row = st.conn.query_row(
+            "SELECT key, version, title FROM memories WHERE id=? AND tombstoned=0 AND status='active' AND kind IN ('decision','constraint','fact','procedure','preference','instruction')",
+            [i],
+            |r| Ok(json!({"key": r.get::<_, String>(0)?, "version": r.get::<_, i64>(1)?, "title": one_line(&r.get::<_, String>(2)?, 160)})),
+        );
+        out.extend(row.ok());
+    }
+    out.truncate(3);
+    out
 }
 
 /// User-verified confirmation of a proposed rule (CLI or user's own prompt).

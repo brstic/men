@@ -51,6 +51,16 @@ pub struct ExportOut {
 }
 
 pub fn export(st: &mut Store, id: &Ident) -> Result<ExportOut> {
+    export_within(st, id, None)
+}
+
+/// Pages are recorded in short transactions of this many, not one by one: a commit waits for the disk.
+const RECORD_EVERY: usize = 200;
+
+/// Background work passes a budget: a large memory has thousands of pages, and writing them all at the end
+/// of a session kept a slow disk busy for minutes. What does not fit is written by the next export.
+pub fn export_within(st: &mut Store, id: &Ident, budget_ms: Option<i64>) -> Result<ExportOut> {
+    let t0 = crate::util::now_ms();
     let cfg = crate::snapshot::policy_for(st, id)?.1;
     let dir = id.loc.root.join(&cfg.export_dir);
     fs::create_dir_all(dir.join("notes"))?;
@@ -67,28 +77,42 @@ pub fn export(st: &mut Store, id: &Ident) -> Result<ExportOut> {
     let mut unchanged = 0;
     let mut conflicts = vec![];
     let pages = std::mem::take(&mut ex.pages);
-    for (rel, body) in &pages {
-        let full = format!("{GEN_MARK} gen={} page={} -->\n{}", ex.generation, rel, body);
-        let content_hash = sha256_hex(body.as_bytes());
+    let known: std::collections::HashMap<String, String> = {
+        let mut s = st_conn(ex.st).prepare("SELECT path, hash FROM export_pages WHERE project_id=?")?;
+        s.query_map([&ex.project], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect()
+    };
+    let mut todo: Vec<(&String, &String, String)> = pages.iter().map(|(rel, body)| (rel, body, sha256_hex(body.as_bytes()))).collect();
+    // the changed ones first, so that a budget is not spent on reading what is already right
+    todo.sort_by_key(|(rel, _, h)| (known.get(*rel) == Some(h), rel.contains('/')));
+    let mut done: Vec<(String, String)> = vec![];
+    let mut cut = false;
+    for (rel, body, content_hash) in &todo {
+        if budget_ms.is_some_and(|b| crate::util::now_ms() - t0 > b) {
+            cut = true;
+            break;
+        }
+        // the hash of the text tells later whether someone edited the page by hand
+        let full = format!("{GEN_MARK} gen={} page={} text={} -->\n{}", ex.generation, rel, &content_hash[..16], body);
         if rel.starts_with('/') || rel.split('/').any(|c| c == ".." || c.is_empty()) {
             continue; // defensive: a page path must stay inside the export directory
         }
         let p = dir.join(rel);
-        let recorded: Option<String> =
-            st_conn(ex.st).query_row("SELECT hash FROM export_pages WHERE project_id=? AND path=?", params![ex.project, rel], |r| r.get(0)).optional()?;
+        let recorded = known.get(*rel);
         if let Ok(existing) = fs::read_to_string(&p) {
             let existing_body = existing.split_once('\n').map(|(_, b)| b).unwrap_or("");
             let eh = sha256_hex(existing_body.as_bytes());
-            if eh == content_hash {
+            if eh == *content_hash {
                 unchanged += 1;
-                if recorded.as_deref() != Some(content_hash.as_str()) {
-                    record(ex.st, &ex.project, rel, &content_hash, ex.generation)?;
+                if recorded != Some(content_hash) {
+                    done.push((rel.to_string(), content_hash.clone()));
                 }
                 continue;
             }
-            let user_edited = match &recorded {
-                Some(h) => &eh != h,
-                None => !existing.starts_with(GEN_MARK),
+            let own = existing.lines().next().filter(|l| l.starts_with(GEN_MARK));
+            let user_edited = match (own.and_then(|l| l.split(" text=").nth(1)).and_then(|t| t.get(..16)), recorded) {
+                (Some(h), _) => !eh.starts_with(h),
+                (None, Some(h)) => &eh != h,
+                (None, None) => own.is_none(),
             };
             if user_edited {
                 let safe = rel.replace('/', "__");
@@ -104,24 +128,34 @@ pub fn export(st: &mut Store, id: &Ident) -> Result<ExportOut> {
         let tmp = p.with_extension("md.men-tmp");
         fs::write(&tmp, &full)?;
         fs::rename(&tmp, &p)?;
-        record(ex.st, &ex.project, rel, &content_hash, ex.generation)?;
+        done.push((rel.to_string(), content_hash.clone()));
         written += 1;
+        if done.len() >= RECORD_EVERY {
+            record_all(ex.st, &ex.project, &mut done, ex.generation)?;
+        }
     }
+    record_all(ex.st, &ex.project, &mut done, ex.generation)?;
     // remove generated pages that no longer exist (e.g. after forget)
     let stale: Vec<String> = {
         let mut s = st_conn(ex.st).prepare("SELECT path FROM export_pages WHERE project_id=?")?;
         s.query_map([&ex.project], |r| r.get::<_, String>(0))?.flatten().filter(|p| !pages.contains_key(p)).collect()
     };
-    for p in stale {
-        let f = dir.join(&p);
+    for p in &stale {
+        let f = dir.join(p);
         if let Ok(s) = fs::read_to_string(&f) {
             if s.starts_with(GEN_MARK) {
                 let _ = fs::remove_file(&f);
             }
         }
-        st_conn(ex.st).execute("DELETE FROM export_pages WHERE project_id=? AND path=?", params![ex.project, p])?;
     }
-    fs::write(&marker, json!({"generation": generation, "state": "done", "finished": now_iso(), "pages": pages.len()}).to_string())?;
+    if !stale.is_empty() {
+        let tx = ex.st.conn.unchecked_transaction()?;
+        for p in &stale {
+            tx.execute("DELETE FROM export_pages WHERE project_id=? AND path=?", params![ex.project, p])?;
+        }
+        tx.commit()?;
+    }
+    fs::write(&marker, json!({"generation": generation, "state": if cut { "in_progress" } else { "done" }, "finished": now_iso(), "pages": pages.len()}).to_string())?;
     Ok(ExportOut { dir, written, unchanged, conflicts, notes_imported })
 }
 
@@ -129,11 +163,18 @@ fn st_conn<'b>(st: &'b Store) -> &'b rusqlite::Connection {
     &st.conn
 }
 
-fn record(st: &Store, project: &str, rel: &str, hash: &str, generation: i64) -> Result<()> {
-    st.conn.execute(
-        "INSERT INTO export_pages(project_id,path,hash,generation) VALUES(?,?,?,?) ON CONFLICT(project_id,path) DO UPDATE SET hash=excluded.hash, generation=excluded.generation",
-        params![project, rel, hash, generation],
-    )?;
+fn record_all(st: &Store, project: &str, pages: &mut Vec<(String, String)>, generation: i64) -> Result<()> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let tx = st.conn.unchecked_transaction()?;
+    for (rel, hash) in pages.drain(..) {
+        tx.execute(
+            "INSERT INTO export_pages(project_id,path,hash,generation) VALUES(?,?,?,?) ON CONFLICT(project_id,path) DO UPDATE SET hash=excluded.hash, generation=excluded.generation",
+            params![project, rel, hash, generation],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

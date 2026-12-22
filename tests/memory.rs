@@ -267,3 +267,80 @@ fn automatic_review_decides_instead_of_the_user_and_a_drop_can_be_restored() {
     let a = fs::read_to_string(&args).unwrap();
     assert!(a.contains("sonnet") && a.contains("high"), "{a}");
 }
+
+/// Notes what it was sent, part by part; a record named in "updates" is given a new version.
+const FAKE_PARTS: &str = r#"#!/bin/sh
+n=$(ls "$FAKE_DIR" | wc -l | tr -d ' ')
+cat > "$FAKE_DIR/$n"
+id=$(grep -o '\[E-[0-9A-Z]*\] [0-9-]* [0-9:]* USER' "$FAKE_DIR/$n" | head -1 | sed 's/^\[\([^]]*\)\].*/\1/')
+key=$(grep -o 'D-[0-9A-Z]* .decision|project. Kes cuvamo u Memcached' "$FAKE_DIR/$n" | head -1 | cut -d' ' -f1)
+up=""; [ -n "$key" ] && up="\"updates\":\"$key\","
+cat <<JSON
+{"type":"result","is_error":false,"structured_output":{"memories":[{"kind":"decision","scope":"project",$up"title":"Odluka iz dela broj $n razgovora","evidence":["$id"]}],"entities":[]}}
+JSON
+"#;
+
+#[test]
+fn a_long_conversation_is_read_whole_and_an_old_decision_is_replaced() {
+    let e = Env::new("consparts");
+    let r = e.base.join("repo");
+    git_repo(&r, &[("app.py", "x=1\n")]);
+    e.men(&r, &["init"]);
+    // an old decision, then far more newer records than the extractor is shown by age
+    e.men(&r, &["remember", "decision", "Kes cuvamo u Memcached na serveru gama"]);
+    for i in 0..90 {
+        e.men(&r, &["remember", "fact", &format!("Cinjenica broj {i} o izvestaju {}", i * 7)]);
+    }
+    let db = rusqlite::Connection::open(e.home.join("men.db")).unwrap();
+    db.execute("UPDATE memories SET created_ms=created_ms-86400000 WHERE title LIKE 'Kes cuvamo%'", []).unwrap();
+    let long = "tekst o poslu ".repeat(200);
+    e.hook(&r, "SessionStart", serde_json::json!({"session_id": "s1", "source": "startup"}));
+    e.hook(&r, "UserPromptSubmit", serde_json::json!({"session_id": "s1", "prompt": format!("PRVI-DEO kes vise ne cuvamo u Memcached nego u Redis. {long}")}));
+    for i in 0..45 {
+        e.hook(&r, "UserPromptSubmit", serde_json::json!({"session_id": "s1", "prompt": format!("poruka {i} {long}")}));
+    }
+    let fake = fake_bin(&e, "fake-parts.sh", FAKE_PARTS);
+    let dir = e.base.join("parts");
+    fs::create_dir_all(&dir).unwrap();
+    let o = e.run(&r, &["consolidate", "--session", "s1", "--final", "--json"], "", &[("MEN_CLAUDE_BIN", fake.to_str().unwrap()), ("FAKE_DIR", dir.to_str().unwrap())]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let parts: Vec<String> = (0..fs::read_dir(&dir).unwrap().count()).map(|n| fs::read_to_string(dir.join(n.to_string())).unwrap()).collect();
+    assert!(parts.len() >= 2, "a long conversation takes several calls: {}", parts.len());
+    assert!(parts[0].contains("PRVI-DEO"), "the beginning is not left out");
+    for i in 0..45 {
+        assert_eq!(parts.iter().filter(|p| p.contains(&format!("poruka {i} "))).count(), 1, "message {i} is read once");
+    }
+    let old: String = db.query_row("SELECT status FROM memories WHERE title LIKE 'Kes cuvamo%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(old, "superseded", "the old decision was found among many newer records and replaced");
+}
+
+#[test]
+fn a_new_record_is_told_what_it_may_replace_and_the_export_keeps_hand_edits() {
+    let e = Env::new("nearby");
+    let r = e.base.join("repo");
+    git_repo(&r, &[("app.py", "x=1\n")]);
+    e.men(&r, &["init"]);
+    e.men(&r, &["remember", "decision", "Izvestaji za knjigovodstvo se salju petkom ujutru"]);
+    let v = e.tool(&r, "men_remember", serde_json::json!({"kind": "decision", "text": "Izvestaji za knjigovodstvo se salju ponedeljkom uvece"}))["structuredContent"].clone();
+    assert!(v["in_force_nearby"][0]["title"].as_str().unwrap_or("").contains("petkom"), "{v}");
+    let key = v["in_force_nearby"][0]["key"].as_str().unwrap().to_string();
+    let again = e.tool(&r, "men_remember", serde_json::json!({"kind": "decision", "text": "Izvestaji za knjigovodstvo se salju ponedeljkom uvece", "key": key, "expected_version": 1}));
+    assert_eq!(again["structuredContent"]["version"], 2, "{again}");
+    let db = rusqlite::Connection::open(e.home.join("men.db")).unwrap();
+    let n: i64 = db.query_row("SELECT COUNT(*) FROM memories WHERE status='active' AND title LIKE 'Izvestaji%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1, "one decision is in force, not two or three");
+    // the export: a page edited by hand is kept aside, others are written over without a word
+    e.men(&r, &["export"]);
+    let page = r.join("Memory/decisions").join(format!("{key}.md"));
+    let gen1 = fs::read_to_string(&page).unwrap();
+    e.men(&r, &["export"]);
+    assert_eq!(gen1, fs::read_to_string(&page).unwrap(), "unchanged pages are not written again");
+    fs::write(&page, format!("{gen1}\nrucna izmena\n")).unwrap();
+    // the record of what was written was lost (a crash in the middle): no false conflict for the untouched ones
+    rusqlite::Connection::open(e.home.join("men.db")).unwrap().execute("UPDATE export_pages SET hash='x'", []).unwrap();
+    e.men(&r, &["remember", "decision", "Izvestaji za knjigovodstvo se salju utorkom", "--key", &key]);
+    e.men(&r, &["export"]);
+    let c: Vec<_> = fs::read_dir(r.join("Memory/notes/conflicts")).unwrap().flatten().collect();
+    assert_eq!(c.len(), 1, "only the page edited by hand");
+    assert!(fs::read_to_string(c[0].path()).unwrap().contains("rucna izmena"));
+}

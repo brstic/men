@@ -360,7 +360,15 @@ pub fn call_tool(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Value> {
                     valid_from_ms: s(args, "valid_from").and_then(|w| crate::util::parse_iso(&w)),
                 },
             )?;
-            serde_json::to_value(&r)?
+            let mut v = serde_json::to_value(&r)?;
+            if s(args, "key").is_none() && r.version == 1 && r.durability == "committed" {
+                let near = knowledge::similar_in_force(&st, &id, &r.id, &s(args, "text").unwrap_or_default());
+                if !near.is_empty() {
+                    v["in_force_nearby"] = json!(near);
+                    v["hint"] = json!("If the new record changes or cancels one of these, save it again with that `key` (and its version as expected_version), so that the old one stops being valid.");
+                }
+            }
+            v
         }
         "men_replay" => crate::replay::replay(&st, &id, &s(args, "what").unwrap_or_default())?,
         "men_checkpoint" => {

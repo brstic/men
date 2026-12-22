@@ -26,6 +26,7 @@ mod knowledge;
 mod maintain;
 mod mcp;
 mod merge;
+mod near;
 mod objects;
 mod policy;
 mod recall;

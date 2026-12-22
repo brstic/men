@@ -287,9 +287,12 @@ fn limit_ms(event: &str, home: &std::path::Path) -> u64 {
     match event {
         "SessionStart" => if slow { 5_000 } else { 10_000 },
         "SessionEnd" => if slow { 1_500 } else { 3_500 },
+        "UserPromptSubmit" if !slow && crate::near::exists(home) => 3_000, // there is something else to answer from
         _ => if slow { 1_500 } else { 5_000 },
     }
 }
+
+const RUN_AGAIN: &str = "The command was not run. Do it in line with the record; if the user asked for exactly this or the record no longer holds, run the same command again and tell the user.";
 
 static ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -325,14 +328,32 @@ fn watchdog(event: &str, agent: &str, home: PathBuf, raw: String, started: i64) 
         }
         crate::journal::mark_slow_disk(&home);
         eprintln!("men hook {event}: the disk did not answer within {limit} ms; continuing without it");
-        // the guard against commands only the user may run needs no database
+        // the guard against commands only the user may run needs no database, and what was decided is also on
+        // the user's own disk
         let cmd = if event == "PreToolUse" && json_str(&inp, "tool_name").as_deref() == Some("Bash") { inp["tool_input"]["command"].as_str().and_then(user_only_shell_action) } else { None };
         if let Some(what) = cmd {
             let deny = json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                 "permissionDecisionReason": format!("MEN: {what} — only the user can do this, personally, {}. Do not try any other way.", crate::cli::USER_ONLY_HINT)}}).to_string();
             println!("{}", if agent == "claude" { deny } else { crate::agents::outward(&agent, &theirs, &home, "", deny) });
-        } else if let Some(m) = msg {
-            println!("{}", json!({"systemMessage": m}));
+        } else {
+            let sid = json_str(&inp, "session_id").unwrap_or_default();
+            let mut out = json!({});
+            if agent == "claude" {
+                if event == "UserPromptSubmit" {
+                    // Claude Code waits 15 s for this hook and 10 s for the next one
+                    if let Some(t) = json_str(&inp, "prompt").filter(|p| !crate::util::is_synthetic_prompt(p)).and_then(|p| crate::near::prompt(&home, &cwd, &sid, &p, started + 13_000)) {
+                        out["hookSpecificOutput"] = json!({"hookEventName": event, "additionalContext": t});
+                    }
+                } else if let Some(t) = inp["tool_input"]["command"].as_str().filter(|_| event == "PreToolUse").and_then(|c| crate::near::action(&home, &cwd, &sid, c, started + 8_500)) {
+                    out["hookSpecificOutput"] = json!({"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": format!("{t}{RUN_AGAIN}")});
+                }
+            }
+            if let Some(m) = msg {
+                out["systemMessage"] = json!(m);
+            }
+            if out != json!({}) {
+                println!("{out}");
+            }
         }
         use std::io::Write;
         let _ = std::io::stdout().flush();
@@ -380,7 +401,7 @@ fn run_inner(event: &str, global: bool, agent: &str) -> (String, i32) {
         return match crate::judge::objection(&home, &sid, started, &json_str(&inp, "tool_use_id").unwrap_or_default()) {
             Some(t) => (
                 json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                    "permissionDecisionReason": format!("{t}The command was not run. Do it in line with the record; if the user asked for exactly this or the record no longer holds, run the same command again and tell the user.")}}).to_string(),
+                    "permissionDecisionReason": format!("{t}{RUN_AGAIN}")}}).to_string(),
                 0,
             ),
             None => (out, code),

@@ -598,3 +598,50 @@ fn a_command_against_a_decision_is_stopped_once() {
     let c = post("w2", &i);
     assert!(c.contains("one of the last changes seems to go against") && c.contains("never to origin"), "{c}");
 }
+
+/// The disk with the store does not answer at all: the decisions still arrive, from the copy on the user's
+/// own disk, the message is not lost, and what is forgotten leaves the copy too.
+#[test]
+fn decisions_arrive_while_the_disk_does_not_answer() {
+    let mut e = Env::new("near");
+    let r = repo(&e);
+    judged(&mut e);
+    e.tool(&r, "men_remember", json!({"kind": "decision", "text": "Releases go out only on Tuesdays", "rationale": "support is there"}));
+    e.tool(&r, "men_remember", json!({"kind": "constraint", "text": "Push only to the remote lan, never to origin"}));
+    conf(&e, "PICK=UTF-8");
+    e.hook(&r, "SessionStart", json!({"session_id": "s1", "source": "startup"}));
+    e.hook(&r, "UserPromptSubmit", json!({"session_id": "s1", "prompt": "prva poruka"}));
+    let copy = || {
+        let user = fs::read_dir(&e.base).unwrap().flatten().map(|d| d.path().join(".config/men/near")).find(|p| p.exists());
+        user.map(|p| std::process::Command::new("grep").args(["-rl", "Tuesdays"]).arg(p).output().unwrap().stdout.len()).unwrap_or(0)
+    };
+    for _ in 0..50 {
+        if copy() > 0 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(copy() > 0, "the copy is written after an answer");
+
+    conf(&e, "PICK=Tuesdays");
+    let stall = |ev: &str, v: Value| {
+        let mut v = v;
+        v["session_id"] = json!("s1");
+        v["hook_event_name"] = json!(ev);
+        v["cwd"] = json!(r.join("src")); // a folder inside the project
+        e.run(&r, &["hook", ev], &v.to_string(), &[("MEN_TEST_HOOK_STALL_MS", "20000"), ("MEN_HOOK_LIMIT_MS", "300")])
+    };
+    let o = stall("UserPromptSubmit", json!({"prompt": "ajde pusti to napolje"}));
+    assert!(o.stdout.contains("only on Tuesdays") && o.stdout.contains("why: support is there"), "{}{}", o.stdout, o.stderr);
+    assert!(o.millis < 9000, "{} ms", o.millis);
+    let asked = fs::read_to_string(e.base.join("asked.txt")).unwrap();
+    assert!(asked.rsplit("=====").nth(1).unwrap().contains("- prva poruka"), "what was said before goes with it");
+    conf(&e, "PICK=lan AGAINST='this goes to origin'");
+    let push = || stall("PreToolUse", json!({"tool_name": "Bash", "tool_use_id": "p", "tool_input": {"command": "git push origin main"}}));
+    assert!(push().stdout.contains("\"deny\""));
+    assert!(!push().stdout.contains("\"deny\""), "once");
+    // the disk is back: the message is in the store
+    e.men(&r, &["drain"]);
+    let n: i64 = e.db().query_row("SELECT COUNT(*) FROM events WHERE kind='user_prompt' AND summary LIKE '%napolje%'", [], |x| x.get(0)).unwrap();
+    assert_eq!(n, 1);
+    e.men(&r, &["forget", "text", "Tuesdays", "--yes"]);
+    assert_eq!(copy(), 0, "forgotten text is not left in the copy");
+}
