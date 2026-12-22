@@ -42,10 +42,10 @@ pub const ASK_PROMPT: &str = r#"The user typed one message to the agent. Go thro
 - is a known failure or its cause that this work would run into again.
 Missing one of these costs the user more than one record too many, but a record that only shares the project, the area or some words does not belong. A short go-ahead ("ajde", "da", "continue") refers to what was said just before: judge by the work it starts. When nothing applies, answer with an empty list. If two records disagree, name the newer. At most 10, the most important first. Answer: {"needed":[numbers]}"#;
 
-pub const ASK_ACTION: &str = r#"The agent is about to run this command, whose effect leaves this computer or cannot be taken back. Does it clearly go against a rule, constraint, preference or decision in the list that is in force now? Only when the record itself speaks about this kind of action, place, account or condition and the command (as far as you can see) breaks it. What the user says now beats older records: when the user has just told the agent to do exactly this, nothing is against it. A record that is only related, or whose condition you cannot see, does not count. Something else that should also be done, before or after, is not against it either. Usually there is none. Answer: {"against":[{"n":number,"why":"one short sentence: what the record says and what the command does instead"}]}"#;
+pub const ASK_ACTION: &str = r#"The agent is about to run this command, whose effect leaves this computer or cannot be taken back. Does it clearly go against a rule, constraint, preference or decision in the list that is in force now? Only when the record itself speaks about this kind of action, place, account or condition and the command (as far as you can see) breaks it. What the user says now beats older records: when the user has just told the agent to do exactly this, nothing is against it. A record that is only related, or whose condition you cannot see, does not count. Something else that should also be done, before or after, is not against it either. Usually there is none. A record that a newer one on the list changes or contradicts is no longer in force: never name it. Answer: {"against":[{"n":number,"why":"one short sentence: what the record says and what the command does instead"}]}"#;
 
 const ASK_CHANGE: &str = r#"While working on the user's request the agent has just made these changes. Compare them with the list.
-"against": records in force that a change clearly goes against (a decision, rule, constraint or preference it breaks, or a known failure it brings back). Only when the record speaks about exactly this and nothing the user just said allows it.
+"against": records in force that a change clearly goes against (a decision, rule, constraint or preference it breaks, or a known failure it brings back). Only when the record speaks about exactly this and nothing the user just said allows it. A record that a newer one on the list changes or contradicts is no longer in force: never name it.
 "needed": at most 3 records the agent must know to finish this very part right and is not likely to know from the code or from the request. Not records that are merely about the same area.
 Usually both are empty. Answer: {"against":[{"n":number,"why":"one short sentence: what the record says and what the change does instead"}],"needed":[numbers]}"#;
 
@@ -353,6 +353,91 @@ pub fn choose(st: &Store, id: &Ident, q: &Ask) -> Result<Vec<String>> {
 pub fn against(st: &Store, id: &Ident, q: &Ask) -> Result<Vec<(String, String)>> {
     let r = consult(st, id, &about_action(q.prompt, &remotes(&id.loc.root, q.prompt)), &q.before, q.prompt, ASK_ACTION, q.at)?;
     Ok(r.against(q.at))
+}
+
+const ASK_CHECK: &str = r#"A search was made for this question. Which of its results, and which records of the list, answer it or hold the very thing it asks about? Order them, the best first; if two disagree, the newer one first.
+- A result that only shares words, the area or the kind of thing does not answer: a question about a time limit is not answered by a record about a number of attempts, nor one about mail by one about SMS.
+- A record that answers it in other words, in another language or in passing does count. So does the code or symbol the question looks for.
+- When it is really doubtful whether it is the same thing, keep it.
+The list has titles only: name a record when its title answers or the answer is clearly in it.
+If none does, the honest answer is an empty list: it will be told to the user as "nothing is recorded about this". Answer: {"needed":[numbers]}"#;
+
+/// Results of a search checked by a model: the ones that answer come first, the rest are only named. A
+/// search always finds something similar; presented as an answer, it is worse than "nothing is recorded".
+pub fn checked(st: &Store, id: &Ident, args: &crate::recall::RecallArgs, page: Value, wide: impl FnOnce(&crate::recall::RecallArgs) -> Result<Value>) -> Result<Value> {
+    let q = args.query.trim();
+    let quiet = std::env::var("MEN_NO_BACKGROUND").is_ok() && std::env::var("MEN_JUDGE").is_err();
+    // one word is a symbol, a path or a name: an exact search needs no opinion
+    if quiet || !q.contains(' ') || args.cursor > 0 || matches!(args.kind, Some("code" | "symbol")) || !enabled(st) {
+        return Ok(page);
+    }
+    let mut w = args.clone();
+    (w.limit, w.budget) = (30, 12_000);
+    let all = wide(&w)?["results"].as_array().cloned().unwrap_or_default();
+    let (files, recs, news) = list(st, &id.project_id, false)?;
+    let base = recs.len();
+    if all.is_empty() && base == 0 {
+        return Ok(page);
+    }
+    let found: String = all.iter().enumerate().map(|(i, r)| {
+        let s = |k: &str, n: usize| one_line(r[k].as_str().unwrap_or(""), n);
+        format!("{}. [{}] {} {}{}\n   {}\n", base + i + 1, s("kind", 40), s("date", 10), s("title", 260), if s("freshness", 20) == "active" || s("freshness", 20) == "current" { String::new() } else { format!(" ({})", s("freshness", 20)) }, s("snippet", 420))
+    }).collect();
+    let _ = st.meta_set("judge_calls", &format!("{} {}", today(), calls_today(st) + 1));
+    let mut page = page;
+    let r = match ask_parts(&model(st), &files, &question(&[], &format!("<question>\n{}\n</question>\n<results>\n{found}</results>", trunc(q, 1500)), &news), ASK_CHECK, Duration::from_secs(30)) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = st.meta_set("judge_error", &format!("{} {}", crate::util::now_iso(), one_line(&format!("{e:#}"), 200)));
+            page["note"] = json!("Not checked: these are the most similar records, not necessarily an answer.");
+            return Ok(page);
+        }
+    };
+    // numbers of the list become results too, unless the search has them already
+    let mut all = all;
+    let mut pick: Vec<usize> = vec![];
+    for n in r["needed"].as_array().into_iter().flatten().filter_map(|n| n.as_u64()).map(|n| n as usize).filter(|n| *n > 0) {
+        let i = if n > base {
+            n - 1 - base
+        } else {
+            let mid = &recs[n - 1].id;
+            match all.iter().position(|x| x["id"] == json!(mid)) {
+                Some(i) => i,
+                None => {
+                    let row = st.conn.query_row("SELECT kind, title, body, COALESCE(rationale,''), created_ms, status, provenance FROM memories WHERE id=? AND tombstoned=0", [mid], |r| {
+                        let (b, w): (String, String) = (r.get(2)?, r.get(3)?);
+                        Ok(json!({"id": mid, "kind": format!("memory:{}", r.get::<_, String>(0)?), "title": r.get::<_, String>(1)?, "snippet": one_line(&if w.is_empty() { b } else { format!("{b} rationale: {w}") }, 420),
+                            "date": crate::util::iso(r.get(4)?).get(..10), "freshness": r.get::<_, String>(5)?, "provenance": r.get::<_, String>(6)?, "reason": "chosen from the list of all records"}))
+                    });
+                    let Ok(row) = row else { continue };
+                    all.push(row);
+                    all.len() - 1
+                }
+            }
+        };
+        if i < all.len() && !pick.contains(&i) {
+            pick.push(i);
+        }
+    }
+    let similar: Vec<Value> = (0..all.len()).filter(|i| !pick.contains(i)).take(4).map(|i| json!({"id": all[i]["id"], "title": one_line(all[i]["title"].as_str().unwrap_or(""), 140)})).collect();
+    let (mut out, mut used) = (vec![], 0);
+    for i in pick.iter().take(args.limit.max(1)) {
+        used += crate::util::est_tokens(&all[*i].to_string());
+        if used > args.budget && !out.is_empty() {
+            break;
+        }
+        out.push(all[*i].clone());
+    }
+    page["next_cursor"] = Value::Null;
+    page["note"] = if out.is_empty() {
+        json!(format!("Nothing recorded answers this (all {base} titles and the {} most similar results were checked). Say that it is not recorded; do not present something similar as the answer. If it is about code, look in the code itself.", all.len()))
+    } else {
+        json!("Checked: these answer the question; `similar` only resembles it.")
+    };
+    page["results"] = json!(out);
+    page["similar"] = json!(similar);
+    let _ = id;
+    Ok(page)
 }
 
 /// Where "origin" and the like really lead, in the folders a push is run in.

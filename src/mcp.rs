@@ -319,11 +319,11 @@ pub fn call_tool(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Value> {
                 limit: args.get("limit").and_then(|x| x.as_u64()).unwrap_or(10) as usize,
                 lexical_only: s(args, "mode").as_deref() == Some("lexical"),
             };
-            let v = match range {
-                Some((a, b)) => recall::recall_in_period(&st, &id, &ra, a, b)?,
-                None => recall::recall(&st, &id, &ra)?,
+            let find = |ra: &recall::RecallArgs| match range {
+                Some((a, b)) => recall::recall_in_period(&st, &id, ra, a, b),
+                None => recall::recall(&st, &id, ra),
             };
-            v
+            crate::judge::checked(&st, &id, &ra, find(&ra)?, find)?
         }
         "men_read" => read(&st, &id, &s(args, "id").unwrap_or_default(), args.get("max_bytes").and_then(|x| x.as_u64()).unwrap_or(20000) as usize, args.get("offset").and_then(|x| x.as_u64()).unwrap_or(0) as usize)?,
         "men_remember" => {

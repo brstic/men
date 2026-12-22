@@ -279,6 +279,9 @@ pub enum Cmd {
         /// the text is a command: what it goes against
         #[arg(long)]
         action: bool,
+        /// a search as `men_recall` does it, checked by the model
+        #[arg(long)]
+        check: Option<String>,
     },
     /// Parts of MEN that can be switched on and off
     Feature {
@@ -1002,8 +1005,14 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Cmd::Judge { job, ask, action } => {
-            if let Some(p) = job {
+        Cmd::Judge { job, ask, action, check } => {
+            if let Some(q) = check {
+                let (st, id) = open_id(&cli.cwd)?;
+                crate::embed::set_mode(crate::embed::Mode::RemoteThenLocal);
+                let a = recall::RecallArgs { query: &q, kind: None, scope: "project", as_of: None, budget: 1200, cursor: 0, limit: 10, lexical_only: false };
+                let find = |a: &recall::RecallArgs| recall::recall(&st, &id, a);
+                println!("{}", crate::judge::checked(&st, &id, &a, find(&a)?, find)?);
+            } else if let Some(p) = job {
                 crate::judge::run_job(&p)?;
             } else if let Some(p) = ask {
                 let (st, id) = open_id(&cli.cwd)?;
