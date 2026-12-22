@@ -71,6 +71,11 @@ def own_changes(t, patch):
     before = {x.strip() for x in sections(pristine(t))}
     return "".join(x if x.endswith("\n") else x + "\n" for x in sections(patch) if x.strip() not in before)
 
+def without_test_edits(t, patch):
+    """The same patch without its edits to files the hidden tests replace anyway (they can only collide)."""
+    theirs = set(re.findall(r"^diff --git a/(\S+)", t["test_patch"], re.M))
+    return "".join(x for x in sections(patch) if re.match(r"diff --git a/(\S+)", x).group(1) not in theirs)
+
 def quiet():
     """Seconds to wait before the next run may start: the owner of this computer comes first.
     VMB_POLITE_STORE = a MEN database; nobody typed there for 10 minutes (a prompt a
@@ -80,7 +85,7 @@ def quiet():
     import sqlite3, statistics, time, fcntl
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
     last = c.execute("SELECT MAX(t) FROM (SELECT MIN(observed_ms) AS t FROM events WHERE kind='user_prompt' AND seq>(SELECT MAX(seq) FROM events)-20000 GROUP BY session_id, summary)").fetchone()[0] or 0; c.close()
-    left = 600 - (time.time() - last / 1000)
+    left = float(os.environ.get("VMB_POLITE_IDLE", "600")) - (time.time() - last / 1000)  # 0 = only the disk decides
     if left > 0: return min(left, 120)
     p = f"{ROOT}/.fsync"; f = os.open(p, os.O_CREAT | os.O_WRONLY); t = []
     for _ in range(9):

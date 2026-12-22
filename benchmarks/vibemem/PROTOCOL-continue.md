@@ -28,3 +28,19 @@ binary. The 13 targets themselves were seen in the first benchmark; the desk con
 `desk` against `handoff` says whether the new part, and not the old handoff, did it.
 
 Known weakness: 8 targets is few for differences in resolved; that number is reported, not claimed.
+
+## Changes after the first development repetition (2026-12-22, before any test run)
+
+The first repetition on the 5 development targets: steps off 12.4, handoff 12.2, desk 8.4; resolved off 4/5, handoff 5/5,
+desk 3/5. What was changed because of it:
+
+- **Desk text**: one sentence added, that it does not say what is left and that every case in the request counts. In
+  `doctrine-158` the agent with the desk was done in 5 steps and never tried the second example of the request (`off`
+  failed the same target). The first desk's runs are kept as `desk-v0` and are not counted for the new one.
+- **Second score, reported next to the official one, for every condition**: when the official scoring fails, the same
+  patch is scored again without its edits to the files the hidden tests change. In `hdmf-839` the agent's fix was right,
+  but the tests it had added collided with the hidden ones. The decision still uses the official score.
+- **Pinned Claude CLI** (`VMB_CLAUDE`, 2.1.355): the installed one updated itself in the middle and stopped the run after
+  the first repetition. That repetition ran on the version before it.
+- **`VMB_POLITE_IDLE=0`**: runs no longer wait until the owner of the computer has been away for 10 minutes, only until
+  the disk is fast. Times are therefore less reliable than steps and tokens.

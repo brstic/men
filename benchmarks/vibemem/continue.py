@@ -12,6 +12,7 @@ CONT = f"{ROOT}/cont"
 NOTE = ("An earlier session was working on this request in this repository and was interrupted before it finished. "
         "Its changes so far, if any, are still in the working tree. Continue from where it stopped and finish the request.")
 MEN = os.environ.get("VMB_MEN", "")
+CLAUDE = os.environ.get("VMB_CLAUDE", "claude")  # a pinned copy: the installed one may update itself in the middle
 
 def first_half(iid):
     """[(command, exit code, output, note before it)] of the first half of repetition 0 without memory."""
@@ -105,7 +106,7 @@ def run(t, cond, rep):
     try:
         here = os.path.dirname(os.path.abspath(__file__))
         cfg = json.dumps({"mcpServers": {"box": {"command": sys.executable, "args": ["-I", f"{here}/box_mcp.py", box, wd], "env": {k: os.environ[k] for k in ("DOCKER_HOST", "DOCKER_CONFIG", "PATH", "HOME") if k in os.environ}}}})
-        r = sh("claude", "-p", "--model", MODEL, "--restricted", "--strict-mcp-config", "--mcp-config", cfg, "--tools", "", "--allowedTools", "mcp__box__bash",
+        r = sh(CLAUDE, "-p", "--model", MODEL, "--restricted", "--strict-mcp-config", "--mcp-config", cfg, "--tools", "", "--allowedTools", "mcp__box__bash",
                "--system-prompt", SYSTEM, "--no-session-persistence", "--max-budget-usd", "1.5", "--output-format", "stream-json", "--verbose", input=ask, cwd=EMPTY, env=dict(os.environ, MCP_TOOL_TIMEOUT="700000", MEN_IN_HOOK="1"), timeout=2400)
         open(f"{out}/log.jsonl", "w").write(r.stdout)
         ev = [json.loads(l) for l in r.stdout.splitlines() if l.startswith("{")]
@@ -116,8 +117,10 @@ def run(t, cond, rep):
         open(f"{out}/patch.diff", "w").write(raw)
     finally:
         sh("docker", "rm", "-f", box)
-    b = time.time(); ok, why = score(t, own_changes(t, raw)); u = fin.get("usage", {})
-    res = {"instance": i, "cond": cond, "rep": rep, "resolved": ok, "why": why[-500:], "steps": sum(1 for e in ev if e.get("type") == "assistant" for c in e["message"]["content"] if c.get("type") == "tool_use"),
+    b = time.time(); mine = own_changes(t, raw); ok, why = score(t, mine); u = fin.get("usage", {})
+    bare = without_test_edits(t, mine)
+    ok2 = ok or (bare != mine and score(t, bare)[0])  # secondary: the agent's own tests may collide with the hidden ones
+    res = {"instance": i, "cond": cond, "rep": rep, "resolved": ok, "resolved_bare": ok2, "why": why[-500:], "steps": sum(1 for e in ev if e.get("type") == "assistant" for c in e["message"]["content"] if c.get("type") == "tool_use"),
            "in": u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0), "out": u.get("output_tokens", 0), "usd_equivalent": fin.get("total_cost_usd"), "agent_s": round(b - a), "score_s": round(time.time() - b)}
     json.dump(res, open(f"{out}/result.json", "w"), indent=1)
     return res
@@ -126,15 +129,16 @@ def report(ts, conds):
     R = {(t["instance_id"], c): [json.load(open(p)) for k in range(20) if os.path.exists(p := f"{ROOT}/runs/continue-{MODEL}/{c}/{t['instance_id']}/{k}/result.json")] for t in ts for c in conds}
     ids = [t["instance_id"] for t in ts if all(R[t["instance_id"], c] for c in conds)]
     mean = lambda v: sum(v) / len(v)
+    if not ids: return print("no results yet")
     print(len(ids), "targets;", {c: sum(len(R[i, c]) for i in ids) for c in conds}, "runs")
-    for m, f in (("resolved %", lambda r: 100.0 * r["resolved"]), ("steps", lambda r: r["steps"]), ("output tokens", lambda r: r["out"]), ("input tokens", lambda r: r["in"]), ("agent seconds", lambda r: r["agent_s"])):
+    for m, f in (("resolved %", lambda r: 100.0 * r["resolved"]), ("without own tests %", lambda r: 100.0 * r.get("resolved_bare", r["resolved"])), ("steps", lambda r: r["steps"]), ("output tokens", lambda r: r["out"]), ("input tokens", lambda r: r["in"]), ("agent seconds", lambda r: r["agent_s"])):
         x = {c: [mean([f(r) for r in R[i, c]]) for i in ids] for c in conds}
         for c in conds:
-            line = f"{m:<14}{c:<8}{mean(x[c]):12.1f}"
+            line = f"{m:<20}{c:<8}{mean(x[c]):12.1f}"
             for ref in [r for r in ("off", "handoff") if r in conds and conds.index(r) < conds.index(c)]:
                 d = [p - q for p, q in zip(x[c], x[ref])]; g = random.Random(1)
                 b = sorted(mean([d[g.randrange(len(d))] for _ in d]) for _ in range(10000))
-                line += f"   vs {ref} {mean(d):+.1f} [{b[250]:+.1f}, {b[9750]:+.1f}]" + ("" if m[0] == "r" else f" {mean(d) / mean(x[ref]):+.0%}")
+                line += f"   vs {ref} {mean(d):+.1f} [{b[250]:+.1f}, {b[9750]:+.1f}]" + ("" if "%" in m else f" {mean(d) / mean(x[ref]):+.0%}")
             print(line)
     for i in ids: print(f"  {i:<42}" + "  ".join(f"{c} {mean([r['resolved'] for r in R[i, c]]):.2f}/{mean([r['steps'] for r in R[i, c]]):.1f}" for c in conds))
 
