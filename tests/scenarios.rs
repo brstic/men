@@ -229,3 +229,23 @@ fn integrate_backup_export_do_not_damage_user_data() {
     let found = std::process::Command::new("find").arg(&e.base).args(["-name", "evil_sess*", "-not", "-path", "*/Memory/*"]).output().unwrap();
     assert!(found.stdout.is_empty(), "izvoz je pisao van Memory/: {}", String::from_utf8_lossy(&found.stdout));
 }
+
+/// A scan stopped between "drop the empty snapshot" and "the scan is done" left the folder pointing at a
+/// snapshot that is gone, and every later scan of it failed.
+#[test]
+fn a_scan_that_points_at_a_missing_snapshot_starts_again() {
+    let e = Env::new("scanstuck");
+    let r = e.base.join("repo");
+    git_repo(&r, &[("a.py", "x=1\n")]);
+    e.men(&r, &["init"]);
+    e.men(&r, &["snapshot"]);
+    let n = e.db().execute("UPDATE scan_state SET status='running', snap_seq=999999", []).unwrap();
+    assert!(n > 0);
+    fs::write(r.join("a.py"), "x=2\n").unwrap();
+    let o = e.run(&r, &["snapshot"], "", &[]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let left: i64 = e.db().query_row("SELECT count(*) FROM scan_state WHERE status='running'", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+    let states: i64 = e.db().query_row("SELECT count(*) FROM file_states WHERE path='a.py'", [], |r| r.get(0)).unwrap();
+    assert_eq!(states, 2, "the change made meanwhile is recorded");
+}

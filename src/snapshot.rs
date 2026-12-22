@@ -448,7 +448,8 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
     let scope = id.project_id.clone();
     // Resume or start.
     let running: Option<i64> =
-        st.conn.query_row("SELECT snap_seq FROM scan_state WHERE worktree_id=? AND status='running'", [&wt], |r| r.get(0)).optional()?;
+        // (a state that points at a snapshot which is gone is not resumed: it would fail on every scan from then on)
+        st.conn.query_row("SELECT s.snap_seq FROM scan_state s JOIN snapshots n ON n.seq=s.snap_seq WHERE s.worktree_id=? AND s.status='running'", [&wt], |r| r.get(0)).optional()?;
     let mut res = ScanResult::default();
     let first: bool = st.conn.query_row("SELECT COUNT(*)=0 FROM current_files WHERE worktree_id=?", [&wt], |r| r.get(0))?;
     let seq = match running {
@@ -459,16 +460,18 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
         None => {
             let parent: Option<i64> =
                 st.conn.query_row("SELECT MAX(seq) FROM snapshots WHERE worktree_id=? AND complete=1", [&wt], |r| r.get(0)).optional()?.flatten();
-            st.conn.execute(
+            let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
                 "INSERT INTO snapshots(id,worktree_id,kind,parent_seq,git_head,git_branch,created_at,created_ms,atomic,trigger,session_id,complete)
                  VALUES(?,?,?,?,?,?,?,?,0,?,?,0)",
                 params![new_id("S"), wt, if first { "initial" } else { "incremental" }, parent, id.loc.head, id.loc.branch, now_iso(), now_ms(), trigger, session],
             )?;
-            let s = st.conn.last_insert_rowid();
-            st.conn.execute(
+            let s = tx.last_insert_rowid();
+            tx.execute(
                 "INSERT OR REPLACE INTO scan_state(worktree_id,status,cursor,snap_seq,started_at,updated_at,owner_pid) VALUES(?, 'running', NULL, ?, ?, ?, ?)",
                 params![wt, s, now_iso(), now_iso(), std::process::id()],
             )?;
+            tx.commit()?;
             s
         }
     };
@@ -651,16 +654,21 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
         res.changed = 0;
         res.changed_paths.clear();
         // nothing changed: don't keep an empty snapshot row (a Bash-heavy session would create thousands)
-        st.conn.execute("DELETE FROM snapshots WHERE seq=? AND NOT EXISTS (SELECT 1 FROM file_states WHERE snap_seq=?1)", params![seq])?;
-        st.conn.execute("UPDATE scan_state SET status='done', cursor=NULL, snap_seq=NULL, updated_at=? WHERE worktree_id=?", params![now_iso(), wt])?;
+        // (together with the end of the scan: a process stopped between the two left the folder stuck)
+        let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM snapshots WHERE seq=? AND NOT EXISTS (SELECT 1 FROM file_states WHERE snap_seq=?1)", params![seq])?;
+        tx.execute("UPDATE scan_state SET status='done', cursor=NULL, snap_seq=NULL, updated_at=? WHERE worktree_id=?", params![now_iso(), wt])?;
+        tx.commit()?;
         res.snap_seq = latest_seq(st, &wt)?;
         res.snap_id = st.conn.query_row("SELECT id FROM snapshots WHERE seq=?", [res.snap_seq], |r| r.get(0)).unwrap_or_default();
         res.unchanged = true;
         res.millis = now_ms() - t0;
         return Ok(res);
     }
-    st.conn.execute("UPDATE snapshots SET complete=1, stats=? WHERE seq=?", params![stats.to_string(), seq])?;
-    st.conn.execute("UPDATE scan_state SET status='done', cursor=NULL, updated_at=? WHERE worktree_id=?", params![now_iso(), wt])?;
+    let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("UPDATE snapshots SET complete=1, stats=? WHERE seq=?", params![stats.to_string(), seq])?;
+    tx.execute("UPDATE scan_state SET status='done', cursor=NULL, updated_at=? WHERE worktree_id=?", params![now_iso(), wt])?;
+    tx.commit()?;
     res.millis = now_ms() - t0;
     Ok(res)
 }
