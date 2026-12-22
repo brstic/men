@@ -530,6 +530,10 @@ fn slow_disk_hooks_wait_then_step_aside() {
     assert_eq!(o.code, 0);
     assert!(o.millis < 4000, "{} ms", o.millis);
     assert!(o.stdout.trim().is_empty(), "{}", o.stdout);
+    // it waits outside the store's disk, and the next hooks know the disk is slow
+    assert_eq!(fs::read_dir(e.home.join("spool")).unwrap().flatten().filter(|f| f.path().extension().map(|x| x == "jsonl").unwrap_or(false)).count(), 0);
+    let o = e.run(&r, &["hook", "Stop"], &json!({"session_id": "s1", "hook_event_name": "Stop", "cwd": r, "last_assistant_message": "x"}).to_string(), &[("MEN_TEST_HOOK_STALL_MS", "4000")]);
+    assert!(o.code == 0 && o.millis < 3000, "{}", o.millis);
     h.join().unwrap();
     assert_eq!(n("drugi zahtev"), 0);
     e.men(&r, &["drain"]);
@@ -538,4 +542,27 @@ fn slow_disk_hooks_wait_then_step_aside() {
     // the guard holds even when nothing answers
     let o = e.run(&r, &["hook", "PreToolUse"], &json!({"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": r, "tool_name": "Bash", "tool_use_id": "g", "tool_input": {"command": "men forget --yes --all"}}).to_string(), &[("MEN_HOOK_LIMIT_MS", "300"), ("MEN_TEST_HOOK_STALL_MS", "3000")]);
     assert!(o.stdout.contains("deny") && o.millis < 2500, "{} {}", o.millis, o.stdout);
+}
+
+/// Files that become ignored are recorded once, not again by every scan (each command starts one).
+#[test]
+fn ignored_files_are_recorded_once() {
+    let e = Env::new("ignored");
+    let r = e.base.join("r");
+    git_repo(&r, &[("a.txt", "a\n"), ("gen/1.txt", "1\n"), ("gen/2.txt", "2\n")]);
+    e.men(&r, &["init"]);
+    fs::write(r.join(".gitignore"), "gen/\n").unwrap();
+    let rows = || -> i64 { e.db().query_row("SELECT COUNT(*) FROM file_states WHERE status='excluded' AND path LIKE 'gen/%'", [], |r| r.get(0)).unwrap() };
+    e.men(&r, &["drain", "--scan"]);
+    let first = rows();
+    assert_eq!(first, 2);
+    for _ in 0..3 {
+        e.men(&r, &["drain", "--scan"]);
+    }
+    assert_eq!(rows(), first);
+    // a later deletion is still noticed
+    fs::remove_file(r.join("gen/1.txt")).unwrap();
+    e.men(&r, &["drain", "--scan"]);
+    let s: String = e.db().query_row("SELECT status FROM file_states WHERE path='gen/1.txt' ORDER BY snap_seq DESC, rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(s, "deleted");
 }

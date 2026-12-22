@@ -602,7 +602,9 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
             processed += 1;
         }
         let last = chunk.last().map(|s| s.as_str());
+        let wrote = batch.len();
         flush(st, &mut batch, last)?;
+        breathe(wrote);
         SCAN_DONE.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed);
     }
     if paused {
@@ -615,7 +617,11 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
     for (p, (_, _, _, status)) in cur.iter() {
         if !seen.contains(p.as_str()) && status != "deleted" {
             let still = id.loc.root.join(p);
-            let o = if still.symlink_metadata().is_ok() {
+            let there = still.symlink_metadata().is_ok();
+            if there && status == "excluded" {
+                continue; // recorded once when it became ignored, not again by every scan
+            }
+            let o = if there {
                 // exists but now excluded by ignore rules or dir exclusion
                 Observed { rel: p.clone(), status: "excluded".into(), object: None, size: 0, mtime_ns: 0, ino: 0, mode: 0, ftype: "file".into(), link_target: None, reason: Some("now_ignored".into()), redacted: false, binary: false }
             } else {
@@ -627,6 +633,7 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
             batch.push(o);
             if batch.len() >= 400 {
                 flush(st, &mut batch, None)?;
+                breathe(400);
             }
         }
     }
@@ -656,6 +663,13 @@ pub fn scan(st: &mut Store, id: &Ident, trigger: &str, session: Option<&str>, pa
     st.conn.execute("UPDATE scan_state SET status='done', cursor=NULL, updated_at=? WHERE worktree_id=?", params![now_iso(), wt])?;
     res.millis = now_ms() - t0;
     Ok(res)
+}
+
+/// SQLite's write lock is not a queue: back-to-back large commits would keep every waiting hook out.
+fn breathe(wrote: usize) {
+    if wrote >= 100 {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
 }
 
 /// Quickly re-observe a known set of paths (hook path) and return events for the changed ones.

@@ -274,14 +274,16 @@ fn report(d: &Durability) -> Option<String> {
 
 /// How long a hook may take before it stops waiting for the disk, in ms: below the time after which
 /// Claude Code kills it and shows an error (integrate.rs).
-fn limit_ms(event: &str) -> u64 {
+fn limit_ms(event: &str, home: &std::path::Path) -> u64 {
     if let Some(v) = std::env::var("MEN_HOOK_LIMIT_MS").ok().and_then(|v| v.parse().ok()) {
         return v;
     }
+    // the first hook that meets a stalled disk finds out; the ones after it do not wait again
+    let slow = crate::journal::slow_disk(home);
     match event {
-        "SessionStart" => 10_000,
-        "SessionEnd" => 3_500,
-        _ => 7_000,
+        "SessionStart" => if slow { 5_000 } else { 10_000 },
+        "SessionEnd" => if slow { 1_500 } else { 3_500 },
+        _ => if slow { 1_500 } else { 5_000 },
     }
 }
 
@@ -291,20 +293,22 @@ static ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// event not yet committed goes to the spool, and if the commit lands after all the replay drops the copy.
 fn watchdog(event: &str, home: PathBuf, raw: String) {
     let event = event.to_string();
+    let limit = limit_ms(&event, &home);
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(limit_ms(&event)));
+        std::thread::sleep(std::time::Duration::from_millis(limit));
         if ANSWERED.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let inp: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
         let mut msg = None;
         if let Some(mut ev) = crate::journal::unsaved(&event, &inp, &raw) {
-            msg = report(&append_or_spool(&home, None, &mut ev));
+            msg = report(&crate::journal::spool_near(&home, &mut ev));
         }
         if ANSWERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        eprintln!("men hook {event}: the disk did not answer within {} ms; continuing without it", limit_ms(&event));
+        crate::journal::mark_slow_disk(&home);
+        eprintln!("men hook {event}: the disk did not answer within {limit} ms; continuing without it");
         // the guard against commands only the user may run needs no database
         let cmd = if event == "PreToolUse" && json_str(&inp, "tool_name").as_deref() == Some("Bash") { inp["tool_input"]["command"].as_str().and_then(user_only_shell_action) } else { None };
         if let Some(what) = cmd {
