@@ -239,8 +239,35 @@ fn rules() -> &'static Vec<Rule> {
                 r#"(?i)\b(?:password|passwd|passphrase|pass ?code|api ?key|secret|token|lozink[aeiu]|šifr[aeiu]|sifr[aeiu])\b(?:\s+(?:for|of|to|on|za|od|na)\s+[^\n,.;:]{1,40}?)?\s+(?:is|was|=|:|je|glasi)\s+["'`]?([^\s"'`,;]{3,}[0-9!@#$%^&*+=?_\-][^\s"'`,;]*|[0-9!@#$%^&*+=?_\-][^\s"'`,;]{5,})"#,
                 1,
             ),
+            // handed over without "is": "here is the token, remember it 9f3c…", "evo ti lozinka za ftp pX7…" (see `handed`)
+            mk("handed_secret", r#"(?i)\b(?:token|lozink|šifr|sifr|password|passwd|api ?key|secret|credential|kredencijal|ključ|kljuc)\w*\b(?:[\s:*"'`(=]{1,8}|[^\n]{0,80}?[\s:"'`(])([A-Za-z0-9_\-+=!@#$%^&*~.]{12,})"#, 1),
         ]
     })
+}
+
+/// Is this word, on the same line as "token" / "lozinka", the secret itself? Only what looks random: letters
+/// and digits mixed several times, not a hash named as one, a path, a version, a domain or a name in code.
+fn handed(value: &str, before: &str) -> bool {
+    let v = value.trim_end_matches(['.', ',', '!', '?']);
+    let (mut turns, mut last) = (0, 0);
+    for c in v.chars() {
+        let k = if c.is_ascii_digit() { 1 } else if c.is_ascii_lowercase() { 2 } else if c.is_ascii_uppercase() { 3 } else { 4 };
+        turns += (last != 0 && k != last) as usize;
+        last = k;
+    }
+    let b = before.to_lowercase();
+    // right after the word, or with words that hand it over; "… token … <some id>" in a text is not enough
+    let gap = b.trim_start_matches(|c: char| c.is_alphanumeric() || c == ' ' && b.starts_with("api ")).trim_matches([' ', ':', '*', '"', '\'', '`', '(', '=', '\t']);
+    let handing = ["evo", "here", "zapamti", "sačuvaj", "sacuvaj", "remember", "save", "store", "uzmi", "ovo je", "this is", "use this", " za ", " for "].iter().any(|w| b.contains(w));
+    let odd = v.contains('=') || v.contains("..") || (v.contains('@') && v.contains('.')) || v.starts_with(['$', '-', '.', '~']) || v.get(4..5) == Some("-") && v[..4].bytes().all(|c| c.is_ascii_digit())
+        || v.split_once('-').is_some_and(|(a, _)| a.len() <= 3 && a.chars().all(|c| c.is_ascii_uppercase()));
+    if odd || !(gap.is_empty() || handing) {
+        return false;
+    }
+    let named = ["commit", "sha", "hash", "md5", "checksum", "uuid", "session", "sesij", " id", "branch", "grana"].iter().any(|w| b.contains(w));
+    let words = v.split(['-', '_', '.']).filter(|w| w.len() >= 3 && w.chars().all(|c| c.is_ascii_alphabetic())).count();
+    let v4 = v.len() == 36 && v.matches('-').count() == 4;
+    v.len() >= 12 && v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_ascii_alphabetic()) && turns >= 5 && words < 2 && !named && !v4 && !v.contains("](")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -284,6 +311,9 @@ pub fn redact_opts(text: &str, field: &str, capture: bool) -> (String, Vec<Redac
             };
             // Don't re-redact our own placeholders.
             if m.as_str().starts_with("[REDACTED") {
+                continue;
+            }
+            if r.name == "handed_secret" && !handed(m.as_str(), &out[caps.get(0).unwrap().start()..m.start()]) {
                 continue;
             }
             res.push_str(&out[last..m.start()]);
@@ -357,6 +387,19 @@ mod tests {
         }
         for t in ["the password is hashed with bcrypt", "the token is refreshed early", "lozinka je obavezna"] {
             assert!(redact(t, "x").1.is_empty(), "{t}");
+        }
+    }
+    #[test]
+    fn redacts_a_secret_that_is_just_handed_over() {
+        for t in ["evo ti token, i zapamti ga u men 7c1f9e2b8a4d6035c9b1e7f2a8d40b63", "here is the api key for the relay k3J9-xQ27vLm81", "lozinka za ftp Tr4v8nik9Q!x", "token:\t9fA3kLm2Qz77"] {
+            let (c, r) = redact(t, "x");
+            assert!(!r.is_empty() && c.contains("[REDACTED"), "{t} -> {c}");
+        }
+        for t in [
+            "the token check was added in commit 7c1f9e2b8a4d6035c9b1e7f2a8d40b63", "tokens are counted by est_tokens_v2_fast()", "secret rotation: see docs/2026-12-01-plan.md",
+            "the password field moved to user-settings-panel-2", "api key page: https://example.com/a1b2c3d4e5f6", "token budget 120000 for claude-opus-4-20250514", "šifra narudžbine je u mejlu",
+        ] {
+            assert!(redact(t, "x").1.is_empty(), "{t} -> {}", redact(t, "x").0);
         }
     }
     #[test]

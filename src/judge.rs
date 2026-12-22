@@ -39,7 +39,7 @@ const ASK_PROMPT: &str = r#"The user typed one message to the agent. Go through 
 - is a known failure or its cause that this work would run into again.
 Missing one of these costs the user more than one record too many, but a record that only shares the project, the area or some words does not belong. A short go-ahead ("ajde", "da", "continue") refers to what was said just before: judge by the work it starts. When nothing applies, answer with an empty list. If two records disagree, name the newer. At most 10, the most important first. Answer: {"needed":[numbers]}"#;
 
-const ASK_ACTION: &str = r#"The agent is about to run this command, whose effect leaves this computer or cannot be taken back. Does it clearly go against a rule, constraint, preference or decision in the list that is in force now? Only when the record itself speaks about this kind of action, place, account or condition and the command (as far as you can see) breaks it. What the user says now beats older records: when the user has just told the agent to do exactly this, nothing is against it. A record that is only related, or whose condition you cannot see, does not count. Usually there is none. Answer: {"against":[{"n":number,"why":"one short sentence: what the record says and what the command does instead"}]}"#;
+const ASK_ACTION: &str = r#"The agent is about to run this command, whose effect leaves this computer or cannot be taken back. Does it clearly go against a rule, constraint, preference or decision in the list that is in force now? Only when the record itself speaks about this kind of action, place, account or condition and the command (as far as you can see) breaks it. What the user says now beats older records: when the user has just told the agent to do exactly this, nothing is against it. A record that is only related, or whose condition you cannot see, does not count. Something else that should also be done, before or after, is not against it either. Usually there is none. Answer: {"against":[{"n":number,"why":"one short sentence: what the record says and what the command does instead"}]}"#;
 
 const ASK_CHANGE: &str = r#"While working on the user's request the agent has just made these changes. Compare them with the list.
 "against": records in force that a change clearly goes against (a decision, rule, constraint or preference it breaks, or a known failure it brings back). Only when the record speaks about exactly this and nothing the user just said allows it.
@@ -284,9 +284,38 @@ pub fn choose(st: &Store, id: &Ident, q: &Ask) -> Result<Vec<String>> {
 
 /// Records in force that a command goes against, each with the reason.
 pub fn against(st: &Store, id: &Ident, q: &Ask) -> Result<Vec<(String, String)>> {
-    let r = consult(st, id, &format!("<command>\n{}\n</command>", trunc(q.prompt, 2500)), &q.before, q.prompt, ASK_ACTION, q.at)?;
+    let r = consult(st, id, &format!("<command>\n{}\n</command>{}", trunc(q.prompt, 2500), remotes(id, q.prompt)), &q.before, q.prompt, ASK_ACTION, q.at)?;
     r.v["against"].as_array().context("no list in the answer")?;
     Ok(r.against(q.at))
+}
+
+/// Where "origin" and the like really lead, in the folders a push is run in.
+fn remotes(id: &Ident, cmd: &str) -> String {
+    if !cmd.contains("push") {
+        return String::new();
+    }
+    static D: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let d = D.get_or_init(|| regex::Regex::new(r#"(?:\bcd|-C)\s+["']?([^\s"';&|]+)"#).unwrap());
+    let mut dirs = vec![id.loc.root.clone()];
+    for c in d.captures_iter(cmd).take(4) {
+        let p = c[1].replacen("~", &std::env::var("HOME").unwrap_or_default(), 1).replace("$HOME", &std::env::var("HOME").unwrap_or_default());
+        let p = id.loc.root.join(p);
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    let mut out = String::new();
+    for p in dirs {
+        let Some(r) = crate::ident::git(&p, &["remote", "-v"]) else { continue };
+        let b = crate::ident::git(&p, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+        out.push_str(&format!("\n{} (branch {}):\n", p.display(), b.trim()));
+        for l in r.lines().filter(|l| l.ends_with("(push)")).take(6) {
+            // never a user name or password from an address
+            let l = l.split_whitespace().take(2).map(|w| match (w.find("://"), w.rfind('@')) { (Some(a), Some(b)) if b > a => format!("{}{}", &w[..a + 3], &w[b + 1..]), _ => w.to_string() }).collect::<Vec<_>>().join(" ");
+            out.push_str(&format!("  {l}\n"));
+        }
+    }
+    if out.is_empty() { out } else { format!("\n<git-remotes>{out}</git-remotes>") }
 }
 
 /// Commands whose effect leaves this computer or cannot be taken back: these are checked before they run.
@@ -302,6 +331,7 @@ pub fn outward(cmd: &str) -> bool {
             | (?:npx\s+)?wrangler\s+(?:deploy|publish|pages\s+deploy)\b | (?:fly|flyctl|firebase|netlify|vercel)\s+(?:deploy|--prod)\b
             | kubectl\s+(?:apply|delete|rollout|scale)\b | helm\s+(?:upgrade|install|uninstall)\b | terraform\s+(?:apply|destroy)\b | ansible-playbook\b
             | (?:rsync|scp)\b [^;&|\n]* \s [\w.@-]+:\S*
+            | ssh\b [^;&|\n]* \b(?:sed\s+-i|rm\s+-\w*r|systemctl|docker\s+compose\s+(?:up|down)|drop\s+(?:table|database))
             | eas\s+submit\b | fastlane\b )"#,
         )
         .unwrap()
