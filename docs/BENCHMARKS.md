@@ -9,7 +9,7 @@
 
 Locked in a public commit before the first run; all results, limits and per-question files: [benchmarks/thousand](../benchmarks/thousand/RESULTS.md).
 
-| | MEN | without | strongest opponent |
+| | MEN | without | best alternative tested |
 |---|---|---|---|
 | 200 coding tasks that touch a decision nobody mentions (Opus 5.6) | 198 | 1 | 200 (perfect `CLAUDE.md`) |
 | 220 questions in other words than the record, first five | 220 (without its model: 23) | | 10 (plain full-text search) |

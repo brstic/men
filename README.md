@@ -170,7 +170,7 @@ It listens on 127.0.0.1 only, rejects foreign `Host` headers and needs a per-sta
 **A thousand questions**, locked in a public commit before the first run and published as they came out
 ([results, limits, every single score](benchmarks/thousand/RESULTS.md)):
 
-| | with MEN | without | the hardest opponent |
+| | with MEN | without | best alternative we tested |
 |---|---|---|---|
 | **200 coding tasks** that touch a decision nobody mentions | **198** | 1 | 200: a perfect `CLAUDE.md` |
 | **220 questions** in other words than the record | **220** | – | 10: plain full-text search |
