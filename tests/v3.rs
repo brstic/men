@@ -165,6 +165,7 @@ fn hooks_through_the_resident_process_give_the_same_result() {
     }
     let mut ui = Server(Command::new(BIN)
         .args(["ui", "--port", &port.to_string()])
+        .env("HOME", e.base.join("user-home"))
         .env("MEN_HOME", &e.home)
         .env("MEN_NO_BACKGROUND", "1")
         .env_remove("MEN_IN_HOOK")
@@ -184,7 +185,7 @@ fn hooks_through_the_resident_process_give_the_same_result() {
     let hook = |event: &str, p: serde_json::Value| -> String {
         let mut p = p;
         p["cwd"] = json!(r);
-        let mut c = Command::new(BIN).args(["hook", event]).env("MEN_HOME", &e.home).env("MEN_VAULT_KEYSTORE", "file").env("MEN_TIMING", "1").env_remove("MEN_TEST_TMP").env_remove("MEN_IN_HOOK").env_remove("CLAUDE_PROJECT_DIR").env_remove("MEN_SESSION_ID").current_dir(&r).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut c = Command::new(BIN).args(["hook", event]).env("HOME", e.base.join("user-home")).env("MEN_HOME", &e.home).env("MEN_VAULT_KEYSTORE", "file").env("MEN_TIMING", "1").env_remove("MEN_TEST_TMP").env_remove("MEN_IN_HOOK").env_remove("CLAUDE_PROJECT_DIR").env_remove("MEN_SESSION_ID").current_dir(&r).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         use std::io::Write;
         c.stdin.take().unwrap().write_all(p.to_string().as_bytes()).unwrap();
         String::from_utf8_lossy(&c.wait_with_output().unwrap().stdout).to_string()

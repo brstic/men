@@ -43,6 +43,7 @@ fn ui_api_and_action_token() {
     let mut child = std::process::Command::new(BIN)
         .args(["ui", "--port", &port.to_string()])
         .current_dir(&r)
+        .env("HOME", e.base.join("user-home"))
         .env("MEN_HOME", &e.home)
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -187,7 +188,7 @@ fn ui_autostart_from_session_start_hook() {
     // background spawn must be allowed for this one hook call
     let p = serde_json::json!({"session_id": "s", "cwd": r, "hook_event_name": "SessionStart", "source": "startup"});
     let mut c = std::process::Command::new(BIN);
-    c.args(["hook", "SessionStart"]).current_dir(&r).env("MEN_HOME", &e.home).env_remove("MEN_NO_BACKGROUND").env_remove("MEN_IN_HOOK").env_remove("CLAUDECODE");
+    c.args(["hook", "SessionStart"]).current_dir(&r).env("HOME", e.base.join("user-home")).env("MEN_HOME", &e.home).env_remove("MEN_NO_BACKGROUND").env_remove("MEN_IN_HOOK").env_remove("CLAUDECODE");
     let mut ch = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
     ch.stdin.take().unwrap().write_all(p.to_string().as_bytes()).unwrap();
     ch.wait().unwrap();

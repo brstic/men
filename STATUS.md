@@ -23,7 +23,7 @@ Three ideas taken from another assistant's memory. Measurements: `benchmarks/rel
   dropped without a word. Events now carry short numbers (`E-12`), and a key with a slip of a letter or two is understood
   (`util::meant`), also in the automatic review.
 - Known: a reminder tied to a thing that takes several conversations (a first deploy) may be said once in each until it is done.
-- 122 tests.
+- 122 tests; all of them now run with a home folder of their own (five spawned programs used to leave small caches in `~/.config/men`).
 
 ## Installed 2026-12-22 14:04: v3 (schema v9)
 

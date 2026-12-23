@@ -27,6 +27,7 @@ fn start_hub(home: &Path) -> Hub {
     let port = free_port();
     let child = Command::new(BIN)
         .args(["server", "--bind", &format!("127.0.0.1:{port}")])
+        .env("HOME", home.parent().unwrap().join("user-home"))
         .env("MEN_HOME", home)
         .env("MEN_NO_BACKGROUND", "1")
         .env("MEN_SEMANTIC", "0")

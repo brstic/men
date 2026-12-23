@@ -292,7 +292,7 @@ fn a6_robustness_no_infinite_loops() {
     let out = e.men(&r, &["resume"]);
     assert!(out.contains("rad na m.py"));
     // worker/daemon crash: start worker, kill -9, system still functional
-    let mut w = std::process::Command::new(BIN).arg("worker").current_dir(&r).env("MEN_HOME", &e.home).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let mut w = std::process::Command::new(BIN).arg("worker").current_dir(&r).env("HOME", e.base.join("user-home")).env("MEN_HOME", &e.home).stderr(std::process::Stdio::null()).spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(600));
     let _ = w.kill();
     let _ = w.wait();
