@@ -26,6 +26,7 @@
   <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
   <img alt="Search works offline" src="https://img.shields.io/badge/search-offline-34c759?style=flat-square">
   <img alt="Tests" src="https://img.shields.io/badge/tests-122%20passing-34c759?style=flat-square">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-7c5cff?style=flat-square"></a>
   <img alt="Recall" src="https://img.shields.io/badge/recall%405%20unseen%20questions-90%25-34c759?style=flat-square">
 </p>
 
@@ -334,5 +335,5 @@ signature and the system kills it.
 <p align="center">
   <img src="docs/assets/icon.svg" alt="" width="96"><br>
   <b>Stop being Claude's memory.</b><br>
-  <sub>Built for people who work with Claude every day and are tired of repeating themselves.</sub>
+  <sub>Built for people who work with Claude every day and are tired of repeating themselves. <a href="LICENSE">MIT license</a>.</sub>
 </p>
