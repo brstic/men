@@ -143,24 +143,34 @@ It listens on 127.0.0.1 only, rejects foreign `Host` headers and needs a per-sta
 ## By the numbers
 
 <p align="center">
-  <img src="docs/assets/numbers.svg" alt="Decisions respected by a new session: no memory 3 of 48, MEN before 10 of 36, MEN now 23 of 24. LongMemEval-S 97.0 % in the top 5 (retrieval only). 54 of 60 unseen questions. 16 of 16 rule-breaking commands stopped. 9 ms to record a command." width="100%">
+  <img src="docs/assets/numbers.svg" alt="200 coding tasks that touch a decision nobody mentions. Claude alone respects 1 of 200, with MEN 198 of 200, with a perfect CLAUDE.md 200 of 200. 220 of 220 questions found the right record, 75 of 80 questions without an answer were recognized, LongMemEval answers right 91.4 % against 88.2 % with plain search, 16 of 16 rule-breaking commands stopped." width="100%">
 </p>
 
 | | |
 |---|---|
-| A new session respects a decision nobody mentions, ~2,900 records ([method](benchmarks/reliability/README.md)) | **23 / 24** (before: 10 / 36 · no memory: 3 / 48) |
+| **200 coding tasks that touch a decision nobody mentions** (Opus 5.6, ten projects of ~300 records) | **198 / 200** · Claude alone: 1 / 200 · every record in a perfect `CLAUDE.md`: 200 / 200 |
+| **220 questions asked in other words than the record**, right record in the first five | **220 / 220** · plain full-text search: 10 · MEN without its model: 23 |
+| 80 questions nothing recorded answers: says so | **75 / 80** |
+| [LongMemEval-S](https://github.com/xiaowu0162/LongMemEval), 500 questions answered from five sessions picked by search | **457 / 500** (91.4 %) · picked by plain full-text search: 441 (88.2 %) |
+| Decisions respected among ~2,900 records, an older and smaller test ([method](benchmarks/reliability/README.md)) | 23 / 24 (before: 10 / 36 · no memory: 3 / 48) |
 | Must-have records shown, on real past requests | **73 %** (before: 10 %). One run gave 83 %; repeating it gave 73–74 % |
 | Commands that break a recorded rule, stopped | **16 / 16**; of 18 allowed ones 1 was stopped, and that one did break the rule |
 | Right record in the first five, 60 questions nobody had seen | **54 / 60** (before: 49 · plain full-text search: 24) |
 | Questions with no answer where search claims nothing | 24 / 30 on the first run; 30 / 30 with the model's check, on the same questions later |
-| [LongMemEval-S](https://github.com/xiaowu0162/LongMemEval), session with the evidence in the first five (retrieval only, 470 questions) | **97.0 %** |
 | An outdated fact ranked above the current one | **0 / 15** |
 | Facts kept from a test conversation | 12 / 19 without a model · 18–19 / 19 with it · 0 of 2 secrets stored |
 | Hook with a durable write, 1 GB store, median / p95 | prompt 11 / 18 ms · after a command 9 / 10 ms (without the model's answer, see below) |
 | **Does an agent solve more separate, fully described tasks?** | **Not shown.** 77 % with and without ([results](benchmarks/vibemem/RESULTS.md)) |
 
-The 24 tasks are one small invented project, and failures on them led to fixes, so the last bar is not an unseen test. Every
-method, bad result and way to repeat it: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+**The first four rows are one benchmark of a thousand questions**, locked in a public commit before the first run and published as it came out:
+[results, limits and every single score](benchmarks/thousand/RESULTS.md). Read them right:
+
+- The tasks were built so that the decision cannot be guessed. That is why Claude alone gets almost none.
+- A `CLAUDE.md` that somebody keeps *perfectly* does the job too. MEN is for everyone who does not.
+- MEN took about 10 seconds longer per task: a model picks the records.
+- We used to show 97.0 % on LongMemEval retrieval here. Plain full-text search gets the same 97.0 %, so it proved nothing and is gone.
+
+Every other method, bad result and way to repeat it: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <br>
 

@@ -4,6 +4,14 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
+## A thousand questions (2026-12-23)
+
+- `benchmarks/thousand` (protocol, data, harness, results). Decisions respected 198/200 (Claude alone 1, perfect `CLAUDE.md` 200); right record 220/220 with the model,
+  23/220 without it; LongMemEval-S answered 457/500 (BM25 441). Raw logs: `/Volumes/WORK/MEN/bench/thousand/`.
+- Learned: LongMemEval any@5 97.0 % is what plain BM25 gets too; the number is out of the README's table.
+- Weak spots it shows: search without the model on reworded questions; preferences in LongMemEval (22/30, BM25 25/30); about 10 s more per task.
+- `MEN_LONGMEM_OUT=<file>` makes `men eval longmem` write the sessions it chose for every question.
+
 ## README and icon (2026-12-23)
 
 - The icon (`docs/assets/icon.svg`: a brain with a chad face) is the logo of the web UI, the browser tab and the Hub's sign-in page (`/icon.svg`).

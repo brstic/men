@@ -5,6 +5,17 @@
 **Does it make an agent solve more?** Not shown: 77.2 % solved without memory, 77.2 % with v3, 78.9 % with v2 (19 repository tasks,
 3 runs each, all differences within chance). See [benchmarks/vibemem/RESULTS.md](../benchmarks/vibemem/RESULTS.md).
 
+## 2026-12-23 — a thousand questions
+
+Locked in a public commit before the first run; all results, limits and per-question files: [benchmarks/thousand](../benchmarks/thousand/RESULTS.md).
+
+| | MEN | without | strongest opponent |
+|---|---|---|---|
+| 200 coding tasks that touch a decision nobody mentions (Opus 5.6) | 198 | 1 | 200 (perfect `CLAUDE.md`) |
+| 220 questions in other words than the record, first five | 220 (without its model: 23) | | 10 (plain full-text search) |
+| 80 questions without an answer: says so | 75 | | 0 |
+| LongMemEval-S answered end to end, 500 | 457 | | 441 (BM25); 497 with exactly the right sessions |
+
 ## 2026-12-22 — reliability
 
 Are earlier decisions respected by a new session: 23/24 on a project of 2,900 records (the version before: 10/24 and 0/12, no memory: 3/48).
@@ -50,6 +61,9 @@ session. Is the session with the evidence found? No model answers anything, so t
 | words + meaning | 87.7 % | **97.0 %** | 98.9 % | 88.5 % | 93.8 % |
 | words only | 82.6 % | 96.0 % | 97.4 % | 83.0 % | 90.9 % |
 | control: every history is asked somebody else's question | 6.4 % | 22.8 % | 38.7 % | 8.9 % | 15.7 % |
+
+**Plain BM25 over whole sessions (SQLite FTS5, words joined by OR) gets the same any@5: 97.0 %**, and 83.6 % all@5 (measured 2026-12-23,
+`benchmarks/thousand/lme.py bm25`). So the 97.0 % shows no advantage of MEN; the 88.5 % for questions that need several sessions does.
 
 Weakest: preferences (30 questions), 76.7 % in the first five. "all": every session the answer needs. **Latency here is bad**:
 p50 59 ms, p95 427 ms, because the word index is shared by all 470 projects and is filtered by project afterwards.
