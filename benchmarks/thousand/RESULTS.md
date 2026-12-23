@@ -41,7 +41,7 @@ How to read this:
 
 - The authors were told to share no word with the record, which is the worst case for any search. On questions as people usually ask them, search alone finds
   [90 %](../../docs/BENCHMARKS.md). **On questions like these, MEN without its model is not useful.**
-- 100 % is possible because a project here has about 300 records: the model reads the titles of all of them. With thousands of records it sees a selection.
+- The model reads the title of every record of the project (up to 8,000). Here that is about 300, which is easy for it. Whether it stays at 100 % with thousands was not measured.
 - The five wrong claims: four times a record about the same thing without the asked detail (who keeps the booking list, but not who stands in), once one that has nothing to do with it.
 
 ## A. LongMemEval-S, all 500 questions, answered end to end

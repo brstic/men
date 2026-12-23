@@ -27,8 +27,13 @@
   <img alt="Search works offline" src="https://img.shields.io/badge/search-offline-34c759?style=flat-square">
   <img alt="Tests" src="https://img.shields.io/badge/tests-122%20passing-34c759?style=flat-square">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-7c5cff?style=flat-square"></a>
-  <img alt="Recall" src="https://img.shields.io/badge/recall%405%20unseen%20questions-90%25-34c759?style=flat-square">
+  <a href="benchmarks/thousand/RESULTS.md"><img alt="Decisions respected: 198 of 200" src="https://img.shields.io/badge/decisions%20respected-198%2F200-34c759?style=flat-square"></a>
 </p>
+
+<p align="center">
+  <a href="benchmarks/thousand/RESULTS.md"><img src="docs/assets/score.svg" alt="200 coding tasks, each touches a decision nobody mentions. Claude alone respected 1. Claude with MEN respected 198. Opus 5.6, decisions that cannot be guessed, locked in public before the first run, scored by a program." width="100%"></a>
+</p>
+<p align="center"><sub>Part of <a href="benchmarks/thousand/RESULTS.md">a benchmark of a thousand questions</a>, with its limits and every single score. <a href="#by-the-numbers">The short version</a>.</sub></p>
 
 <p align="center">
   <img src="docs/assets/before-after.svg" alt="Illustration. Without MEN: Claude adds PayPal refunds in floats and has to be corrected again. With MEN: it gets three earlier decisions (Stripe only, integer cents, refunds to the original payment method) and does it right the first time." width="100%">
@@ -44,7 +49,7 @@ the server address, and watch Claude suggest the library you already threw out. 
   Claude what this task has to respect, with the reason and what was rejected.
 - ▶️ **It picks up where you stopped.** Say *"continue"* and Claude gets what still holds, what changed on disk since, what is
   open, and the next step to check.
-- 🔎 **It finds things by meaning.** *"where did we fix the resend logic"* finds `retry_with_backoff()` and the decision behind it.
+- 🔎 **Ask like a human.** *"Who is our guinea pig for fresh versions?"* finds the right note without sharing its words ([more below](#ask-like-a-human)).
 - 🔐 **It keeps your secrets out of the notes.** Passwords and keys it recognizes go to an encrypted vault; everywhere else only a reference stays.
 - 🧾 **It can prove it.** What it learns from a conversation must cite an event from that conversation, or it is thrown away.
 
@@ -114,6 +119,22 @@ binding only when **you** confirm them; Claude can propose a rule or ask to forg
 
 <br>
 
+## Ask like a human
+
+You never remember the exact words. Real questions from the benchmark, and the record MEN put first:
+
+| You ask | MEN brings |
+|---|---|
+| *Who is our guinea pig for fresh versions?* | Weidinger & Co. gets every release one week before all other offices and tries it out. |
+| *What made some buyers get billed twice last winter?* | The double charges in January came from the browser's back button, which sent the payment form a second time. |
+| *Am I allowed to paste a snippet from a strongly copyleft project?* | The library is under the EUPL 1.2, and code under the GPL-3 must not be copied into it. |
+| *Why did the machines keep freezing at the same spot late in the day when the weather was fine?* | Robots stopped in aisle 9 every afternoon because the low sun blinded their front camera. |
+
+Plain full-text search found none of these four, and 10 of all 220. **MEN found 220 of 220.** When nothing recorded answered the
+question, it said so 75 of 80 times.
+
+<br>
+
 ## The Brain
 
 `men ui` shows your memory as a living network: you in the middle, projects, people, machines and memories as neurons. When
@@ -146,41 +167,53 @@ It listens on 127.0.0.1 only, rejects foreign `Host` headers and needs a per-sta
   <img src="docs/assets/numbers.svg" alt="200 coding tasks that touch a decision nobody mentions. Claude alone respects 1 of 200, with MEN 198 of 200, with a perfect CLAUDE.md 200 of 200. 220 of 220 questions found the right record, 75 of 80 questions without an answer were recognized, LongMemEval answers right 91.4 % against 88.2 % with plain search, 16 of 16 rule-breaking commands stopped." width="100%">
 </p>
 
+**A thousand questions**, locked in a public commit before the first run and published as they came out
+([results, limits, every single score](benchmarks/thousand/RESULTS.md)):
+
+| | with MEN | without | the hardest opponent |
+|---|---|---|---|
+| **200 coding tasks** that touch a decision nobody mentions | **198** | 1 | 200: a perfect `CLAUDE.md` |
+| **220 questions** in other words than the record | **220** | – | 10: plain full-text search |
+| **80 questions** nothing recorded answers: says so | **75** | – | 0: plain full-text search |
+| **500 questions** of [LongMemEval-S](https://github.com/xiaowu0162/LongMemEval), answered from five sessions picked by search | **457** | – | 441: plain full-text search |
+
+Read them right:
+
+- **The tasks were built so that the decision cannot be guessed.** That is why Claude alone gets almost none. In your project it will guess some.
+- **A `CLAUDE.md` that somebody keeps *perfectly* does the job too:** every decision written down, every outdated one removed, the same day.
+  MEN is for everyone who does not.
+- **MEN took about 10 seconds longer per task,** because a model picks the records. Without that model, search alone finds 23 of those 220.
+- **Ten invented projects, about 300 records each,** written by Claude and solved by Claude. With 2,900 records an older, smaller test gave
+  [23 of 24](benchmarks/reliability/README.md).
+- **It does not make Claude smarter.** On separate, fully described tasks: 77 % solved with and without ([results](benchmarks/vibemem/RESULTS.md)).
+
+<details>
+<summary><b>More measurements</b></summary>
+
 | | |
 |---|---|
-| **200 coding tasks that touch a decision nobody mentions** (Opus 5.6, ten projects of ~300 records) | **198 / 200** · Claude alone: 1 / 200 · every record in a perfect `CLAUDE.md`: 200 / 200 |
-| **220 questions asked in other words than the record**, right record in the first five | **220 / 220** · plain full-text search: 10 · MEN without its model: 23 |
-| 80 questions nothing recorded answers: says so | **75 / 80** |
-| [LongMemEval-S](https://github.com/xiaowu0162/LongMemEval), 500 questions answered from five sessions picked by search | **457 / 500** (91.4 %) · picked by plain full-text search: 441 (88.2 %) |
-| Decisions respected among ~2,900 records, an older and smaller test ([method](benchmarks/reliability/README.md)) | 23 / 24 (before: 10 / 36 · no memory: 3 / 48) |
 | Must-have records shown, on real past requests | **73 %** (before: 10 %). One run gave 83 %; repeating it gave 73–74 % |
 | Commands that break a recorded rule, stopped | **16 / 16**; of 18 allowed ones 1 was stopped, and that one did break the rule |
-| Right record in the first five, 60 questions nobody had seen | **54 / 60** (before: 49 · plain full-text search: 24) |
-| Questions with no answer where search claims nothing | 24 / 30 on the first run; 30 / 30 with the model's check, on the same questions later |
+| Right record in the first five, 60 unseen questions in more ordinary words, search alone | **54 / 60** (before: 49 · plain full-text search: 24) |
 | An outdated fact ranked above the current one | **0 / 15** |
 | Facts kept from a test conversation | 12 / 19 without a model · 18–19 / 19 with it · 0 of 2 secrets stored |
 | Hook with a durable write, 1 GB store, median / p95 | prompt 11 / 18 ms · after a command 9 / 10 ms (without the model's answer, see below) |
-| **Does an agent solve more separate, fully described tasks?** | **Not shown.** 77 % with and without ([results](benchmarks/vibemem/RESULTS.md)) |
+| LongMemEval-S, a session with the evidence in the first five | 97.0 %, and **plain full-text search gets the same 97.0 %**. We used to show it as an achievement; it is not |
 
-**The first four rows are one benchmark of a thousand questions**, locked in a public commit before the first run and published as it came out:
-[results, limits and every single score](benchmarks/thousand/RESULTS.md). Read them right:
+</details>
 
-- The tasks were built so that the decision cannot be guessed. That is why Claude alone gets almost none.
-- A `CLAUDE.md` that somebody keeps *perfectly* does the job too. MEN is for everyone who does not.
-- MEN took about 10 seconds longer per task: a model picks the records.
-- We used to show 97.0 % on LongMemEval retrieval here. Plain full-text search gets the same 97.0 %, so it proved nothing and is gone.
-
-Every other method, bad result and way to repeat it: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Every method, bad result and way to repeat it: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 <br>
 
 ## What it costs and what it cannot do
 
-- **A prompt waits for the model.** It answers in 4–6 s (p95 under 8 s) and reads about 35k cached tokens at 700 records, 230k at
-  2,900. It runs on your own Claude plan, at most 300 questions a day. Without it, search alone answers: `men feature judge off`.
+- **A prompt waits for the model.** It answers in 4–6 s (p95 under 8 s) and reads about 16k tokens at 300 records, 35k at 700 and 230k
+  at 2,900, mostly from the cache. It runs on your own Claude plan, at most 300 questions a day. Without it, search alone answers: `men feature judge off`.
 - **The store is on your disk, but the model is Claude.** Record titles, your request, outgoing commands, changes and new parts of
   conversations go to it through `claude -p`, with recognized secrets removed. `men settings set llm_consolidation off` turns off every
   such call; recording, search and the Brain keep working.
+- **It misses things.** On real past requests it showed 73 % of the records that mattered, not all of them.
 - **Secrets are recognized by patterns.** One that looks like ordinary text can slip through; `men audit` looks for them.
 - **It cannot rebuild what nobody saw.** File states between two observations show up as a gap, not a guess.
 - **It does not survive a dead disk without a copy.** That is what `men backup` and the Hub are for.
