@@ -1,11 +1,13 @@
 <p align="center">
-  <img src="docs/assets/hero.svg" alt="MEN — long-term memory for Claude Code" width="100%">
+  <img src="docs/assets/hero.svg" alt="MEN: Claude forgets. MEN doesn't. Long-term memory for Claude Code" width="100%">
 </p>
 
 <p align="center">
-  <b>Claude forgets everything when a session ends. MEN doesn't.</b><br>
-  It remembers your projects, your code as it was at every step, the decisions and why they were made,<br>
-  the people, servers and sites you work with — and you. Then it hands Claude exactly what matters, right when it matters.
+  <b>Claude wakes up every session with amnesia. MEN does the heavy lifting.</b><br>
+  Every decision and the reason behind it. Every version of your code. Every person, server and secret.<br>
+  Carried from session to session, and dropped in front of Claude the moment it matters.<br>
+  About to break a rule you set last month? <b>MEN steps in before the push.</b><br><br>
+  <i>Your disk, not our cloud. No new habits. No “as I mentioned earlier”. Never skips memory day.</i> 💪
 </p>
 
 <p align="center">

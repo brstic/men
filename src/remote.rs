@@ -1242,14 +1242,14 @@ fn bearer(req: &Req) -> Option<String> {
     req.headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))).map(|v| v.trim().to_string())
 }
 
-const LOGIN: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MEN Hub</title>
+const LOGIN: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MEN Hub</title><link rel="icon" type="image/svg+xml" href="/icon.svg">
 <style>:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,system-ui,sans-serif;background:radial-gradient(1200px 600px at 50% -10%,#e9e4ff 0,#f5f5f7 55%);color:#1d1d1f}
 @media(prefers-color-scheme:dark){body{background:radial-gradient(1200px 600px at 50% -10%,#2a2342 0,#0b0b0f 55%);color:#f5f5f7}.card{background:rgba(28,28,32,.8)!important;border-color:#2c2c30!important}input{background:#111!important;color:#f5f5f7!important;border-color:#333!important}}
 .card{width:min(380px,88vw);padding:36px 32px;border-radius:22px;background:rgba(255,255,255,.82);backdrop-filter:blur(20px);border:1px solid #e5e5ea;box-shadow:0 20px 60px rgba(0,0,0,.08);text-align:center}
-.logo{width:56px;height:56px;margin:0 auto 14px;border-radius:16px;background:linear-gradient(135deg,#7c5cff,#2fb5ff);box-shadow:0 8px 24px rgba(124,92,255,.35)}
+.logo{display:block;width:88px;height:88px;margin:0 auto 14px;border-radius:20px;box-shadow:0 8px 24px rgba(124,92,255,.35)}
 h1{font-size:24px;margin:0 0 6px;letter-spacing:-.02em}p{margin:0 0 22px;color:#86868b}input{width:100%;box-sizing:border-box;padding:12px 14px;border-radius:12px;border:1px solid #d2d2d7;font:inherit;margin-bottom:12px}
 button{width:100%;padding:12px;border:0;border-radius:12px;background:#0071e3;color:#fff;font:600 15px/1 inherit;cursor:pointer}.err{color:#ff3b30;margin:-8px 0 12px;font-size:13px}</style></head>
-<body><form class="card" method="post" action="/login"><div class="logo"></div><h1>MEN Hub</h1><p>Your memory, on your server.</p>__ERR__<input name="token" type="password" placeholder="Access token (men_…)" autocomplete="current-password" autofocus><button>Sign in</button></form></body></html>"#;
+<body><form class="card" method="post" action="/login"><img class="logo" src="/icon.svg" alt=""><h1>MEN Hub</h1><p>Your memory, on your server.</p>__ERR__<input name="token" type="password" placeholder="Access token (men_…)" autocomplete="current-password" autofocus><button>Sign in</button></form></body></html>"#;
 
 fn handle_hub(mut s: TcpStream, secure_default: bool) -> Result<()> {
     s.set_write_timeout(Some(Duration::from_secs(60)))?;
@@ -1300,6 +1300,9 @@ fn handle_hub(mut s: TcpStream, secure_default: bool) -> Result<()> {
             return respond(&mut s, 401, "text/html; charset=utf-8", "", LOGIN.replace("__ERR__", "<div class=\"err\">That token is not valid.</div>").as_bytes());
         }
         return respond(&mut s, 200, "text/html; charset=utf-8", "", LOGIN.replace("__ERR__", "").as_bytes());
+    }
+    if path == "/icon.svg" {
+        return respond(&mut s, 200, "image/svg+xml", "", crate::ui::ICON.as_bytes());
     }
     if path == "/logout" {
         return respond(&mut s, 303, "text/plain", "Set-Cookie: men_hub=; Path=/; Max-Age=0\r\nLocation: /login\r\n", b"");

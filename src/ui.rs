@@ -15,6 +15,7 @@ use crate::store::{self, Store};
 use crate::util::{iso, now_ms};
 
 const PAGE: &str = include_str!("ui.html");
+pub const ICON: &str = include_str!("../docs/assets/icon.svg");
 static TOKEN: OnceLock<String> = OnceLock::new();
 
 fn q(conn: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<Value> {
@@ -890,6 +891,9 @@ fn impact(st: &Store) -> Value {
 
 fn route(method: &str, path: &str, query: &str, token_ok: bool, local: bool) -> (u16, &'static str, Vec<u8>) {
     let js = |v: Value| (200u16, "application/json; charset=utf-8", serde_json::to_vec(&v).unwrap_or_default());
+    if path == "/icon.svg" {
+        return (200, "image/svg+xml", ICON.as_bytes().to_vec());
+    }
     if path == "/" || path == "/index.html" {
         return (200, "text/html; charset=utf-8", PAGE.replace("__MEN_TOKEN__", TOKEN.get().map(|s| s.as_str()).unwrap_or("")).into_bytes());
     }
