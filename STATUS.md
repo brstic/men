@@ -4,6 +4,13 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
+## README and icon (2026-12-23)
+
+- The icon (`docs/assets/icon.svg`: a brain with a chad face) is the logo of the web UI, the browser tab and the Hub's sign-in page (`/icon.svg`).
+- README rewritten; every claim checked against the code or `docs/BENCHMARKS.md`. Wrong before: Rust listed among the languages with
+  symbols (it is stored as text), 13 MCP tools (14), 83 % of must-have records shown (73 % when repeated), 193 labelled questions (273).
+- Screenshots come from an invented store, never from a real one.
+
 ## Changes 2026-12-23: reminders, end dates, learning from use (schema unchanged, v9)
 
 Three ideas taken from another assistant's memory. Measurements: `benchmarks/reliability/README.md`.

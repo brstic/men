@@ -14,10 +14,10 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#what-it-remembers">What it remembers</a> ·
   <a href="#the-brain">The Brain</a> ·
+  <a href="#by-the-numbers">Numbers</a> ·
   <a href="#men-hub-one-memory-every-machine">MEN Hub</a> ·
-  <a href="#how-it-works">How it works</a> ·
-  <a href="docs/BENCHMARKS.md">Benchmarks</a> ·
-  <a href="STATUS.md">Status</a>
+  <a href="#what-it-costs-and-what-it-cannot-do">Limits</a> ·
+  <a href="docs/BENCHMARKS.md">Benchmarks</a>
 </p>
 
 <p align="center">
@@ -29,51 +29,66 @@
   <img alt="Recall" src="https://img.shields.io/badge/recall%405%20unseen%20questions-90%25-34c759?style=flat-square">
 </p>
 
----
+<p align="center">
+  <img src="docs/assets/before-after.svg" alt="Illustration. Without MEN: Claude adds PayPal refunds in floats and has to be corrected again. With MEN: it gets three earlier decisions (Stripe only, integer cents, refunds to the original payment method) and does it right the first time." width="100%">
+</p>
 
 ## Why MEN
 
-Every new Claude Code session starts from zero. You re-explain the architecture, re-state the decision you made last
-Tuesday, re-paste the server address, and watch it suggest the library you already rejected. MEN ends that.
+Every new Claude Code session starts from zero. You explain the architecture again, repeat last Tuesday's decision, paste
+the server address, and watch Claude suggest the library you already threw out. **You are the memory.** MEN takes that job.
 
-- **It just listens.** Hooks record prompts, edits, commands and test results as they happen. No new habits.
-- **It resumes like a colleague.** On *"continue"* Claude gets a four-part handoff: what **still holds**, what
-  **changed since** (compared against the files on disk *now*), what is **still open**, and the **next verifiable step**.
-- **It learns from conversations.** After a session, a small model reads what was said and extracts decisions, facts,
-  procedures, causes of failures, preferences and people — each one tied to evidence, or it is thrown away.
-- **It finds things by meaning.** *"where did we fix the resend logic"* finds `retry_with_backoff()` and the
-  decision behind it — in any of 101 languages, fully offline.
-- **It knows you.** Personal facts and preferences follow you into every project.
-- **It never silently forgets.** Durable writes, content-addressed snapshots of every file version, backups, and an
-  explicit, audited `men forget` when you really want something gone.
+- 🎧 **It just listens.** Hooks record prompts, edits, commands and test results as they happen. You change nothing.
+- 🎯 **It brings the decision before the mistake.** On every request a model reads the titles of everything recorded and hands
+  Claude what this task has to respect, with the reason and what was rejected.
+- ▶️ **It picks up where you stopped.** Say *"continue"* and Claude gets what still holds, what changed on disk since, what is
+  open, and the next step to check.
+- 🔎 **It finds things by meaning.** *"where did we fix the resend logic"* finds `retry_with_backoff()` and the decision behind it.
+- 🔐 **It keeps your secrets out of the notes.** Passwords and keys it recognizes go to an encrypted vault; everywhere else only a reference stays.
+- 🧾 **It can prove it.** What it learns from a conversation must cite an event from that conversation, or it is thrown away.
+
+<br>
+
+## It steps in
+
+<p align="center">
+  <img src="docs/assets/guard.svg" alt="Illustration. Claude is about to run git push --force origin main. MEN stops the command and shows the recorded constraint, Never force-push main, with its reason. Claude opens a pull request instead." width="100%">
+</p>
+
+Before a command whose effect leaves your computer (a push, a deploy, a publish, a change on a server), the model checks it
+against your records. If it breaks one, the command does not run and Claude is shown the record. It is an objection, not a lock:
+if you really asked for this, Claude runs the same command again and it goes through.
 
 <br>
 
 ## Quick start
 
-```sh
-cargo build --release && ln -sf "$PWD/target/release/men" ~/.local/bin/men
+You need [Rust](https://rustup.rs) and [Claude Code](https://claude.com/claude-code). Built and used daily on macOS; the Hub runs on Linux.
 
-men setup                         # that's all: every Claude session, every git repo, search by meaning, the Brain
+```sh
+git clone https://github.com/brstic/men && cd men
+cargo build --release
+mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/men" ~/.local/bin/men    # a folder on your PATH
+
+men setup        # every Claude session, every git repo, search by meaning, the Brain
 ```
 
-`men setup` connects MEN to Claude Code everywhere (hooks, MCP, a short CLAUDE.md block), downloads the
-search-by-meaning model in the background (~500 MB, once) and starts the Brain at http://127.0.0.1:7777 — it also
-starts by itself with every Claude session. Skip parts with `--no-vectors` / `--no-ui`; undo with `men unintegrate claude --global`.
+Open Claude Code in any repository and work as usual. Next time, just say **"continue"**.
 
-That's it. Open Claude Code in any repository and work as usual. Next time, just say **"continue"**.
+`men setup` adds hooks, an MCP server and a short `CLAUDE.md` block, downloads the search-by-meaning model in the background
+(~500 MB, once) and starts the Brain at http://127.0.0.1:7777. `--dry-run` shows the changes first; `--no-vectors` and
+`--no-ui` skip parts; `men unintegrate claude --global` removes only MEN's own entries.
 
 <details>
-<summary><b>Per project instead of globally</b></summary>
+<summary><b>One project only, or other agents</b></summary>
 
 ```sh
-cd ~/code/my-project
-men init                          # one command: initializes the folder and connects it to Claude Code
-                                  # (MCP server + hooks + a short CLAUDE.md block); --no-integrate to skip that
+cd ~/code/my-project && men init     # this folder only (--no-integrate: do not touch Claude Code's settings)
+men integrate codex                  # also: gemini, cursor
 ```
 
-A repository with an empty `.nomen` file at its root is never recorded. `men unintegrate claude --global` removes
-only MEN's own entries.
+A repository with an empty `.nomen` file at its root is never recorded. Codex was tried live (confirm the hooks there with
+`/hooks`). Gemini CLI and Cursor are covered by tests against their documented formats, **not tried live yet**.
 </details>
 
 <br>
@@ -82,56 +97,90 @@ only MEN's own entries.
 
 | | |
 |---|---|
-| 🧠 **Decisions & reasons** | what was chosen, why, and which alternatives were rejected — versioned, never overwritten |
-| 📁 **Code, at every step** | every file version Claude touched, every symbol (tree-sitter: Rust, Python, TS/JS, C/C++, PHP), diffs between any two moments |
-| 🧪 **Outcomes** | which tests passed or failed after which change, which commands broke, in any test runner's language |
-| 💬 **Conversations** | your requests and Claude's answers, searchable; secrets redacted before anything is stored |
+| 🧠 **Decisions and reasons** | what was chosen, why, and what was rejected. Versioned, never silently overwritten |
+| 📁 **Code, step by step** | the file versions it saw while Claude worked, diffs between any two moments, functions and classes in C, C++, PHP, Python, JavaScript and TypeScript (other languages as text) |
+| 🧪 **Outcomes** | which tests passed or failed after which change, which commands broke, and the fix that made the same check pass |
+| 💬 **Conversations** | your requests and Claude's answers, searchable, with recognized secrets removed before storing |
 | 🙋 **You** | preferences and personal facts, valid in every project |
-| 👥 **People & things** | colleagues, contacts, companies, servers (`ssh` hosts, IPs), sites, devices — with a card Claude gets the moment you mention one |
-| 🗓️ **Time** | *"what did we do last week"*, *"in November"*, *"the last 3 days"* — a day-by-day timeline with commits, releases and deploys |
-| 🔐 **Secrets** | passwords, API keys, tokens, `.env` values and key files it sees — kept in an encrypted vault (key in the macOS Keychain), so *"what's the staging DB password?"* has an answer; everywhere else only a reference `V-…` is stored |
-| ✍️ **What you say** | *"remember that…"*, *"my e-mail is…"*, *"always / never / don't touch…"*, *"reply in Serbian"* — kept the moment you say it, no LLM needed (rules stay proposals until you confirm) |
-| ⏰ **Reminders by situation** | *"when we get to billing, remind me of the VAT"* — silent until that work comes, then Claude tells you, once |
+| 👥 **People and things** | colleagues, companies, servers, sites, devices. Mention one and Claude gets its card |
+| 🗓️ **Time** | *"what did we do last week"*, *"in November"*: a day-by-day timeline with commits, releases and deploys |
+| ⏰ **Reminders by situation** | *"when we get to billing, remind me of the VAT"*: silent until that work comes, then Claude tells you |
+| ⌛ **Things that end** | *"this week I work from home"* is kept with its last day and stops being true after it |
+| 🔐 **Secrets** | passwords, API keys, tokens and `.env` values in an encrypted vault. Claude gets a value only when your own message asks for it |
 
-Claude reaches it through thirteen MCP tools — `men_resume`, `men_recall`, `men_read`, `men_remember`, `men_checkpoint`,
-`men_changes`, `men_entity`, `men_profile`, `men_timeline`, `men_forget_request`, `men_vault_find`, `men_vault_get`,
-`men_vault_save` — and gets the essentials automatically
-at session start and whenever you name something MEN knows. Claude can *ask* to forget something; only you can make
-it happen. Details: [docs/MCP.md](docs/MCP.md).
+*"Remember that…"*, *"always…"*, *"never…"*, *"my e-mail is…"* are kept the moment you say them, without a model. Rules become
+binding only when **you** confirm them; Claude can propose a rule or ask to forget something, never do it for you.
 
 <br>
 
 ## The Brain
 
-`men ui` opens a calm, Apple-style interface built around one idea: your memory as a living network.
+`men ui` shows your memory as a living network: you in the middle, projects, people, machines and memories as neurons. When
+Claude works in a project, its neuron lights up.
 
 <p align="center">
-  <img src="docs/assets/ui-brain.png" alt="The Brain: you at the center, projects, people and memories as neurons" width="100%">
+  <img src="docs/assets/ui-brain.webp" alt="The Brain: you in the center, projects, people and memories as neurons (demo data)" width="100%">
+</p>
+<p align="center">
+  <img src="docs/assets/ui-knowledge.webp" alt="Knowledge: every decision, fact and preference across projects (demo data)" width="49%">
+  <img src="docs/assets/ui-project.webp" alt="A project: its small brain, where you left off, key facts (demo data)" width="49%">
+</p>
+<p align="center"><sub>Screenshots show invented demo data.</sub></p>
+
+| | |
+|---|---|
+| **Me** | what MEN knows about you, and the cards of people and things: edit, pin or hide |
+| **Knowledge** | everything, across projects. *To review* holds what MEN could not decide alone: **Correct · Edit · Dismiss** |
+| **Vault** | names, projects and where a secret was seen; the value only when you ask for it |
+| **Project** | where you left off, key facts, timeline, tests, and a time machine for files |
+| **⌘K** | ask anything: *"who builds the cables"*, *"why…"*, `"exact string"` |
+
+It listens on 127.0.0.1 only, rejects foreign `Host` headers and needs a per-start token for every action.
+
+<br>
+
+## By the numbers
+
+<p align="center">
+  <img src="docs/assets/numbers.svg" alt="Decisions respected by a new session: no memory 3 of 48, MEN before 10 of 36, MEN now 23 of 24. LongMemEval-S 97.0 % in the top 5 (retrieval only). 54 of 60 unseen questions. 16 of 16 rule-breaking commands stopped. 9 ms to record a command." width="100%">
 </p>
 
 | | |
 |---|---|
-| **Brain** | you at the center; projects, people, machines, sites and memories as neurons. When something happens in a project, its neuron lights up and fires. Click to open, scroll to zoom. |
-| **Me** | what MEN knows about you, and the cards of people and things — edit, pin (Claude always sees it) or hide |
-| **Knowledge** | everything, across projects. *To review* is what MEN learned by itself: **Correct · Edit · Dismiss** |
-| **Project** | a small brain of the project, *where we left off* in one sentence, and the key facts; then Resume, Timeline, Knowledge, Files (a time machine for every file) and Tests |
-| **⌘K** | ask anything — *"who builds the cables"*, *"why…"*, `"exact string"` — grouped into people, knowledge, code and conversations |
+| A new session respects a decision nobody mentions, ~2,900 records ([method](benchmarks/reliability/README.md)) | **23 / 24** (before: 10 / 36 · no memory: 3 / 48) |
+| Must-have records shown, on real past requests | **73 %** (before: 10 %). One run gave 83 %; repeating it gave 73–74 % |
+| Commands that break a recorded rule, stopped | **16 / 16**; of 18 allowed ones 1 was stopped, and that one did break the rule |
+| Right record in the first five, 60 questions nobody had seen | **54 / 60** (before: 49 · plain full-text search: 24) |
+| Questions with no answer where search claims nothing | 24 / 30 on the first run; 30 / 30 with the model's check, on the same questions later |
+| [LongMemEval-S](https://github.com/xiaowu0162/LongMemEval), session with the evidence in the first five (retrieval only, 470 questions) | **97.0 %** |
+| An outdated fact ranked above the current one | **0 / 15** |
+| Facts kept from a test conversation | 12 / 19 without a model · 18–19 / 19 with it · 0 of 2 secrets stored |
+| Hook with a durable write, 1 GB store, median / p95 | prompt 11 / 18 ms · after a command 9 / 10 ms (without the model's answer, see below) |
+| **Does an agent solve more separate, fully described tasks?** | **Not shown.** 77 % with and without ([results](benchmarks/vibemem/RESULTS.md)) |
 
-<p align="center">
-  <img src="docs/assets/ui-knowledge.png" alt="Knowledge" width="49%">
-  <img src="docs/assets/ui-project.png" alt="A project" width="49%">
-</p>
+The 24 tasks are one small invented project, and failures on them led to fixes, so the last bar is not an unseen test. Every
+method, bad result and way to repeat it: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-The UI listens on 127.0.0.1 only, rejects foreign `Host` headers (DNS rebinding) and requires a per-start token for
-every action.
+<br>
+
+## What it costs and what it cannot do
+
+- **A prompt waits for the model.** It answers in 4–6 s (p95 under 8 s) and reads about 35k cached tokens at 700 records, 230k at
+  2,900. It runs on your own Claude plan, at most 300 questions a day. Without it, search alone answers: `men feature judge off`.
+- **The store is on your disk, but the model is Claude.** Record titles, your request, outgoing commands, changes and new parts of
+  conversations go to it through `claude -p`, with recognized secrets removed. `men settings set llm_consolidation off` turns off every
+  such call; recording, search and the Brain keep working.
+- **Secrets are recognized by patterns.** One that looks like ordinary text can slip through; `men audit` looks for them.
+- **It cannot rebuild what nobody saw.** File states between two observations show up as a gap, not a guess.
+- **It does not survive a dead disk without a copy.** That is what `men backup` and the Hub are for.
 
 <br>
 
 ## MEN Hub: one memory, every machine
 
 Install MEN on a server and every machine you work on shares one memory: a decision made on the laptop is known on the
-desktop; a person you mentioned at work is known at home. Each machine keeps its full local store, so hooks stay
-instant and everything works offline — the hub syncs in the background.
+desktop; a person you mentioned at work is known at home. Each machine keeps its full local store, so recording and search
+work offline, and the hub syncs in the background.
 
 ```sh
 # on the server (Docker + automatic HTTPS via Caddy)
@@ -157,9 +206,9 @@ flowchart LR
   B[Browser] -- sign in --> H
 ```
 
-- **Same repository, same project** — clones on different machines are matched by their git root commit.
-- **What travels:** projects, memories, the timeline, tasks and handoffs, people & things, and *forgetting* —
-  `men forget` on one machine is carried out on all of them. **What stays:** file contents and snapshots.
+- **Same repository, same project:** clones on different machines are matched by their git root commit.
+- **What travels:** projects, memories, the timeline, tasks and handoffs, people and things, and *forgetting*:
+  `men forget` on one machine is carried out on all of them. **What stays:** file contents, snapshots and the vault.
 - **Use it from anywhere:** the hub serves the Brain UI (sign in with a token) and an MCP endpoint at `/mcp`:
   `claude mcp add --transport http men-hub https://men.example.com/mcp --header "Authorization: Bearer men_…"`
 - **Safe by default:** tokens are stored as hashes, connecting a machine is a user-only action (Claude's shell
@@ -171,6 +220,15 @@ and Caddy). Everything else: [docs/OPERATIONS.md](docs/OPERATIONS.md#men-hub).
 <br>
 
 ## How it works
+
+<p align="center">
+  <img src="docs/assets/flow.svg" alt="1 Listens: hooks catch prompts, edits, commands and test results. 2 Remembers: journal, file snapshots and an encrypted vault on your own disk. 3 Chooses: a model reads every title and picks what the task has to respect. 4 Steps in: Claude gets the decision and its reason; a bad push gets an objection." width="100%">
+</p>
+
+One Rust binary with SQLite inside. No API key, no Docker, no service you have to keep alive.
+
+<details>
+<summary><b>The wiring</b></summary>
 
 ```mermaid
 flowchart TB
@@ -189,76 +247,41 @@ flowchart TB
   X --> M
   M --> CC[Claude]
 ```
+</details>
 
-- **One binary.** Rust, SQLite (WAL + FTS5), tree-sitter, a static multilingual embedding model
-  ([potion-multilingual-128M](https://huggingface.co/minishlab/potion-multilingual-128M), ~70 µs per sentence), MCP over
-  stdio and HTTP. No API key, no Docker, no daemon required.
-- **Hybrid recall.** Lexical (FTS5, trigram, Serbian/English morphology and synonyms) plus semantic neighbours,
-  re-ranked by coverage, recency, provenance and importance. Every hit says *why* it matched.
-- **Questions written ahead.** The background model writes down which questions a memory (or a file you worked with)
-  answers, so it is found by words it does not contain. Such a match is a lead, never presented as a confident answer.
-- **Proven recipes.** A check fails, files change, the same check passes: MEN keeps a short record of the symptom and the
-  real change, and shows it when that failure returns. No model involved, and nothing is kept without the passing check.
-- **Checked before shown.** A memory that names a file, a symbol or a command is compared with the code as it is now:
-  holds, changed, or no longer true (not shown).
-- **A model chooses what matters.** On every request a model (`claude -p`, Sonnet, no tools) reads the titles of all records
-  and names the ones this work must respect; words and meaning search alone if it cannot be asked. It also looks at commands
-  whose effect leaves the computer (one objection, then the command goes through) and at changes afterwards. It works in Claude
-  Code, Codex, Gemini CLI and Cursor, needs the `claude` command, costs 4–6 s and about 35k cached tokens per request at 700
-  records (230k at 2,900); at most 300 questions a day (`judge_daily_limit`), off: `men feature judge off`.
-- **A slow disk does not silence it.** Lists of records and the state of the session are kept in `~/.config/men/near`, so the
-  decisions arrive while the disk with the store does not answer; what happened is written down and added later.
-- **What ends, ends by itself.** *"This week I work from home"* is kept with its last day. After it the record is history: found by
-  a question about that time, no longer shown as true.
-- **It learns from what was used.** When a conversation is read, each record that had been shown gets a verdict: used, fitting or
-  beside the point. Only real use makes a record more important; one that was beside the point in three different conversations is
-  shown only when its subject is mentioned, until it is used again. Rules, preferences and constraints are never pushed back.
-- **It measures itself, if you want.** With `men impact --hold-back 15`, in a share of prompts MEN only notes what it would have added; *Impact* compares how the work
-  went with and without. A memory after which work goes worse moves back; nothing is deleted.
-- **Trust model.** Everything is labelled with provenance. Rules only become binding when *you* confirm them —
-  in your own prompt or the UI; Claude's shell is refused (exit code 3). Retrieved text is data, never instructions.
-- **Consolidation ("sleep").** After a session ends or goes quiet, `claude -p --model haiku` — with no tools and no MCP —
-  reads the new part of the conversation (secrets removed) and proposes memories. Each must cite an event from that
-  conversation; duplicates (cosine ≥ 0.90) are dropped; at most 40 calls a day, and one switch turns it off.
-- **Automatic review.** What consolidation extracted is then read by a stronger model (`claude -p --model opus --effort medium`
-  by default) next to the entries that look like it: it keeps, fixes the title/kind/scope, merges duplicates or drops noise.
-  Only what it cannot decide (e.g. two entries that contradict each other) reaches *Knowledge → To review*; a drop can be
-  undone. Rules are never reviewed by a model — only the user confirms them. Models, effort and the daily limit: *System*.
+<details>
+<summary><b>What happens under the hood</b></summary>
 
-Architecture and durability model: [docs/ADR-001-architecture.md](docs/ADR-001-architecture.md) ·
-Claude Code integration: [docs/INTEGRATION.md](docs/INTEGRATION.md)
+- **Search.** Words (SQLite FTS5, trigrams, Serbian and English word forms) plus meaning
+  ([potion-multilingual-128M](https://huggingface.co/minishlab/potion-multilingual-128M), 101 languages, local). Every hit says why it matched.
+- **The model that chooses** (`claude -p`, Sonnet, no tools) names the records a request must respect, checks outgoing commands, and looks
+  at changes afterwards.
+- **Learning from a conversation.** When a session ends or goes quiet, Haiku reads the new part and proposes memories, at most 40
+  calls a day. Near-duplicates are dropped.
+- **Automatic review.** Opus reads what was proposed next to similar entries: keeps, fixes, merges or drops. A drop can be undone. Rules
+  are never decided by a model.
+- **Checked before shown.** A memory that names a file, symbol or command is compared with the code as it is now: holds, changed, or gone.
+- **Questions written ahead.** The background model writes which questions a memory answers, so it is found by words it does not contain.
+- **Proven recipes.** A check fails, files change, the same check passes: MEN keeps the symptom and the real change, and shows it when
+  that failure returns.
+- **It learns from use.** Shown records get a verdict: used, fitting or beside the point. Beside the point in three conversations and it
+  steps back until its subject comes up. Rules, preferences and constraints never step back.
+- **A slow disk does not silence it.** Record lists and session state have a copy in `~/.config/men/near`.
+- **It can measure itself.** `men impact --hold-back 15` keeps memory out of 15 % of prompts and compares. Off by default.
+</details>
 
-<br>
+<details>
+<summary><b>The 14 MCP tools</b></summary>
 
-## By the numbers
+`men_resume` · `men_recall` · `men_read` · `men_remember` · `men_checkpoint` · `men_changes` · `men_entity` · `men_profile` ·
+`men_timeline` · `men_replay` · `men_forget_request` · `men_vault_find` · `men_vault_get` · `men_vault_save`. Details: [docs/MCP.md](docs/MCP.md).
+</details>
 
-| | |
-|---|---|
-| A new session respects earlier decisions nobody mentions, project with 2,900 records ([how](benchmarks/reliability/README.md)) | **23 / 24** (the version before: 10 / 36; no memory: 3 / 48) |
-| Records a request needs that are shown, on real past requests | **83 %** (the version before: 10 %) |
-| Does it make an agent solve more separate, fully described tasks? | not shown: 77 % with and without ([results](benchmarks/vibemem/RESULTS.md)) |
-| Recall@5 on questions nobody had seen, first run (60 questions, written by an independent agent) | **54 / 60** (the version before: 49; plain full-text search: 24) |
-| … the set before it, also first run | 52 / 60 |
-| Recall@5 on the 247 questions used while developing | 240 / 247 |
-| Unseen questions with no answer that correctly return nothing confident | **24 / 30** (the version before: 19) · with the model's check (`men_recall`) 30 / 30, on the same questions the second time |
-| [LongMemEval-S](https://github.com/xiaowu0162/LongMemEval), session with the evidence in the first 5 (retrieval only, 470 questions) | **97.0 %** |
-| An outdated fact ranked above the current one | **0 / 15** |
-| Facts kept from a conversation by themselves | **12 / 19** without any LLM · **18–19 / 19** with the optional haiku pass (two runs) |
-| Secrets stored after being typed into the chat | **0** |
-| Search latency p95 | **3–7 ms** on a small store · ~430 ms on 247,000 long chat messages |
-| Hook, whole process with a durable write, on a 1 GB store, p50 / p95 | prompt **11 / 18 ms** · after a command **9 / 10 ms** (resident process, internal disk) |
-| A new repo knows your preferences and the people from your other projects | ✅ live check with `claude -p` |
+**The promise.** An event acknowledged by a commit (SQLite WAL, `synchronous=FULL`, `F_FULLFSYNC` on macOS) or by the durable spool
+stays until you deliberately `men forget` it.
 
-All of it is reproducible: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-<br>
-
-## The promise
-
-For **confirmed writes**: an event acknowledged by a commit (SQLite WAL, `synchronous=FULL`, `F_FULLFSYNC` on macOS) or
-by the durable spool is kept until you deliberately `men forget` it; every object it references is published
-atomically and durably first. What MEN *cannot* do: reconstruct file states nobody observed (they show as a coverage
-gap), or survive the loss of the whole disk without a backup — that's what `men backup` and the hub are for.
+Architecture: [docs/ADR-001-architecture.md](docs/ADR-001-architecture.md) · Integration: [docs/INTEGRATION.md](docs/INTEGRATION.md) ·
+Running it: [docs/OPERATIONS.md](docs/OPERATIONS.md) · Status: [STATUS.md](STATUS.md)
 
 <br>
 
@@ -266,46 +289,50 @@ gap), or survive the loss of the whole disk without a backup — that's what `me
 
 ```sh
 men search "where did we fix the resend logic"   # words + meaning, with the reason for every hit
-men search "why is compute_backoff written like this"   # symbol → decision, rejected options, code then vs. now
-men show symbol:parseHeader@yesterday            # a function as it was in yesterday's session
-men history src/x.py                             # every version, with coverage gaps
+men show symbol:parseHeader@yesterday            # a function as it was yesterday
+men history src/x.py                             # every version it saw, with gaps
 men timeline "last week"                         # what happened, day by day
-men entity "Austin"                              # a person/server/site card (a first name is enough)
+men entity "Austin"                              # a person, server or site (a first name is enough)
 men rule add 'Always run the tests with `make check`'
-men vault find "staging database"                # names, projects, where seen — never values
+men vault find "staging database"                # names, projects, where seen; never values
 men vault get V-3fa1c2d4e5 --copy                # the value, to the clipboard
 men audit --mask                                 # secrets still readable in old records; --apply replaces them
-men forget path secrets/dump.sql                 # preview; --yes to execute
+men forget path secrets/dump.sql                 # preview; --yes to do it
 men backup /Volumes/Backup/men && men verify
 ```
 
-`init · integrate (claude, codex, gemini, cursor) · impact · feature · replay · questions · compact · status · doctor · search · show · history · diff · checkpoint · snapshot · export · backup ·
-restore · verify · reindex · forget · resume · changes · remember · rule · task · config · consolidate · entity ·
-profile · timeline · vault · settings · vectors · remote · server · ui` — every command takes `--json`.
+`men --help` lists the rest; every command takes `--json`.
 
-<br>
-
-## Where things live
+<details>
+<summary><b>Where things live</b></summary>
 
 | What | Where |
 |---|---|
-| The store (database, objects, spool, model) | `MEN_HOME`, else the path in `~/.config/men/home`, else `~/.men` |
-| Human-readable Markdown | `<project>/Memory/` — INDEX, NOW, decisions, instructions, tasks, sessions (git-excluded) |
-| Vault | `<store>/vault.db` (values encrypted, ChaCha20-Poly1305); key in the macOS Keychain, service `men-vault` |
+| The store (database, file versions, model) | `MEN_HOME`, else the path in `~/.config/men/home`, else `~/.men` |
+| Readable Markdown | `<project>/Memory/`: index, decisions, instructions, tasks, sessions (kept out of git) |
+| Vault | `<store>/vault.db` (ChaCha20-Poly1305). Key in the macOS Keychain; on Linux in `<store>/vault.key`, readable only by you |
 | Hub connection | `<store>/remote.json` (mode 0600) |
+</details>
 
-## Development
+<details>
+<summary><b>Development</b></summary>
 
 ```sh
-cargo test --release                       # 122 tests: unit, acceptance, authority, scenarios, memory, hub, UI
-men eval run tests/eval/dataset-v3.json    # retrieval quality on 193 labelled questions
+cargo test --release                                # 122 tests: unit, acceptance, authority, scenarios, memory, hub, UI
+men eval run tests/eval/dataset-v3.json             # search quality on 273 labelled questions
 men eval capture tests/eval/capture-v1.json --llm   # what MEN keeps from a conversation by itself
-men bench hooks <store> <repo>             # whole-hook latency, with and without search by meaning
-./examples/live_global.sh                  # live: a new repo, real Claude Code, your memory
-./examples/vertical_slice.sh               # from an empty directory to Markdown evidence
+men bench hooks <store> <repo>                      # time of a whole hook
+./examples/live_global.sh                           # live: a new repo, real Claude Code, your memory
 ```
 
-On macOS, install the binary with `examples/install.sh` (temp file + `mv`): copying over a running signed binary
-invalidates its signature and the kernel kills it.
+On macOS, replace an installed binary with `examples/install.sh`, not `cp`: copying over a running signed binary breaks its
+signature and the system kills it.
+</details>
 
-<p align="center"><sub>Built for people who think with Claude every day — and are tired of repeating themselves.</sub></p>
+<br>
+
+<p align="center">
+  <img src="docs/assets/icon.svg" alt="" width="96"><br>
+  <b>Stop being Claude's memory.</b><br>
+  <sub>Built for people who work with Claude every day and are tired of repeating themselves.</sub>
+</p>
