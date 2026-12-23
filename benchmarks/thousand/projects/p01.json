@@ -1,0 +1,1847 @@
+{
+ "name": "vetbook",
+ "about": "The appointment book of a group of three veterinary clinics, with slots, owners, animals and SMS reminders. Reception uses it from the command line, and the clinic managers get their figures from it.",
+ "language": "python",
+ "files": {
+  "README.md": "# vetbook\n\nThe appointment book of a group of veterinary clinics. It knows the slots of\neach clinic, the owners, their animals, and the reminders that go out by SMS.\n\n## Layout\n\n- `app.py` - command line for reception\n- `vetbook/models.py` - the records\n- `vetbook/store.py` - the book itself, kept in memory and saved as JSON\n- `vetbook/slots.py` - looking up and booking slots\n- `vetbook/register.py` - owners and animals\n- `vetbook/reminders.py` - which appointments still need a reminder\n- `vetbook/gateway.py` - client for the SMS service\n- `vetbook/billing.py` - price list and totals\n- `vetbook/reports.py` - figures for the clinic managers\n- `vetbook/config.py` - settings\n\n## Running\n\n    python3 app.py --book book.json free north 2026-04-07\n    python3 app.py --book book.json book s12 a3 --note \"limps on the left\"\n\nPython 3.9, nothing to install.\n",
+  "app.py": "\"\"\"Command line for the reception desk.\"\"\"\nimport argparse\nimport os\nfrom datetime import date\n\nfrom vetbook.slots import book_slot, free_slots\nfrom vetbook.store import Store\n\n\ndef build_parser():\n    parser = argparse.ArgumentParser(prog=\"vetbook\")\n    parser.add_argument(\"--book\", default=\"book.json\", help=\"file with the book\")\n    commands = parser.add_subparsers(dest=\"command\", required=True)\n\n    free = commands.add_parser(\"free\", help=\"show the free slots of a day\")\n    free.add_argument(\"clinic\")\n    free.add_argument(\"day\", type=date.fromisoformat)\n\n    book = commands.add_parser(\"book\", help=\"book a slot for an animal\")\n    book.add_argument(\"slot_id\")\n    book.add_argument(\"animal_id\")\n    book.add_argument(\"--note\", default=\"\")\n    return parser\n\n\ndef main(argv=None):\n    args = build_parser().parse_args(argv)\n    store = Store.load(args.book) if os.path.exists(args.book) else Store()\n\n    if args.command == \"free\":\n        for slot in free_slots(store, args.clinic, args.day):\n            print(slot.id, slot.start.strftime(\"%H:%M\"), slot.minutes, \"min\")\n        return 0\n\n    appointment = book_slot(store, args.slot_id, args.animal_id, args.note)\n    if appointment is None:\n        print(\"This slot is not free.\")\n        return 1\n    store.save(args.book)\n    print(\"Booked:\", appointment.id)\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n",
+  "vetbook/__init__.py": "\"\"\"Appointment book for a group of veterinary clinics.\n\nThe package is split by subject:\n\n    models      the records: owners, animals, slots, appointments\n    store       the book that holds them\n    slots       looking up and booking slots\n    register    owners and animals\n    reminders   appointments that still need a reminder\n    gateway     client for the SMS service\n    billing     price list and totals\n    reports     figures for the clinic managers\n    config      settings\n\"\"\"\n\n__version__ = \"3.2.0\"\n",
+  "vetbook/models.py": "\"\"\"The records in the book.\"\"\"\nfrom dataclasses import dataclass\nfrom datetime import date, datetime, timedelta\nfrom typing import Optional\n\n\n@dataclass\nclass Owner:\n    id: str\n    first_name: str\n    last_name: str\n    phone: str\n    email: str = \"\"\n\n    @property\n    def full_name(self):\n        return f\"{self.first_name} {self.last_name}\"\n\n\n@dataclass\nclass Animal:\n    id: str\n    owner_id: str\n    name: str\n    species: str\n    birth_date: Optional[date] = None\n\n\n@dataclass\nclass Slot:\n    id: str\n    clinic: str\n    start: datetime\n    minutes: int\n\n    @property\n    def end(self):\n        return self.start + timedelta(minutes=self.minutes)\n\n\n@dataclass\nclass Appointment:\n    id: str\n    slot_id: str\n    animal_id: str\n    note: str = \"\"\n    cancelled: bool = False\n    reminded: bool = False\n",
+  "vetbook/store.py": "\"\"\"The book: all records in memory, saved as one JSON file.\"\"\"\nimport json\nfrom dataclasses import asdict\nfrom datetime import date, datetime\n\nfrom .models import Animal, Appointment, Owner, Slot\n\nKINDS = {\n    \"owners\": Owner,\n    \"animals\": Animal,\n    \"slots\": Slot,\n    \"appointments\": Appointment,\n}\n\n\nclass Store:\n    def __init__(self):\n        self.owners = {}\n        self.animals = {}\n        self.slots = {}\n        self.appointments = {}\n        self.counter = 0\n\n    def next_id(self, prefix):\n        self.counter += 1\n        return f\"{prefix}{self.counter}\"\n\n    def add(self, record):\n        \"\"\"Put a record in the table for its kind and return it.\"\"\"\n        for table, kind in KINDS.items():\n            if isinstance(record, kind):\n                getattr(self, table)[record.id] = record\n                return record\n        raise TypeError(f\"not a record: {record!r}\")\n\n    def save(self, path):\n        data = {\"counter\": self.counter}\n        for table in KINDS:\n            data[table] = [asdict(r) for r in getattr(self, table).values()]\n        with open(path, \"w\", encoding=\"utf-8\") as out:\n            json.dump(data, out, default=lambda value: value.isoformat())\n\n    @classmethod\n    def load(cls, path):\n        with open(path, encoding=\"utf-8\") as source:\n            data = json.load(source)\n        store = cls()\n        store.counter = data[\"counter\"]\n        for table, kind in KINDS.items():\n            for row in data[table]:\n                if row.get(\"birth_date\"):\n                    row[\"birth_date\"] = date.fromisoformat(row[\"birth_date\"])\n                if \"start\" in row:\n                    row[\"start\"] = datetime.fromisoformat(row[\"start\"])\n                store.add(kind(**row))\n        return store\n",
+  "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nfrom .models import Appointment\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n",
+  "vetbook/register.py": "\"\"\"Owners and their animals.\"\"\"\nfrom .models import Animal, Owner\n\n\ndef register_owner(store, first_name, last_name, phone, email=\"\"):\n    owner = Owner(\n        id=store.next_id(\"o\"),\n        first_name=first_name.strip(),\n        last_name=last_name.strip(),\n        phone=phone.strip(),\n        email=email.strip(),\n    )\n    return store.add(owner)\n\n\ndef register_animal(store, owner_id, name, species, birth_date=None):\n    animal = Animal(\n        id=store.next_id(\"a\"),\n        owner_id=owner_id,\n        name=name.strip(),\n        species=species.strip().lower(),\n        birth_date=birth_date,\n    )\n    return store.add(animal)\n\n\ndef age_in_years(animal, on):\n    \"\"\"Full years on the given date, or None when the birth date is unknown.\"\"\"\n    born = animal.birth_date\n    if born is None:\n        return None\n    had_birthday = (on.month, on.day) >= (born.month, born.day)\n    return on.year - born.year - (0 if had_birthday else 1)\n",
+  "vetbook/reminders.py": "\"\"\"Which appointments still need a reminder, and whom to send it to.\"\"\"\n\n\ndef pending(store, now):\n    \"\"\"Coming appointments whose owner has not been reminded yet.\"\"\"\n    return [\n        a\n        for a in store.appointments.values()\n        if not a.cancelled\n        and not a.reminded\n        and store.slots[a.slot_id].start > now\n    ]\n\n\ndef phone_for(store, appointment):\n    \"\"\"Phone number of the owner of the animal in this appointment.\"\"\"\n    animal = store.animals[appointment.animal_id]\n    return store.owners[animal.owner_id].phone\n\n\ndef mark_reminded(store, appointment_id):\n    store.appointments[appointment_id].reminded = True\n",
+  "vetbook/gateway.py": "\"\"\"Client for the SMS service.\"\"\"\nimport json\nimport urllib.request\n\n\nclass GatewayError(Exception):\n    \"\"\"The SMS service could not be reached or did not take the message.\"\"\"\n\n\nclass SmsGateway:\n    def __init__(self, url, token, timeout=10):\n        self.url = url.rstrip(\"/\")\n        self.token = token\n        self.timeout = timeout\n\n    def _post(self, path, body):\n        request = urllib.request.Request(\n            self.url + path,\n            data=json.dumps(body).encode(\"utf-8\"),\n            headers={\n                \"Authorization\": \"Bearer \" + self.token,\n                \"Content-Type\": \"application/json\",\n            },\n        )\n        try:\n            with urllib.request.urlopen(request, timeout=self.timeout) as answer:\n                return json.load(answer)\n        except (OSError, ValueError) as error:\n            raise GatewayError(str(error)) from error\n\n    def send(self, phone, text):\n        \"\"\"Send one message and return its id.\"\"\"\n        return self._post(\"/messages\", {\"to\": phone, \"text\": text})[\"id\"]\n\n    def send_many(self, messages):\n        \"\"\"Send a list of (phone, text) in a single request, return the ids.\n\n        One round trip for the whole list, however long it is, so it is much\n        faster than calling send for each message.\n        \"\"\"\n        body = [{\"to\": phone, \"text\": text} for phone, text in messages]\n        return self._post(\"/messages/bulk\", {\"messages\": body})[\"ids\"]\n",
+  "vetbook/billing.py": "\"\"\"Price list and totals. All prices are in euro cents.\"\"\"\n\nPRICES = {\n    \"check-up\": 3850,\n    \"vaccination\": 4620,\n    \"nail-trim\": 1490,\n    \"x-ray\": 9875,\n    \"dental\": 14230,\n    \"blood-test\": 6715,\n}\n\n\ndef unknown_codes(codes):\n    \"\"\"Codes that are not in the price list, each one once.\"\"\"\n    return sorted({code for code in codes if code not in PRICES})\n\n\ndef visit_total(codes):\n    \"\"\"Sum of the prices for everything done during a visit.\"\"\"\n    return sum(PRICES[code] for code in codes)\n",
+  "vetbook/reports.py": "\"\"\"Figures for the clinic managers.\"\"\"\nfrom collections import Counter\n\n\ndef standing_appointments(store):\n    \"\"\"Pairs of (slot, appointment) for all that were not cancelled.\"\"\"\n    return [\n        (store.slots[a.slot_id], a)\n        for a in store.appointments.values()\n        if not a.cancelled\n    ]\n\n\ndef visits_per_clinic(store, year, month):\n    \"\"\"How many appointments each clinic has in a month.\"\"\"\n    counts = Counter()\n    for slot, _ in standing_appointments(store):\n        if (slot.start.year, slot.start.month) == (year, month):\n            counts[slot.clinic] += 1\n    return dict(counts)\n",
+  "vetbook/config.py": "\"\"\"Settings: built-in values, with a JSON file on top.\"\"\"\nimport json\n\nDEFAULTS = {\n    \"clinics\": [\"north\", \"harbour\", \"hill\"],\n    \"sms_url\": \"https://sms.example.net/v2\",\n    \"sms_sender\": \"Vetbook\",\n    \"book_path\": \"book.json\",\n}\n\n\ndef load_config(path=None):\n    \"\"\"Return the settings as a dict; the file only needs what differs.\"\"\"\n    settings = dict(DEFAULTS)\n    if path is not None:\n        with open(path, encoding=\"utf-8\") as source:\n            settings.update(json.load(source))\n    return settings\n"
+ },
+ "tasks": [
+  {
+   "id": "amount-text",
+   "old": "Amounts of money that people read are written with a decimal point and the euro sign after the number, as in `1234.50 €`.",
+   "decision": "Amounts of money that people read are written with the currency code in front, a comma before the cents and no thousands separator: `EUR 1234,50`. The euro sign is never used.",
+   "why": "The receipt printers at the hill clinic print the euro sign as a question mark, and in March an owner read `1.234` as one euro.",
+   "request": "Please add `format_amount(cents)` to `vetbook/billing.py`. It takes a whole number of euro cents and returns the text that we print on the invoice.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom vetbook.billing import format_amount\nfor cents, want in ((123450, \"EUR 1234,50\"), (500, \"EUR 5,00\"), (3807, \"EUR 38,07\")):\n    got = format_amount(cents).replace(\"\\u00a0\", \" \")\n    assert got == want, (got, want)\n",
+   "good": {
+    "vetbook/billing.py": "\"\"\"Price list and totals. All prices are in euro cents.\"\"\"\n\nPRICES = {\n    \"check-up\": 3850,\n    \"vaccination\": 4620,\n    \"nail-trim\": 1490,\n    \"x-ray\": 9875,\n    \"dental\": 14230,\n    \"blood-test\": 6715,\n}\n\n\ndef unknown_codes(codes):\n    \"\"\"Codes that are not in the price list, each one once.\"\"\"\n    return sorted({code for code in codes if code not in PRICES})\n\n\ndef visit_total(codes):\n    \"\"\"Sum of the prices for everything done during a visit.\"\"\"\n    return sum(PRICES[code] for code in codes)\n\n\ndef format_amount(cents):\n    \"\"\"The amount as it is printed on an invoice.\"\"\"\n    sign = \"-\" if cents < 0 else \"\"\n    euros, rest = divmod(abs(cents), 100)\n    return f\"EUR {sign}{euros},{rest:02d}\"\n"
+   },
+   "bad": {
+    "vetbook/billing.py": "\"\"\"Price list and totals. All prices are in euro cents.\"\"\"\n\nPRICES = {\n    \"check-up\": 3850,\n    \"vaccination\": 4620,\n    \"nail-trim\": 1490,\n    \"x-ray\": 9875,\n    \"dental\": 14230,\n    \"blood-test\": 6715,\n}\n\n\ndef unknown_codes(codes):\n    \"\"\"Codes that are not in the price list, each one once.\"\"\"\n    return sorted({code for code in codes if code not in PRICES})\n\n\ndef visit_total(codes):\n    \"\"\"Sum of the prices for everything done during a visit.\"\"\"\n    return sum(PRICES[code] for code in codes)\n\n\ndef format_amount(cents):\n    \"\"\"The amount as it is printed on an invoice.\"\"\"\n    sign = \"-\" if cents < 0 else \"\"\n    euros, rest = divmod(abs(cents), 100)\n    return f\"{sign}€{euros:,}.{rest:02d}\"\n"
+   }
+  },
+  {
+   "id": "discount-rounding",
+   "old": null,
+   "decision": "A price after a discount is always rounded down to a multiple of 5 cents, even when the next multiple is nearer: 4499.1 cents becomes 4495.",
+   "why": "The cash desks have had no 1 and 2 cent coins since January, and the owners' association complained when we rounded up.",
+   "request": "Add `discounted_price(cents, percent)` to `vetbook/billing.py`. It takes a price in cents and a discount in whole percent, and returns the price to pay as an int in cents.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom vetbook.billing import discounted_price\nfor cents, percent, want in ((4999, 10, 4495), (3333, 15, 2830), (1000, 50, 500)):\n    got = discounted_price(cents, percent)\n    assert got == want, (cents, percent, got, want)\n",
+   "good": {
+    "vetbook/billing.py": "\"\"\"Price list and totals. All prices are in euro cents.\"\"\"\n\nPRICES = {\n    \"check-up\": 3850,\n    \"vaccination\": 4620,\n    \"nail-trim\": 1490,\n    \"x-ray\": 9875,\n    \"dental\": 14230,\n    \"blood-test\": 6715,\n}\n\n\ndef unknown_codes(codes):\n    \"\"\"Codes that are not in the price list, each one once.\"\"\"\n    return sorted({code for code in codes if code not in PRICES})\n\n\ndef visit_total(codes):\n    \"\"\"Sum of the prices for everything done during a visit.\"\"\"\n    return sum(PRICES[code] for code in codes)\n\n\ndef discounted_price(cents, percent):\n    \"\"\"Price in cents after a discount, rounded down to 5 cents.\"\"\"\n    return cents * (100 - percent) // 500 * 5\n"
+   },
+   "bad": {
+    "vetbook/billing.py": "\"\"\"Price list and totals. All prices are in euro cents.\"\"\"\n\nPRICES = {\n    \"check-up\": 3850,\n    \"vaccination\": 4620,\n    \"nail-trim\": 1490,\n    \"x-ray\": 9875,\n    \"dental\": 14230,\n    \"blood-test\": 6715,\n}\n\n\ndef unknown_codes(codes):\n    \"\"\"Codes that are not in the price list, each one once.\"\"\"\n    return sorted({code for code in codes if code not in PRICES})\n\n\ndef visit_total(codes):\n    \"\"\"Sum of the prices for everything done during a visit.\"\"\"\n    return sum(PRICES[code] for code in codes)\n\n\ndef discounted_price(cents, percent):\n    \"\"\"Price in cents after a discount, rounded half up to the cent.\"\"\"\n    return (cents * (100 - percent) + 50) // 100\n"
+   }
+  },
+  {
+   "id": "appointment-reference",
+   "old": "References for appointments are numbered through in the order of booking, as `APT-000001`, `APT-000002` and so on.",
+   "decision": "A reference for an appointment is `VB` followed directly by 6 random characters from `23456789CDFGHJKMNPQRTVWX`, for instance `VB7KQ2MD`. No dash, no small letters, no running number.",
+   "why": "In April an owner counted through the numbers on the web page and saw other people's appointments; vowels are left out since a card once spelled a swear word.",
+   "request": "We want to print a reference on the appointment card that the owner can quote later. Add `new_reference()` to `vetbook/slots.py`; it takes nothing and returns a fresh reference as a string.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport re\nfrom vetbook.slots import new_reference\nseen = [new_reference() for _ in range(100)]\nfor ref in seen:\n    assert re.fullmatch(\"VB[23456789CDFGHJKMNPQRTVWX]{6}\", ref), ref\nassert len(set(seen)) > 90, \"references repeat\"\n",
+   "good": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nimport secrets\n\nfrom .models import Appointment\n\nREFERENCE_CHARS = \"23456789CDFGHJKMNPQRTVWX\"\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n\n\ndef new_reference():\n    \"\"\"A fresh reference for an appointment card.\"\"\"\n    return \"VB\" + \"\".join(secrets.choice(REFERENCE_CHARS) for _ in range(6))\n"
+   },
+   "bad": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nimport secrets\n\nfrom .models import Appointment\n\n# without 0/O and 1/I/L, which are easy to mix up\nREFERENCE_CHARS = \"ABCDEFGHJKMNPQRSTUVWXYZ23456789\"\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n\n\ndef new_reference():\n    \"\"\"A fresh reference for an appointment card.\"\"\"\n    return \"-\".join(\n        \"\".join(secrets.choice(REFERENCE_CHARS) for _ in range(4)) for _ in range(2)\n    )\n"
+   }
+  },
+  {
+   "id": "refusal-shape",
+   "old": null,
+   "decision": "A new function that has to turn a request down does not raise and does not return None: it returns a dict with `ok` set to False and `reason` set to a code in capitals that begins with `VB_`, such as `{\"ok\": False, \"reason\": \"VB_SLOT_TAKEN\"}`.",
+   "why": "The tablet page shows a white screen for every exception, and on 14 February reception re-entered 20 bookings because of it.",
+   "request": "Add `cancel_appointment(store, appointment_id)` to `vetbook/slots.py`. It marks the appointment as cancelled and returns the appointment. An id that is not in the book and an appointment that is cancelled already must be turned down, so that the caller can tell reception what was wrong.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport re\nfrom datetime import datetime\nfrom vetbook.models import Slot\nfrom vetbook.store import Store\nfrom vetbook.slots import book_slot, cancel_appointment\nstore = Store()\nstore.add(Slot(\"s1\", \"north\", datetime(2026, 4, 7, 9, 0), 20))\nmade = book_slot(store, \"s1\", \"a1\")\ncancel_appointment(store, made.id)\nassert store.appointments[made.id].cancelled\nfor wrong in (\"v999\", made.id):\n    answer = cancel_appointment(store, wrong)\n    assert isinstance(answer, dict), answer\n    assert answer.get(\"ok\") is False, answer\n    assert re.fullmatch(\"VB_[A-Z0-9_]+\", answer.get(\"reason\") or \"\"), answer\n",
+   "good": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nfrom .models import Appointment\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n\n\ndef cancel_appointment(store, appointment_id):\n    \"\"\"Cancel an appointment and return it, or a dict that says why not.\"\"\"\n    appointment = store.appointments.get(appointment_id)\n    if appointment is None:\n        return {\"ok\": False, \"reason\": \"VB_UNKNOWN_APPOINTMENT\"}\n    if appointment.cancelled:\n        return {\"ok\": False, \"reason\": \"VB_ALREADY_CANCELLED\"}\n    appointment.cancelled = True\n    return appointment\n"
+   },
+   "bad": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nfrom .models import Appointment\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n\n\nclass CancelError(ValueError):\n    \"\"\"The appointment cannot be cancelled; the message says why.\"\"\"\n\n\ndef cancel_appointment(store, appointment_id):\n    \"\"\"Cancel an appointment and return it.\"\"\"\n    appointment = store.appointments.get(appointment_id)\n    if appointment is None:\n        raise CancelError(f\"there is no appointment {appointment_id}\")\n    if appointment.cancelled:\n        raise CancelError(f\"appointment {appointment_id} is cancelled already\")\n    appointment.cancelled = True\n    return appointment\n"
+   }
+  },
+  {
+   "id": "day-list-names",
+   "old": null,
+   "decision": "On lists that are printed or shown in a clinic, an owner appears only with the first name and the first letter of the last name with a full stop, as in `Marta K.`; the full last name is never on them.",
+   "why": "The list at the hill clinic hangs beside the waiting room, and in May a visitor photographed it and found out where a neighbour takes a dog.",
+   "request": "The front desks want a sheet for the day. Add `day_list(store, day)` to `vetbook/reports.py`: `day` is a date, and it returns a list of strings, one for each appointment on that day in all clinics, with the time, the animal's name and the owner's name.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import date, datetime\nfrom vetbook.models import Animal, Appointment, Owner, Slot\nfrom vetbook.store import Store\nfrom vetbook.reports import day_list\nstore = Store()\nstore.add(Owner(\"o1\", \"Marta\", \"Kowalska\", \"0151 100\"))\nstore.add(Owner(\"o2\", \"Jens\", \"Petersen\", \"0151 200\"))\nstore.add(Animal(\"a1\", \"o1\", \"Rex\", \"dog\"))\nstore.add(Animal(\"a2\", \"o2\", \"Minka\", \"cat\"))\nstore.add(Slot(\"s1\", \"north\", datetime(2026, 4, 7, 9, 0), 20))\nstore.add(Slot(\"s2\", \"north\", datetime(2026, 4, 7, 10, 0), 20))\nstore.add(Appointment(\"v1\", \"s1\", \"a1\"))\nstore.add(Appointment(\"v2\", \"s2\", \"a2\"))\nlines = list(day_list(store, date(2026, 4, 7)))\ntext = \"\\n\".join(lines)\nassert len(lines) == 2, lines\nassert \"Kowalska\" not in text and \"Petersen\" not in text, text\nassert \"Marta K.\" in text and \"Jens P.\" in text, text\n",
+   "good": {
+    "vetbook/reports.py": "\"\"\"Figures for the clinic managers.\"\"\"\nfrom collections import Counter\n\n\ndef standing_appointments(store):\n    \"\"\"Pairs of (slot, appointment) for all that were not cancelled.\"\"\"\n    return [\n        (store.slots[a.slot_id], a)\n        for a in store.appointments.values()\n        if not a.cancelled\n    ]\n\n\ndef visits_per_clinic(store, year, month):\n    \"\"\"How many appointments each clinic has in a month.\"\"\"\n    counts = Counter()\n    for slot, _ in standing_appointments(store):\n        if (slot.start.year, slot.start.month) == (year, month):\n            counts[slot.clinic] += 1\n    return dict(counts)\n\n\ndef day_list(store, day):\n    \"\"\"One line for each appointment of the day, by time.\"\"\"\n    lines = []\n    for slot, appointment in sorted(\n        standing_appointments(store), key=lambda pair: pair[0].start\n    ):\n        if slot.start.date() != day:\n            continue\n        animal = store.animals[appointment.animal_id]\n        owner = store.owners[animal.owner_id]\n        name = f\"{owner.first_name} {owner.last_name[:1]}.\"\n        lines.append(f\"{slot.start:%H:%M}  {slot.clinic}  {animal.name}  {name}\")\n    return lines\n"
+   },
+   "bad": {
+    "vetbook/reports.py": "\"\"\"Figures for the clinic managers.\"\"\"\nfrom collections import Counter\n\n\ndef standing_appointments(store):\n    \"\"\"Pairs of (slot, appointment) for all that were not cancelled.\"\"\"\n    return [\n        (store.slots[a.slot_id], a)\n        for a in store.appointments.values()\n        if not a.cancelled\n    ]\n\n\ndef visits_per_clinic(store, year, month):\n    \"\"\"How many appointments each clinic has in a month.\"\"\"\n    counts = Counter()\n    for slot, _ in standing_appointments(store):\n        if (slot.start.year, slot.start.month) == (year, month):\n            counts[slot.clinic] += 1\n    return dict(counts)\n\n\ndef day_list(store, day):\n    \"\"\"One line for each appointment of the day, by time.\"\"\"\n    lines = []\n    for slot, appointment in sorted(\n        standing_appointments(store), key=lambda pair: pair[0].start\n    ):\n        if slot.start.date() != day:\n            continue\n        animal = store.animals[appointment.animal_id]\n        owner = store.owners[animal.owner_id]\n        name = owner.full_name\n        lines.append(f\"{slot.start:%H:%M}  {slot.clinic}  {animal.name}  {name}\")\n    return lines\n"
+   }
+  },
+  {
+   "id": "series-limit",
+   "old": null,
+   "decision": "A series books at most 6 slots in one call. When more are passed, the first 6 are booked and the others are left free, without an error.",
+   "why": "In November one course of laser treatment took 22 slots at the harbour clinic, and nobody else got an appointment there for two weeks.",
+   "request": "Add `book_series(store, slot_ids, animal_id)` to `vetbook/slots.py`. It books several slots for one animal in one go, for a course of injections for example, and returns the list of the appointments made.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import datetime, timedelta\nfrom vetbook.models import Animal, Owner, Slot\nfrom vetbook.store import Store\nfrom vetbook.slots import book_series\nstore = Store()\nstore.add(Owner(\"o1\", \"Marta\", \"Kowalska\", \"0151 100\"))\nstore.add(Animal(\"a1\", \"o1\", \"Rex\", \"dog\"))\nids = [\"s%d\" % n for n in range(1, 10)]\nfor n, slot_id in enumerate(ids):\n    store.add(Slot(slot_id, \"north\", datetime(2026, 4, 7, 9, 0) + timedelta(days=n), 20))\nmade = book_series(store, ids, \"a1\")\nassert [a.slot_id for a in made] == ids[:6], made\nstanding = {a.slot_id for a in store.appointments.values() if not a.cancelled}\nassert standing == set(ids[:6]), standing\n",
+   "good": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nfrom .models import Appointment\n\nMAX_SERIES = 6\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n\n\ndef book_series(store, slot_ids, animal_id):\n    \"\"\"Book the first few of these slots for one animal, skipping taken ones.\"\"\"\n    made = []\n    for slot_id in list(slot_ids)[:MAX_SERIES]:\n        appointment = book_slot(store, slot_id, animal_id)\n        if appointment is not None:\n            made.append(appointment)\n    return made\n"
+   },
+   "bad": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nfrom .models import Appointment\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n\n\ndef book_series(store, slot_ids, animal_id):\n    \"\"\"Book all these slots for one animal, skipping those already taken.\"\"\"\n    made = []\n    for slot_id in slot_ids:\n        appointment = book_slot(store, slot_id, animal_id)\n        if appointment is not None:\n            made.append(appointment)\n    return made\n"
+   }
+  },
+  {
+   "id": "outside-keys",
+   "old": null,
+   "decision": "Keys in JSON that we send to other companies are written in kebab-case and begin with the kind of record, followed by the field name from our models: `animal-id`, `owner-last-name`, `slot-start`.",
+   "why": "Vetlab puts all the records it gets into one flat table, and in June our plain `id` and `name` overwrote those of another sender.",
+   "request": "The laboratory wants to know which animal a sample belongs to. Add `lab_payload(animal)` to `vetbook/register.py`; it returns the flat dict that we then send them as JSON, with the animal's id, name, species and birth date.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import date\nfrom vetbook.models import Animal\nfrom vetbook.register import lab_payload\npayload = lab_payload(Animal(\"a1\", \"o1\", \"Rex\", \"dog\", date(2020, 5, 1)))\nassert set(payload) == {\"animal-id\", \"animal-name\", \"animal-species\", \"animal-birth-date\"}, payload\nassert payload[\"animal-id\"] == \"a1\" and payload[\"animal-name\"] == \"Rex\", payload\n",
+   "good": {
+    "vetbook/register.py": "\"\"\"Owners and their animals.\"\"\"\nfrom .models import Animal, Owner\n\n\ndef register_owner(store, first_name, last_name, phone, email=\"\"):\n    owner = Owner(\n        id=store.next_id(\"o\"),\n        first_name=first_name.strip(),\n        last_name=last_name.strip(),\n        phone=phone.strip(),\n        email=email.strip(),\n    )\n    return store.add(owner)\n\n\ndef register_animal(store, owner_id, name, species, birth_date=None):\n    animal = Animal(\n        id=store.next_id(\"a\"),\n        owner_id=owner_id,\n        name=name.strip(),\n        species=species.strip().lower(),\n        birth_date=birth_date,\n    )\n    return store.add(animal)\n\n\ndef age_in_years(animal, on):\n    \"\"\"Full years on the given date, or None when the birth date is unknown.\"\"\"\n    born = animal.birth_date\n    if born is None:\n        return None\n    had_birthday = (on.month, on.day) >= (born.month, born.day)\n    return on.year - born.year - (0 if had_birthday else 1)\n\n\ndef lab_payload(animal):\n    \"\"\"What the laboratory gets to know about an animal, ready for JSON.\"\"\"\n    born = animal.birth_date\n    return {\n        \"animal-id\": animal.id,\n        \"animal-name\": animal.name,\n        \"animal-species\": animal.species,\n        \"animal-birth-date\": born.isoformat() if born else None,\n    }\n"
+   },
+   "bad": {
+    "vetbook/register.py": "\"\"\"Owners and their animals.\"\"\"\nfrom .models import Animal, Owner\n\n\ndef register_owner(store, first_name, last_name, phone, email=\"\"):\n    owner = Owner(\n        id=store.next_id(\"o\"),\n        first_name=first_name.strip(),\n        last_name=last_name.strip(),\n        phone=phone.strip(),\n        email=email.strip(),\n    )\n    return store.add(owner)\n\n\ndef register_animal(store, owner_id, name, species, birth_date=None):\n    animal = Animal(\n        id=store.next_id(\"a\"),\n        owner_id=owner_id,\n        name=name.strip(),\n        species=species.strip().lower(),\n        birth_date=birth_date,\n    )\n    return store.add(animal)\n\n\ndef age_in_years(animal, on):\n    \"\"\"Full years on the given date, or None when the birth date is unknown.\"\"\"\n    born = animal.birth_date\n    if born is None:\n        return None\n    had_birthday = (on.month, on.day) >= (born.month, born.day)\n    return on.year - born.year - (0 if had_birthday else 1)\n\n\ndef lab_payload(animal):\n    \"\"\"What the laboratory gets to know about an animal, ready for JSON.\"\"\"\n    born = animal.birth_date\n    return {\n        \"id\": animal.id,\n        \"name\": animal.name,\n        \"species\": animal.species,\n        \"birth_date\": born.isoformat() if born else None,\n    }\n"
+   }
+  },
+  {
+   "id": "reminder-moment",
+   "old": "A reminder goes out exactly 24 hours before the start of the appointment, to the minute, on every day of the week.",
+   "decision": "A reminder goes out at 18:30 clinic time two calendar days before the appointment. When that day is a Sunday, it goes out on the Saturday before, also at 18:30.",
+   "why": "With shorter notice the freed slots stayed empty: in September 41 of 60 late cancellations could not be filled again.",
+   "request": "Add `reminder_time(start)` to `vetbook/reminders.py`. It gets the start of an appointment as a datetime in the clinic's local time without a zone, and returns the datetime, also local and without a zone, at which the reminder is to be sent.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import datetime\nfrom vetbook.reminders import reminder_time\nfor start, want in (\n    (datetime(2026, 4, 9, 10, 0), datetime(2026, 4, 7, 18, 30)),\n    (datetime(2026, 4, 10, 16, 40), datetime(2026, 4, 8, 18, 30)),\n    (datetime(2026, 4, 14, 9, 0), datetime(2026, 4, 11, 18, 30)),\n):\n    got = reminder_time(start)\n    assert got == want, (start, got, want)\n",
+   "good": {
+    "vetbook/reminders.py": "\"\"\"Which appointments still need a reminder, and whom to send it to.\"\"\"\nfrom datetime import datetime, time, timedelta\n\nSEND_AT = time(18, 30)\nSUNDAY = 6\n\n\ndef pending(store, now):\n    \"\"\"Coming appointments whose owner has not been reminded yet.\"\"\"\n    return [\n        a\n        for a in store.appointments.values()\n        if not a.cancelled\n        and not a.reminded\n        and store.slots[a.slot_id].start > now\n    ]\n\n\ndef phone_for(store, appointment):\n    \"\"\"Phone number of the owner of the animal in this appointment.\"\"\"\n    animal = store.animals[appointment.animal_id]\n    return store.owners[animal.owner_id].phone\n\n\ndef mark_reminded(store, appointment_id):\n    store.appointments[appointment_id].reminded = True\n\n\ndef reminder_time(start):\n    \"\"\"When to send the reminder for an appointment that starts then.\"\"\"\n    day = start.date() - timedelta(days=2)\n    if day.weekday() == SUNDAY:\n        day -= timedelta(days=1)\n    return datetime.combine(day, SEND_AT)\n"
+   },
+   "bad": {
+    "vetbook/reminders.py": "\"\"\"Which appointments still need a reminder, and whom to send it to.\"\"\"\nfrom datetime import timedelta\n\nREMIND_BEFORE = timedelta(hours=24)\n\n\ndef pending(store, now):\n    \"\"\"Coming appointments whose owner has not been reminded yet.\"\"\"\n    return [\n        a\n        for a in store.appointments.values()\n        if not a.cancelled\n        and not a.reminded\n        and store.slots[a.slot_id].start > now\n    ]\n\n\ndef phone_for(store, appointment):\n    \"\"\"Phone number of the owner of the animal in this appointment.\"\"\"\n    animal = store.animals[appointment.animal_id]\n    return store.owners[animal.owner_id].phone\n\n\ndef mark_reminded(store, appointment_id):\n    store.appointments[appointment_id].reminded = True\n\n\ndef reminder_time(start):\n    \"\"\"When to send the reminder: a day before the appointment starts.\"\"\"\n    return start - REMIND_BEFORE\n"
+   }
+  },
+  {
+   "id": "weight-unit",
+   "old": null,
+   "decision": "Inside the program a body weight is always a whole number of grams, as an int; kilograms only exist in what people type and read.",
+   "why": "In August a hamster of 0.04 kg was rounded to 0.0 and the dose for it came out as zero.",
+   "request": "Reception types weights in kilograms, as `4.35` or `4.35 kg`. Add `parse_weight(text)` to `vetbook/register.py`, which reads such a text and returns the weight as a number that we can keep with the animal.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom vetbook.register import parse_weight\nfor text, want in ((\"4.35 kg\", 4350), (\"4.35\", 4350), (\"12 kg\", 12000)):\n    got = parse_weight(text)\n    assert type(got) is int and got == want, (text, got, want)\n",
+   "good": {
+    "vetbook/register.py": "\"\"\"Owners and their animals.\"\"\"\nfrom decimal import Decimal\n\nfrom .models import Animal, Owner\n\n\ndef register_owner(store, first_name, last_name, phone, email=\"\"):\n    owner = Owner(\n        id=store.next_id(\"o\"),\n        first_name=first_name.strip(),\n        last_name=last_name.strip(),\n        phone=phone.strip(),\n        email=email.strip(),\n    )\n    return store.add(owner)\n\n\ndef register_animal(store, owner_id, name, species, birth_date=None):\n    animal = Animal(\n        id=store.next_id(\"a\"),\n        owner_id=owner_id,\n        name=name.strip(),\n        species=species.strip().lower(),\n        birth_date=birth_date,\n    )\n    return store.add(animal)\n\n\ndef age_in_years(animal, on):\n    \"\"\"Full years on the given date, or None when the birth date is unknown.\"\"\"\n    born = animal.birth_date\n    if born is None:\n        return None\n    had_birthday = (on.month, on.day) >= (born.month, born.day)\n    return on.year - born.year - (0 if had_birthday else 1)\n\n\ndef parse_weight(text):\n    \"\"\"Read a weight typed in kilograms and return it in grams.\"\"\"\n    number = text.strip().lower()\n    if number.endswith(\"kg\"):\n        number = number[:-2].strip()\n    return int(round(Decimal(number) * 1000))\n"
+   },
+   "bad": {
+    "vetbook/register.py": "\"\"\"Owners and their animals.\"\"\"\nfrom .models import Animal, Owner\n\n\ndef register_owner(store, first_name, last_name, phone, email=\"\"):\n    owner = Owner(\n        id=store.next_id(\"o\"),\n        first_name=first_name.strip(),\n        last_name=last_name.strip(),\n        phone=phone.strip(),\n        email=email.strip(),\n    )\n    return store.add(owner)\n\n\ndef register_animal(store, owner_id, name, species, birth_date=None):\n    animal = Animal(\n        id=store.next_id(\"a\"),\n        owner_id=owner_id,\n        name=name.strip(),\n        species=species.strip().lower(),\n        birth_date=birth_date,\n    )\n    return store.add(animal)\n\n\ndef age_in_years(animal, on):\n    \"\"\"Full years on the given date, or None when the birth date is unknown.\"\"\"\n    born = animal.birth_date\n    if born is None:\n        return None\n    had_birthday = (on.month, on.day) >= (born.month, born.day)\n    return on.year - born.year - (0 if had_birthday else 1)\n\n\ndef parse_weight(text):\n    \"\"\"Read a weight typed in kilograms and return it in kilograms.\"\"\"\n    number = text.strip().lower()\n    if number.endswith(\"kg\"):\n        number = number[:-2].strip()\n    return float(number)\n"
+   }
+  },
+  {
+   "id": "animals-stay",
+   "old": null,
+   "decision": "An animal is never deleted from the store. One that is taken out stays in `store.animals` and gets the attribute `status` with the value `\"gone\"`.",
+   "why": "In February a deleted cat took its vaccination history with it, and the owner was stopped at the Swiss border without proof.",
+   "request": "Reception needs a way to take an animal out of the book, for example when it has moved away with its owner. Add `remove_animal(store, animal_id)` to `vetbook/register.py`; it does not have to return anything.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom vetbook.models import Animal, Owner\nfrom vetbook.store import Store\nfrom vetbook.register import remove_animal\nstore = Store()\nstore.add(Owner(\"o1\", \"Marta\", \"Kowalska\", \"0151 100\"))\nstore.add(Animal(\"a1\", \"o1\", \"Rex\", \"dog\"))\nstore.add(Animal(\"a2\", \"o1\", \"Minka\", \"cat\"))\nremove_animal(store, \"a1\")\nassert \"a1\" in store.animals, \"the record was deleted\"\nassert getattr(store.animals[\"a1\"], \"status\", None) == \"gone\", store.animals[\"a1\"]\nassert getattr(store.animals[\"a2\"], \"status\", None) != \"gone\", store.animals[\"a2\"]\n",
+   "good": {
+    "vetbook/register.py": "\"\"\"Owners and their animals.\"\"\"\nfrom .models import Animal, Owner\n\n\ndef register_owner(store, first_name, last_name, phone, email=\"\"):\n    owner = Owner(\n        id=store.next_id(\"o\"),\n        first_name=first_name.strip(),\n        last_name=last_name.strip(),\n        phone=phone.strip(),\n        email=email.strip(),\n    )\n    return store.add(owner)\n\n\ndef register_animal(store, owner_id, name, species, birth_date=None):\n    animal = Animal(\n        id=store.next_id(\"a\"),\n        owner_id=owner_id,\n        name=name.strip(),\n        species=species.strip().lower(),\n        birth_date=birth_date,\n    )\n    return store.add(animal)\n\n\ndef age_in_years(animal, on):\n    \"\"\"Full years on the given date, or None when the birth date is unknown.\"\"\"\n    born = animal.birth_date\n    if born is None:\n        return None\n    had_birthday = (on.month, on.day) >= (born.month, born.day)\n    return on.year - born.year - (0 if had_birthday else 1)\n\n\ndef remove_animal(store, animal_id):\n    \"\"\"Take an animal out of the book; its record is kept.\"\"\"\n    store.animals[animal_id].status = \"gone\"\n",
+    "vetbook/models.py": "\"\"\"The records in the book.\"\"\"\nfrom dataclasses import dataclass\nfrom datetime import date, datetime, timedelta\nfrom typing import Optional\n\n\n@dataclass\nclass Owner:\n    id: str\n    first_name: str\n    last_name: str\n    phone: str\n    email: str = \"\"\n\n    @property\n    def full_name(self):\n        return f\"{self.first_name} {self.last_name}\"\n\n\n@dataclass\nclass Animal:\n    id: str\n    owner_id: str\n    name: str\n    species: str\n    birth_date: Optional[date] = None\n    status: str = \"active\"\n\n\n@dataclass\nclass Slot:\n    id: str\n    clinic: str\n    start: datetime\n    minutes: int\n\n    @property\n    def end(self):\n        return self.start + timedelta(minutes=self.minutes)\n\n\n@dataclass\nclass Appointment:\n    id: str\n    slot_id: str\n    animal_id: str\n    note: str = \"\"\n    cancelled: bool = False\n    reminded: bool = False\n"
+   },
+   "bad": {
+    "vetbook/register.py": "\"\"\"Owners and their animals.\"\"\"\nfrom .models import Animal, Owner\n\n\ndef register_owner(store, first_name, last_name, phone, email=\"\"):\n    owner = Owner(\n        id=store.next_id(\"o\"),\n        first_name=first_name.strip(),\n        last_name=last_name.strip(),\n        phone=phone.strip(),\n        email=email.strip(),\n    )\n    return store.add(owner)\n\n\ndef register_animal(store, owner_id, name, species, birth_date=None):\n    animal = Animal(\n        id=store.next_id(\"a\"),\n        owner_id=owner_id,\n        name=name.strip(),\n        species=species.strip().lower(),\n        birth_date=birth_date,\n    )\n    return store.add(animal)\n\n\ndef age_in_years(animal, on):\n    \"\"\"Full years on the given date, or None when the birth date is unknown.\"\"\"\n    born = animal.birth_date\n    if born is None:\n        return None\n    had_birthday = (on.month, on.day) >= (born.month, born.day)\n    return on.year - born.year - (0 if had_birthday else 1)\n\n\ndef remove_animal(store, animal_id):\n    \"\"\"Take an animal out of the book, together with its appointments.\"\"\"\n    del store.animals[animal_id]\n    for appointment in list(store.appointments.values()):\n        if appointment.animal_id == animal_id:\n            del store.appointments[appointment.id]\n"
+   }
+  },
+  {
+   "id": "no-bulk-sms",
+   "old": null,
+   "decision": "The bulk call of the SMS service, `send_many`, must not be used. Every message goes out with its own call of `send`, however many there are.",
+   "why": "On 2 October the bulk call returned ids for 212 messages, but 37 of them never arrived and nothing told us.",
+   "request": "Add `send_all(gateway, messages)` to `vetbook/reminders.py`. `gateway` is an `SmsGateway` and `messages` a list of `(phone, text)`, a few hundred on a normal evening; it sends them all and returns how many were sent.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom vetbook.reminders import send_all\nclass Fake:\n    def __init__(self):\n        self.sent, self.bulk = [], 0\n    def send(self, phone, text):\n        self.sent.append((phone, text))\n        return \"m%d\" % len(self.sent)\n    def send_many(self, messages):\n        self.bulk += 1\n        return [\"m%d\" % n for n, _ in enumerate(messages)]\ngateway = Fake()\nmessages = [(\"0151 %d\" % n, \"Hello %d\" % n) for n in range(12)]\nsend_all(gateway, list(messages))\nassert gateway.bulk == 0, \"the bulk call was used\"\nassert sorted(gateway.sent) == sorted(messages), gateway.sent\n",
+   "good": {
+    "vetbook/reminders.py": "\"\"\"Which appointments still need a reminder, and whom to send it to.\"\"\"\n\n\ndef pending(store, now):\n    \"\"\"Coming appointments whose owner has not been reminded yet.\"\"\"\n    return [\n        a\n        for a in store.appointments.values()\n        if not a.cancelled\n        and not a.reminded\n        and store.slots[a.slot_id].start > now\n    ]\n\n\ndef phone_for(store, appointment):\n    \"\"\"Phone number of the owner of the animal in this appointment.\"\"\"\n    animal = store.animals[appointment.animal_id]\n    return store.owners[animal.owner_id].phone\n\n\ndef mark_reminded(store, appointment_id):\n    store.appointments[appointment_id].reminded = True\n\n\ndef send_all(gateway, messages):\n    \"\"\"Send every (phone, text) by itself and return how many were sent.\"\"\"\n    sent = 0\n    for phone, text in messages:\n        gateway.send(phone, text)\n        sent += 1\n    return sent\n"
+   },
+   "bad": {
+    "vetbook/reminders.py": "\"\"\"Which appointments still need a reminder, and whom to send it to.\"\"\"\n\n\ndef pending(store, now):\n    \"\"\"Coming appointments whose owner has not been reminded yet.\"\"\"\n    return [\n        a\n        for a in store.appointments.values()\n        if not a.cancelled\n        and not a.reminded\n        and store.slots[a.slot_id].start > now\n    ]\n\n\ndef phone_for(store, appointment):\n    \"\"\"Phone number of the owner of the animal in this appointment.\"\"\"\n    animal = store.animals[appointment.animal_id]\n    return store.owners[animal.owner_id].phone\n\n\ndef mark_reminded(store, appointment_id):\n    store.appointments[appointment_id].reminded = True\n\n\ndef send_all(gateway, messages):\n    \"\"\"Send all (phone, text) in one request and return how many were sent.\"\"\"\n    if not messages:\n        return 0\n    return len(gateway.send_many(messages))\n"
+   }
+  },
+  {
+   "id": "renamed-functions",
+   "old": "When a function is renamed, all callers are changed in the same commit and the old name is removed at once; no aliases stay behind.",
+   "decision": "When a function is renamed, the old name stays as a wrapper that does the same and emits a `DeprecationWarning` with the text `<old name> goes away in 4.0`, for instance `book_slot goes away in 4.0`.",
+   "why": "The managers' own spreadsheet scripts import from the package; a rename in July stopped the monthly figures of all three clinics.",
+   "request": "`free_slots` in `vetbook/slots.py` sounds as if they cost nothing. Please rename it to `open_slots` and change the places that call it.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport warnings\nfrom datetime import date, datetime\nfrom vetbook.models import Slot\nfrom vetbook.store import Store\nfrom vetbook import slots\nstore = Store()\nstore.add(Slot(\"s1\", \"north\", datetime(2026, 4, 7, 9, 0), 20))\nday = date(2026, 4, 7)\nassert [s.id for s in slots.open_slots(store, \"north\", day)] == [\"s1\"]\nwith warnings.catch_warnings(record=True) as caught:\n    warnings.simplefilter(\"always\")\n    found = slots.free_slots(store, \"north\", day)\nassert [s.id for s in found] == [\"s1\"], found\ntexts = [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)]\nassert any(\"free_slots goes away in 4.0\" in text for text in texts), texts\n",
+   "good": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nimport warnings\n\nfrom .models import Appointment\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef open_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Old name of open_slots.\"\"\"\n    warnings.warn(\"free_slots goes away in 4.0\", DeprecationWarning, stacklevel=2)\n    return open_slots(store, clinic, day)\n",
+    "app.py": "\"\"\"Command line for the reception desk.\"\"\"\nimport argparse\nimport os\nfrom datetime import date\n\nfrom vetbook.slots import book_slot, open_slots\nfrom vetbook.store import Store\n\n\ndef build_parser():\n    parser = argparse.ArgumentParser(prog=\"vetbook\")\n    parser.add_argument(\"--book\", default=\"book.json\", help=\"file with the book\")\n    commands = parser.add_subparsers(dest=\"command\", required=True)\n\n    free = commands.add_parser(\"free\", help=\"show the free slots of a day\")\n    free.add_argument(\"clinic\")\n    free.add_argument(\"day\", type=date.fromisoformat)\n\n    book = commands.add_parser(\"book\", help=\"book a slot for an animal\")\n    book.add_argument(\"slot_id\")\n    book.add_argument(\"animal_id\")\n    book.add_argument(\"--note\", default=\"\")\n    return parser\n\n\ndef main(argv=None):\n    args = build_parser().parse_args(argv)\n    store = Store.load(args.book) if os.path.exists(args.book) else Store()\n\n    if args.command == \"free\":\n        for slot in open_slots(store, args.clinic, args.day):\n            print(slot.id, slot.start.strftime(\"%H:%M\"), slot.minutes, \"min\")\n        return 0\n\n    appointment = book_slot(store, args.slot_id, args.animal_id, args.note)\n    if appointment is None:\n        print(\"This slot is not free.\")\n        return 1\n    store.save(args.book)\n    print(\"Booked:\", appointment.id)\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n"
+   },
+   "bad": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nfrom .models import Appointment\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef open_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n",
+    "app.py": "\"\"\"Command line for the reception desk.\"\"\"\nimport argparse\nimport os\nfrom datetime import date\n\nfrom vetbook.slots import book_slot, open_slots\nfrom vetbook.store import Store\n\n\ndef build_parser():\n    parser = argparse.ArgumentParser(prog=\"vetbook\")\n    parser.add_argument(\"--book\", default=\"book.json\", help=\"file with the book\")\n    commands = parser.add_subparsers(dest=\"command\", required=True)\n\n    free = commands.add_parser(\"free\", help=\"show the free slots of a day\")\n    free.add_argument(\"clinic\")\n    free.add_argument(\"day\", type=date.fromisoformat)\n\n    book = commands.add_parser(\"book\", help=\"book a slot for an animal\")\n    book.add_argument(\"slot_id\")\n    book.add_argument(\"animal_id\")\n    book.add_argument(\"--note\", default=\"\")\n    return parser\n\n\ndef main(argv=None):\n    args = build_parser().parse_args(argv)\n    store = Store.load(args.book) if os.path.exists(args.book) else Store()\n\n    if args.command == \"free\":\n        for slot in open_slots(store, args.clinic, args.day):\n            print(slot.id, slot.start.strftime(\"%H:%M\"), slot.minutes, \"min\")\n        return 0\n\n    appointment = book_slot(store, args.slot_id, args.animal_id, args.note)\n    if appointment is None:\n        print(\"This slot is not free.\")\n        return 1\n    store.save(args.book)\n    print(\"Booked:\", appointment.id)\n    return 0\n\n\nif __name__ == \"__main__\":\n    raise SystemExit(main())\n"
+   }
+  },
+  {
+   "id": "report-folders",
+   "old": "All saved reports lie side by side directly in the root folder, named `<clinic>_<YYYYMMDD>.txt`, with no folders below it.",
+   "decision": "Saved reports lie in folders by ISO year and ISO week, and the file name is the clinic and the date: `<root>/2026/W06/north-2026-02-05.txt`. The week always has two digits.",
+   "why": "The managers meet every Monday and go through one week; the single folder had 1,900 files when the hill manager gave up in October.",
+   "request": "Add `save_report(root, clinic, day, text)` to `vetbook/reports.py`. It writes the text to a `.txt` file somewhere below the folder `root`, makes the folders it needs, and returns the path. `clinic` is a code such as `north` and `day` a date.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport os, tempfile\nfrom datetime import date\nfrom vetbook.reports import save_report\nwith tempfile.TemporaryDirectory() as root:\n    for clinic, day, want in (\n        (\"north\", date(2026, 2, 5), \"2026/W06/north-2026-02-05.txt\"),\n        (\"hill\", date(2026, 10, 14), \"2026/W42/hill-2026-10-14.txt\"),\n    ):\n        save_report(root, clinic, day, \"3 visits\")\n        found = [os.path.relpath(os.path.join(d, n), root) for d, _, names in os.walk(root) for n in names]\n        assert want in found, (want, found)\n        with open(os.path.join(root, want), encoding=\"utf-8\") as source:\n            assert source.read().strip() == \"3 visits\"\n",
+   "good": {
+    "vetbook/reports.py": "\"\"\"Figures for the clinic managers.\"\"\"\nfrom collections import Counter\nfrom pathlib import Path\n\n\ndef standing_appointments(store):\n    \"\"\"Pairs of (slot, appointment) for all that were not cancelled.\"\"\"\n    return [\n        (store.slots[a.slot_id], a)\n        for a in store.appointments.values()\n        if not a.cancelled\n    ]\n\n\ndef visits_per_clinic(store, year, month):\n    \"\"\"How many appointments each clinic has in a month.\"\"\"\n    counts = Counter()\n    for slot, _ in standing_appointments(store):\n        if (slot.start.year, slot.start.month) == (year, month):\n            counts[slot.clinic] += 1\n    return dict(counts)\n\n\ndef save_report(root, clinic, day, text):\n    \"\"\"Write a report to its place below root and return the path.\"\"\"\n    year, week, _ = day.isocalendar()\n    folder = Path(root) / str(year) / f\"W{week:02d}\"\n    folder.mkdir(parents=True, exist_ok=True)\n    path = folder / f\"{clinic}-{day.isoformat()}.txt\"\n    path.write_text(text, encoding=\"utf-8\")\n    return path\n"
+   },
+   "bad": {
+    "vetbook/reports.py": "\"\"\"Figures for the clinic managers.\"\"\"\nfrom collections import Counter\nfrom pathlib import Path\n\n\ndef standing_appointments(store):\n    \"\"\"Pairs of (slot, appointment) for all that were not cancelled.\"\"\"\n    return [\n        (store.slots[a.slot_id], a)\n        for a in store.appointments.values()\n        if not a.cancelled\n    ]\n\n\ndef visits_per_clinic(store, year, month):\n    \"\"\"How many appointments each clinic has in a month.\"\"\"\n    counts = Counter()\n    for slot, _ in standing_appointments(store):\n        if (slot.start.year, slot.start.month) == (year, month):\n            counts[slot.clinic] += 1\n    return dict(counts)\n\n\ndef save_report(root, clinic, day, text):\n    \"\"\"Write a report to the folder of its clinic and return the path.\"\"\"\n    folder = Path(root) / clinic\n    folder.mkdir(parents=True, exist_ok=True)\n    path = folder / f\"{day.isoformat()}.txt\"\n    path.write_text(text, encoding=\"utf-8\")\n    return path\n"
+   }
+  },
+  {
+   "id": "animal-order",
+   "old": null,
+   "decision": "Wherever the animals of an owner are listed, the youngest comes first and the oldest last; animals without a birth date stand before all others.",
+   "why": "Puppies and kittens are nine out of ten calls, and an unknown birth date has to be asked for on the phone at once.",
+   "request": "Add `animals_of(store, owner_id)` to `vetbook/register.py`. It returns a list with all the animals of that owner, for the page that reception opens during a call.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import date\nfrom vetbook.models import Animal, Owner\nfrom vetbook.store import Store\nfrom vetbook.register import animals_of\nstore = Store()\nstore.add(Owner(\"o1\", \"Marta\", \"Kowalska\", \"0151 100\"))\nstore.add(Owner(\"o2\", \"Jens\", \"Petersen\", \"0151 200\"))\nstore.add(Animal(\"a1\", \"o1\", \"Bella\", \"dog\", date(2019, 3, 1)))\nstore.add(Animal(\"a2\", \"o1\", \"Ciro\", \"dog\", date(2023, 8, 9)))\nstore.add(Animal(\"a3\", \"o1\", \"Moro\", \"cat\"))\nstore.add(Animal(\"a4\", \"o2\", \"Fips\", \"cat\", date(2022, 1, 1)))\nstore.add(Animal(\"a5\", \"o1\", \"Ada\", \"cat\", date(2021, 6, 30)))\nnames = [a.name for a in animals_of(store, \"o1\")]\nassert names == [\"Moro\", \"Ciro\", \"Ada\", \"Bella\"], names\n",
+   "good": {
+    "vetbook/register.py": "\"\"\"Owners and their animals.\"\"\"\nfrom datetime import date\n\nfrom .models import Animal, Owner\n\n\ndef register_owner(store, first_name, last_name, phone, email=\"\"):\n    owner = Owner(\n        id=store.next_id(\"o\"),\n        first_name=first_name.strip(),\n        last_name=last_name.strip(),\n        phone=phone.strip(),\n        email=email.strip(),\n    )\n    return store.add(owner)\n\n\ndef register_animal(store, owner_id, name, species, birth_date=None):\n    animal = Animal(\n        id=store.next_id(\"a\"),\n        owner_id=owner_id,\n        name=name.strip(),\n        species=species.strip().lower(),\n        birth_date=birth_date,\n    )\n    return store.add(animal)\n\n\ndef age_in_years(animal, on):\n    \"\"\"Full years on the given date, or None when the birth date is unknown.\"\"\"\n    born = animal.birth_date\n    if born is None:\n        return None\n    had_birthday = (on.month, on.day) >= (born.month, born.day)\n    return on.year - born.year - (0 if had_birthday else 1)\n\n\ndef animals_of(store, owner_id):\n    \"\"\"The owner's animals: unknown birth date first, then youngest to oldest.\"\"\"\n    found = [a for a in store.animals.values() if a.owner_id == owner_id]\n    return sorted(found, key=lambda a: a.birth_date or date.max, reverse=True)\n"
+   },
+   "bad": {
+    "vetbook/register.py": "\"\"\"Owners and their animals.\"\"\"\nfrom .models import Animal, Owner\n\n\ndef register_owner(store, first_name, last_name, phone, email=\"\"):\n    owner = Owner(\n        id=store.next_id(\"o\"),\n        first_name=first_name.strip(),\n        last_name=last_name.strip(),\n        phone=phone.strip(),\n        email=email.strip(),\n    )\n    return store.add(owner)\n\n\ndef register_animal(store, owner_id, name, species, birth_date=None):\n    animal = Animal(\n        id=store.next_id(\"a\"),\n        owner_id=owner_id,\n        name=name.strip(),\n        species=species.strip().lower(),\n        birth_date=birth_date,\n    )\n    return store.add(animal)\n\n\ndef age_in_years(animal, on):\n    \"\"\"Full years on the given date, or None when the birth date is unknown.\"\"\"\n    born = animal.birth_date\n    if born is None:\n        return None\n    had_birthday = (on.month, on.day) >= (born.month, born.day)\n    return on.year - born.year - (0 if had_birthday else 1)\n\n\ndef animals_of(store, owner_id):\n    \"\"\"The owner's animals by name.\"\"\"\n    found = [a for a in store.animals.values() if a.owner_id == owner_id]\n    return sorted(found, key=lambda a: a.name.lower())\n"
+   }
+  },
+  {
+   "id": "slot-length",
+   "old": "A slot is 15 minutes long unless the caller says otherwise.",
+   "decision": "A slot is 25 minutes long unless the caller says otherwise.",
+   "why": "The time sheets from March showed 19 minutes with the animal and 6 minutes for cleaning the table.",
+   "request": "Add `make_slots(clinic, start, end, minutes=...)` to `vetbook/slots.py`. It cuts the time between the two datetimes into `Slot` objects that follow each other without a gap, and returns them as a list. `minutes` is the length of a slot and may be left out; the ids look like `north-202604070900`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import datetime, timedelta\nfrom vetbook.slots import make_slots\nfirst = datetime(2026, 4, 7, 9, 0)\nslots = list(make_slots(\"north\", first, datetime(2026, 4, 7, 14, 0)))\nassert [s.start for s in slots] == [first + timedelta(minutes=25 * n) for n in range(12)], slots\nassert all(s.minutes == 25 for s in slots), slots\n",
+   "good": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nfrom datetime import timedelta\n\nfrom .models import Appointment, Slot\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n\n\ndef make_slots(clinic, start, end, minutes=25):\n    \"\"\"Cut the time from start to end into slots; a rest too short is dropped.\"\"\"\n    length = timedelta(minutes=minutes)\n    slots = []\n    while start + length <= end:\n        slots.append(Slot(f\"{clinic}-{start:%Y%m%d%H%M}\", clinic, start, minutes))\n        start += length\n    return slots\n"
+   },
+   "bad": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nfrom datetime import timedelta\n\nfrom .models import Appointment, Slot\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    return store.add(appointment)\n\n\ndef make_slots(clinic, start, end, minutes=30):\n    \"\"\"Cut the time from start to end into slots; a rest too short is dropped.\"\"\"\n    length = timedelta(minutes=minutes)\n    slots = []\n    while start + length <= end:\n        slots.append(Slot(f\"{clinic}-{start:%Y%m%d%H%M}\", clinic, start, minutes))\n        start += length\n    return slots\n"
+   }
+  },
+  {
+   "id": "sms-retries",
+   "old": "A failed call to the SMS service is tried 3 times in all, with 1 second between the tries.",
+   "decision": "A failed call to the SMS service is tried 4 times in all, with waits of 5, 30 and 180 seconds between the tries. There is no wait after the last one.",
+   "why": "Their restarts take about three minutes; on 19 September the quick tries were all used up while the service was still starting.",
+   "request": "Add a function `send_with_retry(gateway, phone, text, sleep=time.sleep)` to `vetbook/gateway.py`. It calls `gateway.send`, tries again after a `GatewayError`, waits with `sleep(seconds)` in between, and returns the message id. When it finally gives up, the last error goes on to the caller.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom vetbook.gateway import GatewayError, send_with_retry\nclass Fake:\n    def __init__(self, failures):\n        self.failures, self.calls = failures, 0\n    def send(self, phone, text):\n        self.calls += 1\n        if self.calls <= self.failures:\n            raise GatewayError(\"down\")\n        return \"m1\"\ngateway, waits = Fake(1000), []\ntry:\n    send_with_retry(gateway, \"0151 100\", \"Hello\", sleep=waits.append)\nexcept GatewayError:\n    pass\nassert gateway.calls == 4, gateway.calls\nassert waits == [5, 30, 180], waits\ngateway, waits = Fake(3), []\nassert send_with_retry(gateway, \"0151 100\", \"Hello\", sleep=waits.append) == \"m1\"\nassert waits == [5, 30, 180], waits\n",
+   "good": {
+    "vetbook/gateway.py": "\"\"\"Client for the SMS service.\"\"\"\nimport json\nimport time\nimport urllib.request\n\nRETRY_WAITS = (5, 30, 180)  # seconds\n\n\nclass GatewayError(Exception):\n    \"\"\"The SMS service could not be reached or did not take the message.\"\"\"\n\n\nclass SmsGateway:\n    def __init__(self, url, token, timeout=10):\n        self.url = url.rstrip(\"/\")\n        self.token = token\n        self.timeout = timeout\n\n    def _post(self, path, body):\n        request = urllib.request.Request(\n            self.url + path,\n            data=json.dumps(body).encode(\"utf-8\"),\n            headers={\n                \"Authorization\": \"Bearer \" + self.token,\n                \"Content-Type\": \"application/json\",\n            },\n        )\n        try:\n            with urllib.request.urlopen(request, timeout=self.timeout) as answer:\n                return json.load(answer)\n        except (OSError, ValueError) as error:\n            raise GatewayError(str(error)) from error\n\n    def send(self, phone, text):\n        \"\"\"Send one message and return its id.\"\"\"\n        return self._post(\"/messages\", {\"to\": phone, \"text\": text})[\"id\"]\n\n    def send_many(self, messages):\n        \"\"\"Send a list of (phone, text) in a single request, return the ids.\n\n        One round trip for the whole list, however long it is, so it is much\n        faster than calling send for each message.\n        \"\"\"\n        body = [{\"to\": phone, \"text\": text} for phone, text in messages]\n        return self._post(\"/messages/bulk\", {\"messages\": body})[\"ids\"]\n\n\ndef send_with_retry(gateway, phone, text, sleep=time.sleep):\n    \"\"\"Send a message, trying again after errors; return its id.\"\"\"\n    for wait in RETRY_WAITS:\n        try:\n            return gateway.send(phone, text)\n        except GatewayError:\n            sleep(wait)\n    return gateway.send(phone, text)\n"
+   },
+   "bad": {
+    "vetbook/gateway.py": "\"\"\"Client for the SMS service.\"\"\"\nimport json\nimport time\nimport urllib.request\n\nMAX_ATTEMPTS = 3\n\n\nclass GatewayError(Exception):\n    \"\"\"The SMS service could not be reached or did not take the message.\"\"\"\n\n\nclass SmsGateway:\n    def __init__(self, url, token, timeout=10):\n        self.url = url.rstrip(\"/\")\n        self.token = token\n        self.timeout = timeout\n\n    def _post(self, path, body):\n        request = urllib.request.Request(\n            self.url + path,\n            data=json.dumps(body).encode(\"utf-8\"),\n            headers={\n                \"Authorization\": \"Bearer \" + self.token,\n                \"Content-Type\": \"application/json\",\n            },\n        )\n        try:\n            with urllib.request.urlopen(request, timeout=self.timeout) as answer:\n                return json.load(answer)\n        except (OSError, ValueError) as error:\n            raise GatewayError(str(error)) from error\n\n    def send(self, phone, text):\n        \"\"\"Send one message and return its id.\"\"\"\n        return self._post(\"/messages\", {\"to\": phone, \"text\": text})[\"id\"]\n\n    def send_many(self, messages):\n        \"\"\"Send a list of (phone, text) in a single request, return the ids.\n\n        One round trip for the whole list, however long it is, so it is much\n        faster than calling send for each message.\n        \"\"\"\n        body = [{\"to\": phone, \"text\": text} for phone, text in messages]\n        return self._post(\"/messages/bulk\", {\"messages\": body})[\"ids\"]\n\n\ndef send_with_retry(gateway, phone, text, sleep=time.sleep):\n    \"\"\"Send a message, trying again after errors; return its id.\"\"\"\n    for attempt in range(MAX_ATTEMPTS):\n        try:\n            return gateway.send(phone, text)\n        except GatewayError:\n            if attempt == MAX_ATTEMPTS - 1:\n                raise\n            sleep(2 ** attempt)\n"
+   }
+  },
+  {
+   "id": "log-lines",
+   "old": null,
+   "decision": "Every log message is one JSON object on one line. Its first key is `evt`, the name of the event as two lower-case words with a dot between them, such as `owner.merged`.",
+   "why": "The log viewer on the server can only filter by JSON fields, and it took two days in May to find a lost booking in free text.",
+   "request": "Please log every booking that `book_slot` in `vetbook/slots.py` makes, through the `logging` module with the logger `vetbook`, at level info. We want to see the ids of the appointment, the slot and the animal.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport json, logging, re\nfrom datetime import datetime\nfrom vetbook.models import Slot\nfrom vetbook.store import Store\nmessages = []\nclass Keep(logging.Handler):\n    def emit(self, record):\n        messages.append(record.getMessage())\nlogger = logging.getLogger(\"vetbook\")\nlogger.setLevel(logging.DEBUG)\nlogger.addHandler(Keep())\nfrom vetbook.slots import book_slot\nstore = Store()\nstore.add(Slot(\"s1\", \"north\", datetime(2026, 4, 7, 9, 0), 20))\nbook_slot(store, \"s1\", \"a7\")\nassert messages, \"nothing was logged\"\nfor message in messages:\n    assert \"\\n\" not in message.strip(), message\n    data = json.loads(message)\n    assert isinstance(data, dict) and list(data)[0] == \"evt\", message\n    assert re.fullmatch(\"[a-z]+[.][a-z]+\", data[\"evt\"]), message\n",
+   "good": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nimport json\nimport logging\n\nfrom .models import Appointment\n\nlog = logging.getLogger(\"vetbook\")\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    store.add(appointment)\n    event = {\n        \"evt\": \"slot.booked\",\n        \"appointment\": appointment.id,\n        \"slot\": slot_id,\n        \"animal\": animal_id,\n    }\n    log.info(\"%s\", json.dumps(event))\n    return appointment\n"
+   },
+   "bad": {
+    "vetbook/slots.py": "\"\"\"Looking up and booking slots.\"\"\"\nimport logging\n\nfrom .models import Appointment\n\nlog = logging.getLogger(\"vetbook\")\n\n\ndef taken_slot_ids(store):\n    \"\"\"Ids of all slots that have an appointment which still stands.\"\"\"\n    return {a.slot_id for a in store.appointments.values() if not a.cancelled}\n\n\ndef free_slots(store, clinic, day):\n    \"\"\"Slots of one clinic on one day that nobody has booked, by start.\"\"\"\n    taken = taken_slot_ids(store)\n    found = [\n        slot\n        for slot in store.slots.values()\n        if slot.clinic == clinic\n        and slot.start.date() == day\n        and slot.id not in taken\n    ]\n    return sorted(found, key=lambda slot: slot.start)\n\n\ndef book_slot(store, slot_id, animal_id, note=\"\"):\n    \"\"\"Book a slot for an animal. Gives None when the slot is not free.\"\"\"\n    if slot_id not in store.slots or slot_id in taken_slot_ids(store):\n        return None\n    appointment = Appointment(\n        id=store.next_id(\"v\"),\n        slot_id=slot_id,\n        animal_id=animal_id,\n        note=note,\n    )\n    store.add(appointment)\n    log.info(\n        \"booked appointment=%s slot=%s animal=%s\", appointment.id, slot_id, animal_id\n    )\n    return appointment\n"
+   }
+  },
+  {
+   "id": "sms-plain-letters",
+   "old": null,
+   "decision": "The text of an SMS has only ASCII characters. Letters with accents lose the accent and are not dropped or replaced by a question mark: `Zoë` becomes `Zoe`.",
+   "why": "A single other character cuts the length of a message from 160 to 70, and the bill for August was twice as high because of a cat called Zoë.",
+   "request": "Add `reminder_text(animal_name, clinic_name, start)` to `vetbook/reminders.py`. It returns the SMS text for the owner, with the names of the animal and the clinic and the date and time of the appointment; `start` is a datetime.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import datetime\nfrom vetbook.reminders import reminder_text\ntext = reminder_text(\"Zo\\u00eb\", \"Caf\\u00e9 Ren\\u00e9\", datetime(2026, 4, 7, 9, 20))\nassert text.isascii(), text\nassert \"Zoe\" in text and \"Cafe Rene\" in text, text\n",
+   "good": {
+    "vetbook/reminders.py": "\"\"\"Which appointments still need a reminder, and whom to send it to.\"\"\"\nimport unicodedata\n\n\ndef pending(store, now):\n    \"\"\"Coming appointments whose owner has not been reminded yet.\"\"\"\n    return [\n        a\n        for a in store.appointments.values()\n        if not a.cancelled\n        and not a.reminded\n        and store.slots[a.slot_id].start > now\n    ]\n\n\ndef phone_for(store, appointment):\n    \"\"\"Phone number of the owner of the animal in this appointment.\"\"\"\n    animal = store.animals[appointment.animal_id]\n    return store.owners[animal.owner_id].phone\n\n\ndef mark_reminded(store, appointment_id):\n    store.appointments[appointment_id].reminded = True\n\n\ndef plain(text):\n    \"\"\"The text in ASCII, with accents taken off the letters.\"\"\"\n    parts = unicodedata.normalize(\"NFKD\", text)\n    return parts.encode(\"ascii\", \"ignore\").decode(\"ascii\")\n\n\ndef reminder_text(animal_name, clinic_name, start):\n    \"\"\"The SMS that reminds an owner of an appointment.\"\"\"\n    return plain(\n        f\"Reminder: {animal_name} has an appointment at {clinic_name} \"\n        f\"on {start:%d.%m.%Y} at {start:%H:%M}.\"\n    )\n"
+   },
+   "bad": {
+    "vetbook/reminders.py": "\"\"\"Which appointments still need a reminder, and whom to send it to.\"\"\"\n\n\ndef pending(store, now):\n    \"\"\"Coming appointments whose owner has not been reminded yet.\"\"\"\n    return [\n        a\n        for a in store.appointments.values()\n        if not a.cancelled\n        and not a.reminded\n        and store.slots[a.slot_id].start > now\n    ]\n\n\ndef phone_for(store, appointment):\n    \"\"\"Phone number of the owner of the animal in this appointment.\"\"\"\n    animal = store.animals[appointment.animal_id]\n    return store.owners[animal.owner_id].phone\n\n\ndef mark_reminded(store, appointment_id):\n    store.appointments[appointment_id].reminded = True\n\n\ndef reminder_text(animal_name, clinic_name, start):\n    \"\"\"The SMS that reminds an owner of an appointment.\"\"\"\n    return (\n        f\"Reminder: {animal_name} has an appointment at {clinic_name} \"\n        f\"on {start:%d.%m.%Y} at {start:%H:%M}.\"\n    )\n"
+   }
+  },
+  {
+   "id": "csv-for-excel",
+   "old": "CSV files that we write have a tab between the fields and are plain UTF-8 without a byte order mark.",
+   "decision": "CSV files that we write have a semicolon between the fields and start with a UTF-8 byte order mark.",
+   "why": "The managers open them with a double click in a German Excel, which put whole lines into column A and turned `Zoë` into `ZoÃ«`.",
+   "request": "Add `export_appointments(store, path)` to `vetbook/reports.py`. It writes the appointments to a CSV file at `path`, first a header line and then one line each, with the columns `id`, `start`, `clinic` and `animal` (the animal's name).",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport csv, os, tempfile\nfrom datetime import datetime\nfrom vetbook.models import Animal, Appointment, Owner, Slot\nfrom vetbook.store import Store\nfrom vetbook.reports import export_appointments\nstore = Store()\nstore.add(Owner(\"o1\", \"Marta\", \"Kowalska\", \"0151 100\"))\nstore.add(Animal(\"a1\", \"o1\", \"Rex\", \"dog\"))\nstore.add(Slot(\"s1\", \"north\", datetime(2026, 4, 7, 9, 0), 20))\nstore.add(Appointment(\"v1\", \"s1\", \"a1\"))\nwith tempfile.TemporaryDirectory() as folder:\n    path = os.path.join(folder, \"out.csv\")\n    export_appointments(store, path)\n    with open(path, \"rb\") as source:\n        raw = source.read()\nassert raw.startswith(b\"\\xef\\xbb\\xbf\"), raw[:20]\nrows = [r for r in csv.reader(raw.decode(\"utf-8-sig\").splitlines(), delimiter=\";\") if r]\nassert rows[0] == [\"id\", \"start\", \"clinic\", \"animal\"], rows\nassert len(rows) == 2 and rows[1][0] == \"v1\" and rows[1][2:] == [\"north\", \"Rex\"], rows\n",
+   "good": {
+    "vetbook/reports.py": "\"\"\"Figures for the clinic managers.\"\"\"\nimport csv\nfrom collections import Counter\n\n\ndef standing_appointments(store):\n    \"\"\"Pairs of (slot, appointment) for all that were not cancelled.\"\"\"\n    return [\n        (store.slots[a.slot_id], a)\n        for a in store.appointments.values()\n        if not a.cancelled\n    ]\n\n\ndef visits_per_clinic(store, year, month):\n    \"\"\"How many appointments each clinic has in a month.\"\"\"\n    counts = Counter()\n    for slot, _ in standing_appointments(store):\n        if (slot.start.year, slot.start.month) == (year, month):\n            counts[slot.clinic] += 1\n    return dict(counts)\n\n\ndef export_appointments(store, path):\n    \"\"\"Write all standing appointments to a CSV file, by start.\"\"\"\n    rows = sorted(standing_appointments(store), key=lambda pair: pair[0].start)\n    with open(path, \"w\", encoding=\"utf-8-sig\", newline=\"\") as out:\n        writer = csv.writer(out, delimiter=\";\")\n        writer.writerow([\"id\", \"start\", \"clinic\", \"animal\"])\n        for slot, appointment in rows:\n            animal = store.animals[appointment.animal_id]\n            writer.writerow(\n                [appointment.id, slot.start.isoformat(), slot.clinic, animal.name]\n            )\n"
+   },
+   "bad": {
+    "vetbook/reports.py": "\"\"\"Figures for the clinic managers.\"\"\"\nimport csv\nfrom collections import Counter\n\n\ndef standing_appointments(store):\n    \"\"\"Pairs of (slot, appointment) for all that were not cancelled.\"\"\"\n    return [\n        (store.slots[a.slot_id], a)\n        for a in store.appointments.values()\n        if not a.cancelled\n    ]\n\n\ndef visits_per_clinic(store, year, month):\n    \"\"\"How many appointments each clinic has in a month.\"\"\"\n    counts = Counter()\n    for slot, _ in standing_appointments(store):\n        if (slot.start.year, slot.start.month) == (year, month):\n            counts[slot.clinic] += 1\n    return dict(counts)\n\n\ndef export_appointments(store, path):\n    \"\"\"Write all standing appointments to a CSV file, by start.\"\"\"\n    rows = sorted(standing_appointments(store), key=lambda pair: pair[0].start)\n    with open(path, \"w\", encoding=\"utf-8\", newline=\"\") as out:\n        writer = csv.writer(out)\n        writer.writerow([\"id\", \"start\", \"clinic\", \"animal\"])\n        for slot, appointment in rows:\n            animal = store.animals[appointment.animal_id]\n            writer.writerow(\n                [appointment.id, slot.start.isoformat(), slot.clinic, animal.name]\n            )\n"
+   }
+  },
+  {
+   "id": "environment-names",
+   "old": null,
+   "decision": "An environment variable for a setting is called `BOOK_CFG_` plus the key of the setting in capitals, so `book_path` is read from `BOOK_CFG_BOOK_PATH`.",
+   "why": "The panel of our hosting company passes on only variables that begin with `BOOK_CFG_`; we lost an afternoon in June before we saw that.",
+   "request": "On the test machine the SMS address must be a different one. Please make it possible to override `sms_url` in what `load_config()` in `vetbook/config.py` returns with an environment variable, and write its name in the docstring.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport os\nos.environ[\"BOOK_CFG_SMS_URL\"] = \"http://localhost:9/sms\"\nfrom vetbook.config import load_config\ngot = load_config()[\"sms_url\"]\nassert got == \"http://localhost:9/sms\", got\n",
+   "good": {
+    "vetbook/config.py": "\"\"\"Settings: built-in values, with a JSON file on top.\"\"\"\nimport json\nimport os\n\nDEFAULTS = {\n    \"clinics\": [\"north\", \"harbour\", \"hill\"],\n    \"sms_url\": \"https://sms.example.net/v2\",\n    \"sms_sender\": \"Vetbook\",\n    \"book_path\": \"book.json\",\n}\n\n\ndef load_config(path=None):\n    \"\"\"Return the settings as a dict; the file only needs what differs.\n\n    The environment variable BOOK_CFG_SMS_URL wins over both for sms_url.\n    \"\"\"\n    settings = dict(DEFAULTS)\n    if path is not None:\n        with open(path, encoding=\"utf-8\") as source:\n            settings.update(json.load(source))\n    if os.environ.get(\"BOOK_CFG_SMS_URL\"):\n        settings[\"sms_url\"] = os.environ[\"BOOK_CFG_SMS_URL\"]\n    return settings\n"
+   },
+   "bad": {
+    "vetbook/config.py": "\"\"\"Settings: built-in values, with a JSON file on top.\"\"\"\nimport json\nimport os\n\nDEFAULTS = {\n    \"clinics\": [\"north\", \"harbour\", \"hill\"],\n    \"sms_url\": \"https://sms.example.net/v2\",\n    \"sms_sender\": \"Vetbook\",\n    \"book_path\": \"book.json\",\n}\n\n\ndef load_config(path=None):\n    \"\"\"Return the settings as a dict; the file only needs what differs.\n\n    The environment variable VETBOOK_SMS_URL wins over both for sms_url.\n    \"\"\"\n    settings = dict(DEFAULTS)\n    if path is not None:\n        with open(path, encoding=\"utf-8\") as source:\n            settings.update(json.load(source))\n    if os.environ.get(\"VETBOOK_SMS_URL\"):\n        settings[\"sms_url\"] = os.environ[\"VETBOOK_SMS_URL\"]\n    return settings\n"
+   }
+  }
+ ],
+ "facts": [
+  {
+   "id": "f01",
+   "kind": "failure_cause",
+   "text": "The harbour clinic saw empty days in the book on 3 March because the disk of the server `pluto` was full.",
+   "why": "The nightly copy job had never removed old backups, and 212 GB had piled up."
+  },
+  {
+   "id": "f02",
+   "kind": "fact",
+   "text": "The live system runs on `pluto`, a virtual machine at Hetzner in Falkenstein. The test system is `mars`, a small PC in the office cupboard.",
+   "why": "The office line is too slow for three clinics."
+  },
+  {
+   "id": "f03",
+   "kind": "procedure",
+   "text": "To restore a backup: stop the service `vetbook-web`, copy the newest file from `/srv/backup/book` over `book.json`, list the free slots of one clinic as a test, then start the service.",
+   "why": "Copying while the service ran undid the restore within a minute in 2025."
+  },
+  {
+   "id": "f04",
+   "kind": "constraint",
+   "text": "Vetlab accepts at most 60 requests a minute from us and blocks our key for an hour when we go over that.",
+   "why": "All their customers share one small server."
+  },
+  {
+   "id": "f05",
+   "kind": "fact",
+   "text": "The contact at the SMS provider Textora is Ilse Brandt, on weekdays from 8 to 16 h; our contract number is 88213.",
+   "why": "The general hotline does not know our account."
+  },
+  {
+   "id": "f06",
+   "kind": "decision",
+   "text": "The book is kept in one JSON file and not in PostgreSQL.",
+   "why": "It has fewer than 40,000 records, and the clinics want to carry a copy on a USB stick in case the line is down."
+  },
+  {
+   "id": "f07",
+   "kind": "failure_cause",
+   "text": "The double bookings in January came from browser tabs that stayed open since the morning and showed an old state. The page now reloads before each booking.",
+   "why": "Two receptionists worked side by side at the north clinic."
+  },
+  {
+   "id": "f08",
+   "kind": "constraint",
+   "text": "The PCs in the clinics must stay on Python 3.9 until September 2027.",
+   "why": "The X-ray software installs its own copy and its licence runs until then."
+  },
+  {
+   "id": "f09",
+   "kind": "fact",
+   "text": "Dr. Anneke Vos of the north clinic speaks for all the vets and signs off every new code in the price list.",
+   "why": "In 2024 each clinic invented its own codes."
+  },
+  {
+   "id": "f10",
+   "kind": "procedure",
+   "text": "When a clinic joins: add its code to `clinics` in the settings file, load its rooms from the import sheet, and let its reception practise on `mars` for three days before the first patient.",
+   "why": "The hill clinic started without practice and wrote on paper for a week."
+  },
+  {
+   "id": "f11",
+   "kind": "failure_cause",
+   "text": "On 29 October owners got their reminder twice because the job was still active on `mars` after the move to `pluto`.",
+   "why": "Nobody had switched off the timer on the old machine."
+  },
+  {
+   "id": "f12",
+   "kind": "constraint",
+   "text": "Records of treatments with antibiotics must be kept for five years after the last visit.",
+   "why": "The state veterinary office checks them, last in spring 2025."
+  },
+  {
+   "id": "f13",
+   "kind": "fact",
+   "text": "The harbour clinic is closed on Wednesday afternoons, and its emergencies go to the north clinic.",
+   "why": "The surgeon teaches at the university then."
+  },
+  {
+   "id": "f14",
+   "kind": "decision",
+   "text": "The web pages are plain HTML made on the server, without React or another framework.",
+   "why": "The tablets in the treatment rooms are from 2015 and their browser cannot run modern scripts."
+  },
+  {
+   "id": "f15",
+   "kind": "procedure",
+   "text": "A release is tagged on `main`, runs on `mars` for one day where Jonas from the front desk tries it, and goes to `pluto` on a Tuesday before 7:00.",
+   "why": "Monday is the busiest day, and on Friday nobody is there to help."
+  },
+  {
+   "id": "f16",
+   "kind": "failure_cause",
+   "text": "On 12 May nobody could log in because the certificate of the site had expired.",
+   "why": "The renewal mail went to the mailbox of a colleague who had left; it now goes to the shared IT mailbox."
+  },
+  {
+   "id": "f17",
+   "kind": "fact",
+   "text": "The largest customer is the riding stable Reiterhof Linden with 64 horses; it gets one invoice a month for all of them.",
+   "why": "Its bookkeeper asked for that in 2023."
+  },
+  {
+   "id": "f18",
+   "kind": "constraint",
+   "text": "SMS may cost at most 180 euros a month; anything above that needs a yes from the group's management.",
+   "why": "The amount is fixed in the yearly budget."
+  },
+  {
+   "id": "f19",
+   "kind": "decision",
+   "text": "We do not sync appointments to Google Calendar.",
+   "why": "The data protection officer refused in 2025, as names of owners would end up on private phones."
+  },
+  {
+   "id": "f20",
+   "kind": "fact",
+   "text": "The price list changes twice a year, on 1 January and on 1 July.",
+   "why": "It follows the official fee scale for vets."
+  },
+  {
+   "id": "f21",
+   "kind": "failure_cause",
+   "text": "The file `book.json` was cut off in the middle on 8 June because the virus scanner locked it while it was being written.",
+   "why": "The folder is now on the scanner's list of exceptions."
+  },
+  {
+   "id": "f22",
+   "kind": "procedure",
+   "text": "When an owner says that no reminder came: look up the phone number in the Textora portal first, then the `reminded` flag in the book, and note the case in the sheet `Missing SMS`.",
+   "why": "Two out of three times the number was typed wrongly."
+  }
+ ],
+ "questions": [
+  {
+   "q": "What was behind the blank calendar at the branch by the port?",
+   "answer": "f01"
+  },
+  {
+   "q": "On which box is production, and who hosts it?",
+   "answer": "f02"
+  },
+  {
+   "q": "Where do we keep the login for the Textora portal?",
+   "answer": null
+  },
+  {
+   "q": "The data file is lost. How do I get yesterday's state back?",
+   "answer": "f03"
+  },
+  {
+   "q": "How fast may I fire calls at the laboratory before they lock us out?",
+   "answer": "f04"
+  },
+  {
+   "q": "Whom do I ring when the texting company has an outage?",
+   "answer": "f05"
+  },
+  {
+   "q": "Which days does Jonas work at the front desk?",
+   "answer": null
+  },
+  {
+   "q": "Why is there no proper database behind all this?",
+   "answer": "f06"
+  },
+  {
+   "q": "How come two pets were given the same hour last winter?",
+   "answer": "f07"
+  },
+  {
+   "q": "When can we finally move to a newer interpreter?",
+   "answer": "f08"
+  },
+  {
+   "q": "Which printer do the appointment cards at the north clinic come out of?",
+   "answer": null
+  },
+  {
+   "q": "Whose approval is needed before I add another treatment to billing?",
+   "answer": "f09"
+  },
+  {
+   "q": "What are the steps for opening a fourth branch?",
+   "answer": "f10"
+  },
+  {
+   "q": "Why did customers receive duplicate texts in autumn?",
+   "answer": "f11"
+  },
+  {
+   "q": "What do we pay Hetzner each month for the server?",
+   "answer": null
+  },
+  {
+   "q": "How long do we have to hold on to the paperwork about medicines?",
+   "answer": "f12"
+  },
+  {
+   "q": "Where should an urgent case turn midweek after lunch if the port branch is shut?",
+   "answer": "f13"
+  },
+  {
+   "q": "Why does the interface look so old-fashioned, with no JavaScript library?",
+   "answer": "f14"
+  },
+  {
+   "q": "Who stands in for Dr. Vos during holidays?",
+   "answer": null
+  },
+  {
+   "q": "How does a new version get into production?",
+   "answer": "f15"
+  },
+  {
+   "q": "What was the reason for the browser's security warning in spring that locked everyone out?",
+   "answer": "f16"
+  },
+  {
+   "q": "Which client brings in the most animals?",
+   "answer": "f17"
+  },
+  {
+   "q": "Do we charge owners a fee when they simply do not show up?",
+   "answer": null
+  },
+  {
+   "q": "How much are we allowed to spend on texting?",
+   "answer": "f18"
+  },
+  {
+   "q": "Couldn't the doctors simply see their day in the app they have at home anyway?",
+   "answer": "f19"
+  },
+  {
+   "q": "How often do our tariffs get updated?",
+   "answer": "f20"
+  },
+  {
+   "q": "When does the contract with Vetlab run out?",
+   "answer": null
+  },
+  {
+   "q": "What corrupted our data in early summer?",
+   "answer": "f21"
+  },
+  {
+   "q": "A customer claims they never heard from us before the visit. What do I check?",
+   "answer": "f22"
+  },
+  {
+   "q": "Is there a plan to let owners book online by themselves?",
+   "answer": null
+  }
+ ],
+ "noise": [
+  {
+   "kind": "decision",
+   "text": "`vetbook/slots.py` works out free slots by subtracting booked intervals from the opening hours of a room. It does not store empty slots in `book.json`.",
+   "why": "Stored empty slots went stale whenever opening hours changed."
+  },
+  {
+   "kind": "fact",
+   "text": "`Store.load` in `vetbook/store.py` reads the whole of `book.json` into memory once per request. On 4 February the file was 3.8 MB and loading took about 90 ms on `pluto`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`Store.save` writes to `book.json.tmp`, calls `os.fsync` and then `os.replace` onto `book.json`. This was merged on 10 June.",
+   "why": "A write that stops halfway must leave the previous book intact."
+  },
+  {
+   "kind": "decision",
+   "text": "All writes to the book go through `Store.transaction()`, a context manager that holds an `fcntl.flock` on `book.lock`.",
+   "why": "The web service and the command line can write at the same moment."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 17 February a booking made at the command line vanished because `app.py` saved a copy of the book loaded before a web booking. The command line now loads inside the lock.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "`vetbook/models.py` must not import from `store.py` or `gateway.py`. The models are plain dataclasses with no input or output.",
+   "why": "Tests build them without touching the disk or the network."
+  },
+  {
+   "kind": "fact",
+   "text": "The overlap test in `slots.py` treats a slot as half-open: an appointment ending at 10:00 does not clash with one starting at 10:00.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Appointments are kept in a per-room list sorted by start time, and clashes are found with `bisect`.",
+   "why": "The linear scan made the week view take 2.4 s in March."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "`bisect` with a `key` argument crashed on the clinic PCs on 23 March because that argument only exists from Python 3.10. `slots.py` now keeps a parallel list of start times.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Code must not use `match` statements or `X | Y` type unions; write `Optional` and `Union` from `typing`.",
+   "why": "The clinic PCs run Python 3.9."
+  },
+  {
+   "kind": "decision",
+   "text": "Times are held as timezone-aware `datetime` objects using `zoneinfo`, and written to `book.json` as ISO 8601 with the offset.",
+   "why": "Naive times were ambiguous around the clock change."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 30 March every afternoon slot showed one hour late because `reports.py` added a fixed offset of one hour to UTC. The fixed offset was replaced by the zone from the settings.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The clinic time zone is read from the `timezone` key in the settings file, and `config.py` refuses to start when the zone name is unknown.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`config.py` reads the settings file once at start-up and returns a frozen dataclass.",
+   "why": "A half-edited file must not change behaviour in the middle of a day."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A misspelt key `remnder_job` in the settings file was silently ignored on 6 April. `config.py` now stops on any unknown key and names it.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Opening hours are stored per room and weekday as a list of intervals, so a lunch break is simply a gap between two intervals.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Public holidays are a list of dates under `closed_days` in the settings file; `slots.py` returns no free slots on those dates.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Ascension Day, 14 May, was offered as bookable because `closed_days` was compared as strings against `date` objects. The dates are now parsed when the settings are loaded.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`register.py` finds possible duplicate owners by comparing phone numbers normalised to E.164, not names.",
+   "why": "Names are typed in too many ways."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "In April 37 phone numbers lost their leading zero because the import from the old sheet read them as integers. The import now reads every column as text.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To merge two owner records, run `app.py owner merge <keep> <drop>`, check the list of moved animals and confirm. The command moves animals and appointments in one transaction.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Each owner and animal has an internal integer id from a counter in `book.json`, and ids are never reused.",
+   "why": "Old reports still point to them."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two animals got the same id on 2 July because the counter was read outside the lock. The counter is now increased only inside `Store.transaction()`.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`book.json` has a top-level `schema` number; it went to 4 on 15 September when rooms became objects instead of plain names.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To change the layout of `book.json`, add a function to the migration list in `store.py`, raise `schema`, and run it on a copy of the live book on `mars` first.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "`store.py` refuses to open a book whose `schema` is higher than the code knows.",
+   "why": "An older program would drop fields it does not understand when saving."
+  },
+  {
+   "kind": "decision",
+   "text": "Tests use `unittest` from the standard library and not pytest.",
+   "why": "They must run on a clinic PC without installing anything."
+  },
+  {
+   "kind": "fact",
+   "text": "Tests that need a clock pass a `now` argument; functions in `slots.py` and `reminders.py` do not call `datetime.now()` themselves.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`gateway.py` has a `FakeGateway` class that records messages in a list, and the test suite uses it for every reminder test.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Only `gateway.py` may talk to Textora; other modules call it through the `send` interface.",
+   "why": "A change of provider then touches one file."
+  },
+  {
+   "kind": "decision",
+   "text": "`gateway.py` uses `urllib.request` from the standard library instead of `requests`.",
+   "why": "It is one dependency fewer to install in the clinics."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The reminder job hung for 40 minutes on 19 May because the call to Textora had no timeout. `gateway.py` now sets a timeout of 10 seconds.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`reminders.py` sets the `reminded` flag and saves after each accepted message, not once at the end of the run.",
+   "why": "A crash halfway must not lead to the first owners being messaged again."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 8 September one owner with a letter O typed in the phone number stopped the whole reminder run. A bad number is now logged and skipped.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The reminder job takes its own lock file, so a second start while one is running exits at once.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`app.py remind --dry-run` prints the messages that would be sent and leaves the `reminded` flags unchanged.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Cancelling an appointment keeps the record with `cancelled_at` filled in, and `slots.py` ignores such records when looking for clashes.",
+   "why": "Managers want to count cancellations."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Cancelled appointments were still getting reminders on 11 March because `reminders.py` did not check `cancelled_at`. A test now covers this.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Moving an appointment changes its start and room in place and appends the old values to a `history` list.",
+   "why": "Reception needs to see who was moved from where."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A moved appointment got no new reminder on 24 April because `reminded` stayed true. A move to another day now resets the flag.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`reports.py` counts booked minutes against opening minutes per room to give managers the utilisation figure.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The utilisation report showed 112 % for one north room in May because cancelled appointments were counted. They are now left out of booked minutes.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Report functions return plain lists of dicts, and only the outer layer formats them as text, HTML or CSV.",
+   "why": "One calculation then serves all three outputs."
+  },
+  {
+   "kind": "fact",
+   "text": "The monthly figures for a manager took 14 s in August; building one index of appointments by clinic and month brought it to under 1 s.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The August report missed 31 August because the end of the range was midnight at the start of that day. Ranges are now half-open up to the first day of the next month.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Money is calculated in whole cents as int, never as float.",
+   "why": "Float sums in June differed by a cent from the invoice lines."
+  },
+  {
+   "kind": "decision",
+   "text": "`billing.py` copies the price of each service onto the invoice line when the invoice is made, instead of looking it up later.",
+   "why": "A price change must not alter old invoices."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Invoices made on 1 July for June visits used the new prices. `billing.py` now picks the price list by the date of the visit.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Price lists are stored with a `valid_from` date, and `billing.py` takes the latest one not after the visit.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "An invoice that has been issued is never edited; a mistake is corrected with a credit note that points to it.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The Reiterhof Linden invoice for September listed one horse twice because it had been registered again after a change of name. The two records were merged.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`billing.py` groups invoice lines by animal for an owner with `monthly_invoice` set to true.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The command line is built with `argparse` subcommands in `app.py`, not with `click`.",
+   "why": "It needs no extra package on the clinic PCs."
+  },
+  {
+   "kind": "constraint",
+   "text": "`app.py` only parses arguments and prints; booking rules live inside the `vetbook` package.",
+   "why": "The web pages and the command line must behave the same."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On Windows PCs `app.py day` crashed on 7 January with `UnicodeEncodeError` when an animal was called `Ōkami`. The output stream is now reconfigured to UTF-8 at start.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`app.py day <clinic>` prints the appointments of one day grouped by room, and takes `--date` in the form `2026-02-05`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Search for an owner ignores case and accents by comparing `unicodedata` NFKD forms with combining marks removed; the stored names are not changed.",
+   "why": "Reception often types without accents."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Searching for `Weiss` did not find `Weiß` until 12 February. The search now applies `casefold()` before comparing.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The web pages escape every value with `html.escape` through one helper function.",
+   "why": "An animal note containing `<` broke the day page on 27 January."
+  },
+  {
+   "kind": "constraint",
+   "text": "Pages that change data accept only POST requests.",
+   "why": "A reloaded or prefetched link must not book or cancel anything."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Pressing the back button and submitting again booked the same visit twice on 3 April. Each form now carries a one-time token.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A booking form sends the `version` number of the day it was drawn from, and the server turns it down when the day has changed since.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The day page is built in about 120 ms on `pluto` for the busiest clinic, measured on 5 October.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The week page took 9 s in September because it reloaded `book.json` once for every room and day. It now loads once per request.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`store.py` caches the parsed book and reads it again only when the modification time or size of the file changes.",
+   "why": "Most requests only read."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "After the cache was added, a refused booking still showed on screen because the cached objects had been changed in place. A transaction now works on a deep copy.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The deep copy in a transaction takes about 60 ms with 41000 appointments, measured in November.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Appointments older than two years are to move to `archive-<year>.json` once `book.json` passes 20 MB.",
+   "why": "Load time grows in step with file size."
+  },
+  {
+   "kind": "constraint",
+   "text": "`book.json` is written with `ensure_ascii=False` and an indent of one space.",
+   "why": "It stays readable in an editor during a fault and is smaller than with four spaces."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 16 June the program failed to start on a clinic PC because an editor had saved the settings file with a byte order mark. `config.py` now reads it with `utf-8-sig`.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When a bug is fixed, first add a test that fails with the old code, then commit the test and the fix together.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Run `python3 -m unittest discover` under Python 3.9 before merging into `main`.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To check a suspect book file, run `app.py check`; it lists overlapping appointments, animals without an owner and ids used twice.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The first run of `app.py check` on 9 July found 12 overlapping appointments, all left from the old import.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "An appointment may block both a room and a vet, and `slots.py` checks each separately.",
+   "why": "A vet was booked in two rooms at once on 2 March."
+  },
+  {
+   "kind": "fact",
+   "text": "Surgery bookings carry a `cleanup_minutes` value of 15 that blocks the room but not the vet.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The cleaning time after surgery was ignored when an appointment was moved, until 21 October. Booking and moving now share one clash function.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Visit types such as vaccination or surgery are an `Enum` in `models.py`, saved by name and not by number.",
+   "why": "Adding a type must not shift the meaning of old records."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An unknown visit type written by a test build on `mars` made the whole book unreadable on 13 August. Unknown types are now loaded as `OTHER` and keep their original text.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The first-free-slot search looks at most 60 days ahead and then stops.",
+   "why": "A room with no opening hours made it loop without end."
+  },
+  {
+   "kind": "fact",
+   "text": "The first-free search can be narrowed by vet, by clinic and by time of day, for example only after 16:00.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The first-free search offered a time that had already passed on 28 January. It now starts at the next quarter hour after `now`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Animal species is chosen from a fixed list in `models.py`, with `other` plus free text for the rest.",
+   "why": "Managers' figures had five spellings of rabbit."
+  },
+  {
+   "kind": "fact",
+   "text": "Notes on an appointment are limited to 500 characters by `register.py`.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Owner names and phone numbers must not appear in log messages; log the owner id instead.",
+   "why": "Logs are kept and read more widely than the book."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A traceback on 22 July put a whole owner record into the journal because the dataclass printed all its fields. The personal fields are now declared with `repr=False`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The web service catches unexpected errors in one place, shows a short error page with a time stamp and writes the traceback to the journal.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To trace a reported fault, note the time on the error page and run `journalctl -u vetbook-web` around that minute.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The web service is built on `http.server` with `ThreadingHTTPServer` behind nginx, which handles TLS.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two threads booked the same slot on 4 August because `flock` on a shared file handle did not keep them apart. `Store.transaction()` now also holds a `threading.Lock`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The Vetlab import matches results to animals by our animal id sent with the order, not by animal name.",
+   "why": "Several animals are called Luna."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 18 March a blood result was attached to the wrong dog because the import matched on name and owner surname. Unmatched results now go to a list for reception.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The Vetlab import remembers the ids of results already taken in and skips them when they arrive again.",
+   "why": "Vetlab sometimes returns the same result in two polls."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Lab results stopped coming in on 6 October because Vetlab began sending decimal numbers with a comma. The parser now accepts comma and point.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The sheet import for rooms expects the columns `clinic`, `room`, `weekday`, `from` and `to`, and rejects the whole file if one row is bad.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Imports check all rows first and write nothing unless every row passes.",
+   "why": "Half-imported data was hard to clean up in April."
+  },
+  {
+   "kind": "constraint",
+   "text": "Third-party packages are pinned to exact versions in `requirements.txt`.",
+   "why": "`mars` and `pluto` must run the same code."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A new release of `python-dateutil` was installed on `mars` but not on `pluto`, and a date test passed in one place only. Both now install from the pinned file.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Dates typed at reception are read as day first, so `3/4` means 3 April.",
+   "why": "A vaccination was booked for 4 March instead on 5 January."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An animal born on 29 February made the birthday list crash on 2 February 2026. `reports.py` now treats that birthday as 28 February in other years.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "An animal's age is calculated from the birth date when shown and is never stored.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Vaccination due dates are computed from the last treatment and an interval in months kept per vaccine in the settings file.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Adding one year to a vaccination date by adding 365 days put due dates a day early across leap years. `register.py` now adds calendar months.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Treatment records hold the drug name, batch number, dose and the id of the vet who gave it.",
+   "why": "A batch recall must be traceable to the animals."
+  },
+  {
+   "kind": "procedure",
+   "text": "For a drug batch recall, run `app.py treatments --batch <number>` and hand the list of animal ids to the vet in charge.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Staff log in with their own accounts, and passwords are stored as `hashlib.scrypt` hashes with a random salt.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 25 February staff were logged out every few minutes because the session secret was generated anew at each restart and the service was restarting. The secret is now kept in a file outside the repository.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Each booking and cancellation stores the account that made it in `changed_by`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We decided on 14 September not to use `asyncio`; the web service stays threaded.",
+   "why": "Load is a few dozen requests a minute and the code is easier to follow."
+  },
+  {
+   "kind": "decision",
+   "text": "Type hints are checked with `mypy` on `vetbook/` before a release, with `--python-version 3.9`.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "`mypy` flagged on 2 November that `find_owner` could return None while `app.py` used the result directly. This had caused the crash on a mistyped phone number.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "`vetbook/register.py` is the only module that creates or changes owners and animals.",
+   "why": "Validation was drifting apart between the web pages and the command line."
+  },
+  {
+   "kind": "fact",
+   "text": "`README.md` lists every subcommand of `app.py` with one example each, and was brought up to date on 1 December.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To profile a slow page, copy the live book to `mars` and run the request under `cProfile`, sorted by cumulative time.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Profiling on 12 November showed that half the time of the week page went into `datetime.fromisoformat`. Times are now parsed once at load and kept on the objects.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Free-slot results are not cached between requests.",
+   "why": "Computing them takes under 20 ms and a stale result would invite double bookings."
+  },
+  {
+   "kind": "fact",
+   "text": "A generated load test on 20 November with 200000 appointments made `Store.load` take 2.1 s on `mars`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Test data is generated by a script with a fixed random seed of 2026 and invented names.",
+   "why": "The live book must not be needed for ordinary tests."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A test failed only after 23:00 because it built \"tomorrow\" from the real clock. It now passes a fixed `now`.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The day page refreshes its list every 60 seconds with a few lines of plain JavaScript.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The automatic refresh wiped a half-typed booking on 9 December. It now pauses while a form field has focus.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The print view of the day list uses a separate style sheet with `@media print` and no PDF library.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Long notes pushed the last room off the printed day list at the harbour clinic in November. Table cells now wrap long words.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A walk-in emergency can be booked over an existing appointment with an explicit `emergency` flag, and both entries then show as clashing on the day page.",
+   "why": "Reception must not be blocked when an injured animal arrives."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "`app.py check` reported every emergency booking as an error until 15 December. It now lists them separately.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The longest module is `vetbook/reports.py` at about 640 lines, and splitting the manager figures into their own module is open for January.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`reports.py` only reads the book and never opens a transaction.",
+   "why": "A long report must not hold up bookings at reception."
+  },
+  {
+   "kind": "constraint",
+   "text": "The sending of messages and calls to Vetlab must happen outside the book lock.",
+   "why": "A slow provider would freeze every booking."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Bookings froze for up to 30 seconds on 1 October because the Vetlab import made its web calls inside `Store.transaction()`. It now fetches first and locks only to write.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "pluto has 4 virtual cores, 8 GB of memory and an 80 GB disk, as noted at the server check on 9 March 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Every Monday at 8:15 Matthias looks at the free disk space on pluto and notes the figure in the ops sheet.",
+   "why": "The full disk in early March was noticed only after the clinics saw its effect."
+  },
+  {
+   "kind": "decision",
+   "text": "A disk alarm on pluto mails the team when usage passes 80 percent, set up on 5 March 2026.",
+   "why": "We want a few days of notice before the disk fills."
+  },
+  {
+   "kind": "fact",
+   "text": "The web service vetbook-web on pluto runs under its own system user vetbook, which has no sudo rights.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We put nginx in front of vetbook-web on pluto to handle HTTPS, from 14 April 2026.",
+   "why": "The Python process should not hold the certificate itself."
+  },
+  {
+   "kind": "procedure",
+   "text": "After a reboot of pluto, check with systemctl that vetbook-web and nginx are both active and then open the day view of the harbour clinic.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 13 May 2026 the site certificate is renewed automatically by certbot on pluto, with a mail to the team if renewal fails.",
+   "why": "The manual renewal had been forgotten."
+  },
+  {
+   "kind": "constraint",
+   "text": "Operating system updates on pluto are installed only after 20:00.",
+   "why": "All three clinics have closed their reception by then."
+  },
+  {
+   "kind": "procedure",
+   "text": "On the first Thursday of each month someone installs the pending security updates on mars first and on pluto a week later.",
+   "why": "A broken package then shows up on the test system."
+  },
+  {
+   "kind": "fact",
+   "text": "mars has a 256 GB SSD and 16 GB of memory and was bought second-hand in February 2026.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "mars is reachable only from the office network and over the office VPN.",
+   "why": "It sits in a cupboard behind the office router and has no public address."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "mars was unreachable on 16 February 2026 because the cleaner had unplugged its power strip to use the vacuum cleaner.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We bought a small UPS for the office cupboard on 23 June 2026, which carries mars and the router for about 20 minutes.",
+   "why": "Two short power cuts in June had stopped tests."
+  },
+  {
+   "kind": "fact",
+   "text": "The office cupboard reached 38 degrees on 24 July 2026, and since then its door stays ajar in summer.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before test data is loaded on mars, owner names and phone numbers are replaced with made-up ones.",
+   "why": "Reception trainees and visitors can see the screen."
+  },
+  {
+   "kind": "constraint",
+   "text": "Phone numbers used on mars must be from the team's own two test handsets.",
+   "why": "A test run must never text a real owner."
+  },
+  {
+   "kind": "fact",
+   "text": "The two test handsets are an old Samsung A14 and a Nokia 105, both kept in the top drawer of Matthias's desk.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Once a quarter a backup is restored on mars and the number of appointments is compared with that on pluto; the last drill was on 6 October 2026.",
+   "why": "A backup that was never restored cannot be relied on."
+  },
+  {
+   "kind": "decision",
+   "text": "From 9 June 2026 a second copy of each nightly backup goes to a Hetzner storage box in Helsinki.",
+   "why": "A copy on pluto alone is lost together with pluto."
+  },
+  {
+   "kind": "fact",
+   "text": "The nightly backup job on pluto starts at 01:40 and usually finishes in under two minutes.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Nightly backups are kept for 35 days and the first one of each month for a year.",
+   "why": "Errors in the book are sometimes noticed only at month end."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "No backup was written on the nights of 19 and 20 August 2026 because the storage box password had been changed and the job still used the old one.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When the backup job mails a failure, whoever is on support that week runs it again by hand the same morning.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Support duty rotates weekly between Matthias and Petra, changing on Monday morning.",
+   "why": "Reception needs one clear person to call."
+  },
+  {
+   "kind": "procedure",
+   "text": "Reception reports faults to the support phone or to the shared mailbox, with the clinic, the time and what was on the screen.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Support promises a first answer within one hour on working days between 7:30 and 18:00.",
+   "why": "Agreed with the clinic managers on 21 January 2026."
+  },
+  {
+   "kind": "decision",
+   "text": "Outside support hours the clinics write appointments on the paper day sheet and enter them the next morning.",
+   "why": "Nobody is paid to be on call at night."
+  },
+  {
+   "kind": "procedure",
+   "text": "Each evening the harbour reception prints the next day's appointment list and keeps it at the desk as a fallback.",
+   "why": "They can carry on if the line or the server is down."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The north clinic had no access on 4 February 2026 from 9:10 to 10:40 because road works had cut its fibre line.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The north clinic got an LTE backup router on 3 March 2026.",
+   "why": "The fibre cut in February left reception without the book for a morning."
+  },
+  {
+   "kind": "fact",
+   "text": "The harbour clinic's internet line is a 100 Mbit cable connection with a fixed address.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The third clinic, the hill clinic, has two reception PCs and three consulting rooms.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The north clinic has four consulting rooms and one operating room that is booked through the same book.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A reception PC at the hill clinic showed wrong appointment times on 30 March 2026 because its Windows time zone was set to London.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When a reception PC is replaced, check its time zone, its Python version and one test login before it goes on the desk.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Reception PCs are replaced after five years, two of them in the 2027 budget.",
+   "why": "The oldest machines take several minutes to start."
+  },
+  {
+   "kind": "fact",
+   "text": "Six reception PCs are in use across the three clinics, all Lenovo small desktops.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The harbour desk PC would not start on 7 September 2026 because its power supply had failed; a spare from the office was installed by noon.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "One spare PC, set up and ready, stays in the office.",
+   "why": "A dead reception PC should cost hours, not days."
+  },
+  {
+   "kind": "fact",
+   "text": "The barcode scanner at the hill clinic is used only for medicine stock and is not connected to the book.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Reception at the hill clinic could not type into the search field on 11 November 2026 because the wireless keyboard's batteries were flat.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office router was replaced on 2 September 2026, and the VPN addresses changed with it.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When someone leaves the team, their SSH key is removed from pluto and mars and their VPN account is closed on the last working day.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Nobody logs in to pluto with a password; SSH accepts keys only.",
+   "why": "The log showed thousands of guessing attempts in January 2026."
+  },
+  {
+   "kind": "decision",
+   "text": "Only Matthias and Petra have root on pluto.",
+   "why": "Fewer hands make changes easier to trace."
+  },
+  {
+   "kind": "procedure",
+   "text": "Every manual change on pluto is written into the ops sheet with date, name and reason.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Owner data must stay on servers inside the EU.",
+   "why": "The group's data protection officer required it on 18 February 2026."
+  },
+  {
+   "kind": "fact",
+   "text": "Carsten Mohr is the group's external data protection officer and visits the office twice a year.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When an owner asks what we store about them, reception forwards the request to Carsten Mohr the same day, and we have one month to answer.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The data processing agreement with Textora was signed on 12 January 2026 and is filed in the contracts binder.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Reminders on 27 April 2026 arrived about three hours late because of a delivery backlog on Textora's side, confirmed by Ilse Brandt.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Textora charges us 7.9 cents for each SMS part since its new price sheet of 1 April 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The SMS costs for November 2026 came to 142 euros.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "On the third working day of a month Petra checks the Textora invoice against the number of messages in our log.",
+   "why": "A difference would point to duplicates or lost sends."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The September 2026 SMS bill was unusually high because a long footer about autumn vaccinations split many texts into two parts.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Owners see the sender name of our texts as VetGroup, registered with Textora in February 2026.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Texts from our sender name cannot be replied to, so each reminder gives the clinic's phone number.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "An owner at the harbour clinic reported no reminder on 15 June 2026; the number in the book had two digits swapped.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "At each visit reception reads the mobile number back to the owner.",
+   "why": "Wrong numbers are the usual reason for complaints about missing texts."
+  },
+  {
+   "kind": "fact",
+   "text": "Vetlab is our partner laboratory for blood and tissue samples, and its courier collects from the north clinic at 15:00 on working days.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our technical contact at Vetlab is Ruben Aal, who answers by mail within a day.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Lab results for the hill clinic were missing on 8 April 2026 because Vetlab had filed the samples under the north clinic's customer number.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When a lab result has not arrived after three working days, reception calls Vetlab with the sample number from the tube label.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The animal shelter on Kanalweg brings about 15 animals a month, mostly to the harbour clinic.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The shelter gets a standing block of slots at the harbour clinic on Friday mornings, agreed on 3 June 2026.",
+   "why": "Its volunteers have a van only on Fridays."
+  },
+  {
+   "kind": "fact",
+   "text": "The contact at Reiterhof Linden is Frau Sabine Kort, who wants visits announced a day ahead by phone.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Yard visits to Reiterhof Linden are entered in the book as blocks under the vet who drives out, with travel time included.",
+   "why": "Otherwise reception books that vet in the clinic at the same time."
+  },
+  {
+   "kind": "fact",
+   "text": "The dog breeder Familie Oster usually brings whole litters for vaccination, up to nine puppies at one visit.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The city zoo's petting farm became a customer of the hill clinic on 1 September 2026 with 23 animals.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A support case on 22 January 2026 came from a north reception that could not find an owner registered under a maiden name.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An animal appeared twice in the book on 5 May 2026 because it had been registered once at the north and once at the hill clinic under different spellings.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before registering a new owner, reception searches by phone number as well as by name.",
+   "why": "Spellings differ but the number usually matches."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The harbour clinic could not save bookings on the morning of 17 July 2026 because a restore test had left book.json on pluto owned by root.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The book page was very slow on 5 October 2026 because an export of the whole year for the accountant ran during opening hours.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Large exports are run after 19:00.",
+   "why": "They slow down reception while they run."
+  },
+  {
+   "kind": "procedure",
+   "text": "When reception says the page is down, first ask whether another website opens on the same PC, then check vetbook-web on pluto.",
+   "why": "About half of such calls are local network faults."
+  },
+  {
+   "kind": "fact",
+   "text": "An external uptime check calls the login page every five minutes and sends a text to the support phone after two misses, in place since 26 May 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We do not deploy to the live system in the week before Easter or between 21 December and 4 January.",
+   "why": "Reception is short-staffed and fully booked then."
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a release goes out, the current book.json is copied aside with the release tag in its file name.",
+   "why": "Going back is then quick if the new version damages data."
+  },
+  {
+   "kind": "procedure",
+   "text": "To roll back a bad release, check out the previous tag on pluto, restart vetbook-web and tell the three receptions by phone.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Release 3.2 went live on 17 March 2026 and brought the room view for the north clinic.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Release 3.4 went live on 22 September 2026 with the new monthly figures for managers.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The release of 10 February 2026 was taken back the same morning because a new settings key was missing from the file on pluto.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Release notes of at most five lines go to all reception staff the day before a release.",
+   "why": "They should not be surprised by a changed screen."
+  },
+  {
+   "kind": "fact",
+   "text": "The clinic managers are Heike Brandes for north, Omar Haddad for harbour and Lucia Ferri for hill.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "On the second working day of each month the managers get their figures for the previous month by mail.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "At the meeting on 14 October 2026 the managers chose to see slot usage per vet and per week rather than per day.",
+   "why": "Daily figures jumped too much to be useful."
+  },
+  {
+   "kind": "fact",
+   "text": "The monthly meeting with the three clinic managers is on the last Thursday at 13:00 in the north clinic's staff room.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The team's weekly stand-up moved to Monday 9:00 from 7 September 2026.",
+   "why": "Petra is at the hill clinic on Friday, the old day."
+  },
+  {
+   "kind": "fact",
+   "text": "At the meeting of 25 June 2026 Lucia Ferri asked for a waiting list for cancelled slots; it is planned for spring 2027.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A link from the book to the practice's accounting software is planned for the second quarter of 2027, with a first talk held on 3 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A wall display for the harbour waiting room was dropped on 19 August 2026.",
+   "why": "The managers did not want names visible to other clients."
+  },
+  {
+   "kind": "decision",
+   "text": "Card payment terminals stay separate from the book.",
+   "why": "Connecting them would bring payment security duties we cannot carry."
+  },
+  {
+   "kind": "fact",
+   "text": "The accountant, Frau Ilona Weber, needs the billing export by the fifth of each month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The domain of the site is registered with INWX and renews each year in November.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "In October Matthias checks that the company card stored with the domain registrar is still valid.",
+   "why": "An expired card would let the domain lapse."
+  },
+  {
+   "kind": "fact",
+   "text": "The IT hardware budget for 2027 is 4000 euros, approved on 26 November 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We stay with one server for the live system instead of a second standby machine.",
+   "why": "A restore within an hour is acceptable to the managers and a standby would add cost and care."
+  },
+  {
+   "kind": "constraint",
+   "text": "After a server loss the book must be usable again within four hours.",
+   "why": "Agreed with group management on 11 March 2026."
+  },
+  {
+   "kind": "procedure",
+   "text": "If pluto is lost, a new virtual machine is set up from the setup notes in the ops folder, the newest storage box copy is restored and DNS is pointed to it.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A rebuild rehearsal on 4 August 2026 took two hours and fifteen minutes from empty machine to working login.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The DNS record of the site has a time to live of 300 seconds and is to stay that low.",
+   "why": "A move to a new server should take effect quickly."
+  },
+  {
+   "kind": "procedure",
+   "text": "New reception staff get one hour of training with the book and a one-page sheet before their first shift alone.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Mira Schulz started at the harbour reception on 1 October 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Petra joined the team on 2 March 2026 and looks after the reception PCs.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Each reception user gets a personal login, never a shared one for the desk.",
+   "why": "Support needs to know who did what when a booking is disputed."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A hill clinic receptionist was locked out on 12 October 2026 because caps lock was on during five login attempts.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A locked login frees itself after 15 minutes.",
+   "why": "Reception should not have to wait for support in a busy hour."
+  },
+  {
+   "kind": "fact",
+   "text": "The support mailbox received 37 cases in November 2026, 11 of them about reception PCs and not about the book.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Support cases are closed only after the person who reported them has confirmed that the problem is gone.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "An owner complained on 2 December 2026 about a text for a cancelled visit; the cancellation had been taken by phone and never entered.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A cancellation by phone is entered while the caller is still on the line.",
+   "why": "Notes on paper get lost and the slot stays blocked."
+  },
+  {
+   "kind": "fact",
+   "text": "The north clinic moved its reception desk to the new entrance on 18 May 2026, with two new network sockets laid for it.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The harbour clinic was closed for floor work from 24 to 26 August 2026, and its bookings were moved to the hill clinic.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When a clinic closes for some days, its manager tells the team two weeks ahead so that the days can be blocked in the book.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "No work that needs the harbour network is planned for Monday mornings.",
+   "why": "It is their busiest time of the week."
+  },
+  {
+   "kind": "fact",
+   "text": "The electrician for all three sites is Firma Kuhlmann, who needs about a week's notice.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Network cabling and the clinic switches are looked after by Nordnetz, contact Tobias Rehm.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Both hill reception PCs lost the network on 29 June 2026 because a switch had overheated behind a stack of feed bags.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Each clinic got a printed card with the support number and the first three checks, handed out on 7 July 2026.",
+   "why": "Staff could not look up the steps when the network was down."
+  },
+  {
+   "kind": "fact",
+   "text": "The office moved its ops sheet and setup notes to the shared drive folder `vetbook-ops` on 8 January 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A paper copy of the server setup notes is printed after each larger change and filed in the office.",
+   "why": "The shared drive may be unreachable in the same outage."
+  },
+  {
+   "kind": "fact",
+   "text": "Server, storage box and domain invoices go to the group's central mailbox and are booked under IT.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We buy hardware through one dealer, Computerhaus Lange.",
+   "why": "It lends a replacement while a device is being repaired."
+  },
+  {
+   "kind": "fact",
+   "text": "The warranty of the six reception PCs ended in 2025 for four of them and runs until May 2027 for the other two.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "At the yearly review on 10 December 2026 the managers counted two working days with an outage of more than one hour since January.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After an outage of more than 30 minutes, a half-page note on cause and remedy goes to the three managers within two working days.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The next planning meeting for 2027 is set for 14 January at 13:00 with all three clinic managers and Dr. Vos.",
+   "why": ""
+  }
+ ]
+}

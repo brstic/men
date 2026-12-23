@@ -1,0 +1,1834 @@
+{
+ "name": "pedalpost",
+ "about": "Pedalpost is the dispatch and pricing code of a regional cargo-bike courier. It prices trips, gives jobs to riders, hands far parcels to a partner and produces figures for the office.",
+ "language": "js",
+ "files": {
+  "package.json": "{\n  \"name\": \"pedalpost\",\n  \"version\": \"1.8.0\",\n  \"description\": \"Dispatch and pricing for a regional cargo-bike courier\",\n  \"private\": true,\n  \"type\": \"commonjs\",\n  \"main\": \"src/dispatch.js\",\n  \"engines\": {\n    \"node\": \">=20\"\n  },\n  \"scripts\": {\n    \"start\": \"node src/dispatch.js\"\n  },\n  \"license\": \"UNLICENSED\"\n}\n",
+  "README.md": "# pedalpost\n\nDispatch and pricing for a regional cargo-bike courier.\n\n## Run\n\n    node src/dispatch.js\n\nprints a sample morning: a few jobs are priced, given to riders and summed up.\n\n## Modules\n\n- `src/config.js` - settings\n- `src/routes.js` - points (kilometres east and north of the main depot) and distances\n- `src/pricing.js` - quotes in euro cents\n- `src/jobs.js` - jobs, kept in memory\n- `src/riders.js` - riders and their bikes\n- `src/dispatch.js` - gives jobs to riders\n- `src/partners.js` - the Velogate gateway, for parcels that leave the region\n- `src/notify.js` - texts for customers\n- `src/report.js` - figures for the office\n- `src/log.js` - log output\n\nThere are no dependencies.\n",
+  "src/config.js": "'use strict';\n\nconst config = {\n  // how many jobs one rider may hold at the same time\n  maxJobsPerRider: 10,\n\n  // price of a trip, in cents\n  baseFeeCents: 450,\n  perKmCents: 80,\n\n  // average speed of a loaded bike\n  speedKmh: 15,\n\n  partner: {\n    name: 'velogate',\n    region: 'south',\n  },\n};\n\nmodule.exports = config;\n",
+  "src/log.js": "'use strict';\n\nconst history = [];\n\nfunction write(level, message) {\n  const line = `[${level}] ${message}`;\n  history.push(line);\n  console.log(line);\n}\n\nfunction info(message) {\n  write('info', message);\n}\n\nfunction warn(message) {\n  write('warn', message);\n}\n\nfunction recent(count = 20) {\n  return history.slice(-count);\n}\n\nmodule.exports = { info, warn, recent };\n",
+  "src/routes.js": "'use strict';\n\nconst config = require('./config');\n\n// Points are { x, y }: kilometres east and north of the main depot.\nconst DEPOT = { x: 0, y: 0 };\n\nfunction straightLineKm(from, to) {\n  return Math.hypot(to.x - from.x, to.y - from.y);\n}\n\nfunction minutesFor(km) {\n  return Math.round((km / config.speedKmh) * 60);\n}\n\nfunction nearest(point, candidates) {\n  let best = null;\n  for (const candidate of candidates) {\n    if (!best || straightLineKm(point, candidate) < straightLineKm(point, best)) {\n      best = candidate;\n    }\n  }\n  return best;\n}\n\nmodule.exports = { DEPOT, straightLineKm, minutesFor, nearest };\n",
+  "src/pricing.js": "'use strict';\n\nconst config = require('./config');\nconst { straightLineKm } = require('./routes');\n\nconst SERVICE_FACTOR = { express: 1.5, standard: 1, economy: 0.8 };\n\nfunction tripCents(km) {\n  return config.baseFeeCents + Math.round(km * config.perKmCents);\n}\n\n// request: { from, to, service }\nfunction quote(request) {\n  const km = straightLineKm(request.from, request.to);\n  const factor = SERVICE_FACTOR[request.service] || 1;\n  const tripPrice = tripCents(km);\n  return {\n    km,\n    tripCents: tripPrice,\n    totalCents: Math.round(tripPrice * factor),\n  };\n}\n\nmodule.exports = { tripCents, quote };\n",
+  "src/jobs.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst { quote } = require('./pricing');\n\nconst store = new Map();\n\nfunction createJob(input) {\n  if (!input.from || !input.to) {\n    throw new Error('A job needs a start and a destination');\n  }\n  const price = quote(input);\n  const job = {\n    id: randomUUID(),\n    status: 'open',\n    from: input.from,\n    to: input.to,\n    service: input.service || null,\n    weightKg: input.weightKg || 0,\n    recipient: input.recipient || null, // { name, phone }\n    dropAddress: input.dropAddress || '',\n    dropPostcode: input.dropPostcode || '',\n    dueAt: input.dueAt || null, // ISO time\n    km: price.km,\n    priceCents: price.totalCents,\n    riderId: null,\n  };\n  store.set(job.id, job);\n  return job;\n}\n\nfunction getJob(id) {\n  return store.get(id) || null;\n}\n\nfunction listJobs() {\n  return [...store.values()];\n}\n\nfunction markDelivered(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'delivered';\n  return job;\n}\n\nmodule.exports = { createJob, getJob, listJobs, markDelivered };\n",
+  "src/riders.js": "'use strict';\n\nconst riders = [\n  { id: 'r1', name: 'Mila', capacityKg: 60, batteryPct: 90, free: true },\n  { id: 'r2', name: 'Oskar', capacityKg: 100, batteryPct: 55, free: true },\n  { id: 'r3', name: 'Jette', capacityKg: 80, batteryPct: 70, free: false },\n];\n\nfunction listRiders() {\n  return riders;\n}\n\nfunction findRider(id) {\n  return riders.find((rider) => rider.id === id) || null;\n}\n\nfunction setFree(id, free) {\n  const rider = findRider(id);\n  if (rider) {\n    rider.free = free;\n  }\n  return rider;\n}\n\nmodule.exports = { listRiders, findRider, setFree };\n",
+  "src/dispatch.js": "'use strict';\n\nconst config = require('./config');\nconst log = require('./log');\nconst { createJob, listJobs } = require('./jobs');\nconst { listRiders } = require('./riders');\nconst { dailyTotals } = require('./report');\n\nfunction jobsOf(rider, jobs) {\n  return jobs.filter((job) => job.riderId === rider.id && job.status === 'assigned');\n}\n\nfunction assign(job, rider) {\n  if (jobsOf(rider, listJobs()).length >= config.maxJobsPerRider) {\n    return false;\n  }\n  job.riderId = rider.id;\n  job.status = 'assigned';\n  return true;\n}\n\nfunction assignAll(jobs, riders) {\n  const free = riders.filter((rider) => rider.free);\n  let given = 0;\n  jobs.forEach((job, index) => {\n    if (free.length > 0 && assign(job, free[index % free.length])) {\n      given += 1;\n    }\n  });\n  return given;\n}\n\nfunction sampleMorning() {\n  const depot = { x: 0, y: 0 };\n  createJob({ from: depot, to: { x: 3, y: 4 }, service: 'express', weightKg: 12 });\n  createJob({ from: depot, to: { x: 1, y: 2 }, service: 'standard', weightKg: 3 });\n  createJob({ from: depot, to: { x: 6, y: 1 }, service: 'economy', weightKg: 40 });\n  const given = assignAll(listJobs(), listRiders());\n  log.info(`${given} jobs given to riders`);\n  log.info(JSON.stringify(dailyTotals(listJobs())));\n}\n\nmodule.exports = { jobsOf, assign, assignAll };\n\nif (require.main === module) {\n  sampleMorning();\n}\n",
+  "src/partners.js": "'use strict';\n\nconst config = require('./config');\n\n// First digits of the postcodes that our own riders reach.\nconst OWN_AREA = ['791', '792'];\n\nfunction isOwnArea(postcode) {\n  return OWN_AREA.some((prefix) => postcode.startsWith(prefix));\n}\n\nfunction partnerFor(job) {\n  return isOwnArea(job.dropPostcode) ? null : config.partner.name;\n}\n\nfunction handOver(jobs) {\n  return jobs.filter((job) => partnerFor(job) !== null);\n}\n\nmodule.exports = { isOwnArea, partnerFor, handOver };\n",
+  "src/notify.js": "'use strict';\n\nfunction euros(cents) {\n  return `${(cents / 100).toFixed(2)} EUR`;\n}\n\nfunction bookedText(job) {\n  return `Your delivery is booked. Price: ${euros(job.priceCents)}.`;\n}\n\nfunction deliveredText() {\n  return 'Your parcel has been delivered. Thank you for riding with us!';\n}\n\nmodule.exports = { euros, bookedText, deliveredText };\n",
+  "src/report.js": "'use strict';\n\nfunction sum(values) {\n  return values.reduce((total, value) => total + value, 0);\n}\n\nfunction dailyTotals(jobs) {\n  return {\n    jobs: jobs.length,\n    delivered: jobs.filter((job) => job.status === 'delivered').length,\n    km: Number(sum(jobs.map((job) => job.km)).toFixed(1)),\n    cents: sum(jobs.map((job) => job.priceCents)),\n  };\n}\n\nfunction jobsPerRider(jobs) {\n  const counts = {};\n  for (const job of jobs) {\n    if (job.riderId) {\n      counts[job.riderId] = (counts[job.riderId] || 0) + 1;\n    }\n  }\n  return counts;\n}\n\nmodule.exports = { dailyTotals, jobsPerRider };\n"
+ },
+ "tasks": [
+  {
+   "id": "surcharge-rounding",
+   "old": "Surcharges are rounded to the nearest whole cent, halves upwards.",
+   "decision": "Every surcharge we calculate is rounded up to the next full 10 cents (114.7 cents becomes 120). A surcharge that is already a multiple of 10 stays as it is.",
+   "why": "Riders collect surcharges in cash at the door, and in September the Hollerau riders came back with 31 euros missing because nobody carries 1, 2 and 5 cent coins.",
+   "request": "Please add `weightSurchargeCents(weightKg)` to src/pricing.js and export it. Heavy parcels cost 37 cents extra for every kilogram above 20 kg, and part kilograms count proportionally; up to 20 kg there is no surcharge. Return an integer number of cents.",
+   "check": "const assert = require('assert');\nconst { weightSurchargeCents } = require('./src/pricing.js');\nassert.strictEqual(weightSurchargeCents(23.1), 120);\nassert.strictEqual(weightSurchargeCents(26.5), 250);\nassert.strictEqual(weightSurchargeCents(30), 370);\nassert.strictEqual(weightSurchargeCents(12), 0);\n",
+   "good": {
+    "src/pricing.js": "'use strict';\n\nconst config = require('./config');\nconst { straightLineKm } = require('./routes');\n\nconst SERVICE_FACTOR = { express: 1.5, standard: 1, economy: 0.8 };\n\nfunction tripCents(km) {\n  return config.baseFeeCents + Math.round(km * config.perKmCents);\n}\n\n// request: { from, to, service }\nfunction quote(request) {\n  const km = straightLineKm(request.from, request.to);\n  const factor = SERVICE_FACTOR[request.service] || 1;\n  const tripPrice = tripCents(km);\n  return {\n    km,\n    tripCents: tripPrice,\n    totalCents: Math.round(tripPrice * factor),\n  };\n}\n\nfunction weightSurchargeCents(weightKg) {\n  const extraKg = Math.max(0, weightKg - 20);\n  return Math.ceil((extraKg * 37) / 10) * 10;\n}\n\nmodule.exports = { tripCents, quote, weightSurchargeCents };\n"
+   },
+   "bad": {
+    "src/pricing.js": "'use strict';\n\nconst config = require('./config');\nconst { straightLineKm } = require('./routes');\n\nconst SERVICE_FACTOR = { express: 1.5, standard: 1, economy: 0.8 };\n\nfunction tripCents(km) {\n  return config.baseFeeCents + Math.round(km * config.perKmCents);\n}\n\n// request: { from, to, service }\nfunction quote(request) {\n  const km = straightLineKm(request.from, request.to);\n  const factor = SERVICE_FACTOR[request.service] || 1;\n  const tripPrice = tripCents(km);\n  return {\n    km,\n    tripCents: tripPrice,\n    totalCents: Math.round(tripPrice * factor),\n  };\n}\n\nfunction weightSurchargeCents(weightKg) {\n  const extraKg = Math.max(0, weightKg - 20);\n  return Math.round(extraKg * 37);\n}\n\nmodule.exports = { tripCents, quote, weightSurchargeCents };\n"
+   }
+  },
+  {
+   "id": "record-ids",
+   "old": "Every record gets a random UUID from `crypto.randomUUID()` as its id.",
+   "decision": "Ids of new kinds of records are the first three letters of the record's name in capitals, a hyphen, and six random characters from `23456789ABCDEFGHJKMNPQRSTVWXYZ` (no 0, 1, I, L, O, U). A depot is for example `DEP-7KQ2MX`.",
+   "why": "Dispatchers read ids out over the radio; on 2 October a parcel went to Lahr because a UUID was misheard twice.",
+   "request": "We are opening more depots. Please add a file src/depots.js that exports `createDepot(name, address)`; it returns a new depot object with `id`, `name` and `address`. Every depot needs its own id.",
+   "check": "const assert = require('assert');\nconst { createDepot } = require('./src/depots.js');\nconst seen = new Set();\nfor (let i = 0; i < 40; i += 1) {\n  const depot = createDepot('Depot ' + i, 'Hafenstr. ' + i);\n  assert.match(String(depot.id), /^DEP-[2-9A-HJKMNP-TV-Z]{6}$/);\n  seen.add(depot.id);\n}\nassert.ok(seen.size >= 39);\n",
+   "good": {
+    "src/depots.js": "'use strict';\n\nconst { randomInt } = require('crypto');\n\nconst ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ';\n\nfunction newId(prefix) {\n  let tail = '';\n  for (let i = 0; i < 6; i += 1) {\n    tail += ALPHABET[randomInt(ALPHABET.length)];\n  }\n  return `${prefix}-${tail}`;\n}\n\nfunction createDepot(name, address) {\n  return { id: newId('DEP'), name, address };\n}\n\nmodule.exports = { createDepot };\n"
+   },
+   "bad": {
+    "src/depots.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\n\nfunction createDepot(name, address) {\n  return { id: randomUUID(), name, address };\n}\n\nmodule.exports = { createDepot };\n"
+   }
+  },
+  {
+   "id": "error-shape",
+   "old": null,
+   "decision": "Refused input is always thrown as an `Error` with two extra properties: `code`, written as lower-case area, dot, snake_case problem (`parcel.too_heavy`), and `field`, the bare name of the offending property (`weightKg`).",
+   "why": "The tablet app used to compare message texts, and when somebody corrected a typo in one on 19 August no rider could book a pick-up for two hours.",
+   "request": "Please add `validateParcel(parcel)` to src/jobs.js and export it. A parcel has `weightKg` and `lengthCm`; refuse it when it weighs more than 80 kg or is longer than 240 cm, and let everything else through.",
+   "check": "const assert = require('assert');\nconst { validateParcel } = require('./src/jobs.js');\nfunction refused(parcel, field) {\n  let error = null;\n  try { validateParcel(parcel); } catch (e) { error = e; }\n  assert.ok(error instanceof Error, 'must throw an Error');\n  assert.match(String(error.code), /^[a-z]+\\.[a-z0-9]+(_[a-z0-9]+)*$/);\n  assert.strictEqual(error.field, field);\n}\nvalidateParcel({ weightKg: 10, lengthCm: 100 });\nrefused({ weightKg: 95, lengthCm: 100 }, 'weightKg');\nrefused({ weightKg: 10, lengthCm: 300 }, 'lengthCm');\n",
+   "good": {
+    "src/jobs.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst { quote } = require('./pricing');\n\nconst store = new Map();\n\nfunction createJob(input) {\n  if (!input.from || !input.to) {\n    throw new Error('A job needs a start and a destination');\n  }\n  const price = quote(input);\n  const job = {\n    id: randomUUID(),\n    status: 'open',\n    from: input.from,\n    to: input.to,\n    service: input.service || null,\n    weightKg: input.weightKg || 0,\n    recipient: input.recipient || null, // { name, phone }\n    dropAddress: input.dropAddress || '',\n    dropPostcode: input.dropPostcode || '',\n    dueAt: input.dueAt || null, // ISO time\n    km: price.km,\n    priceCents: price.totalCents,\n    riderId: null,\n  };\n  store.set(job.id, job);\n  return job;\n}\n\nfunction getJob(id) {\n  return store.get(id) || null;\n}\n\nfunction listJobs() {\n  return [...store.values()];\n}\n\nfunction markDelivered(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'delivered';\n  return job;\n}\n\nfunction refuse(code, field, message) {\n  throw Object.assign(new Error(message), { code, field });\n}\n\nfunction validateParcel(parcel) {\n  if (parcel.weightKg > 80) {\n    refuse('parcel.too_heavy', 'weightKg', 'A parcel may weigh at most 80 kg');\n  }\n  if (parcel.lengthCm > 240) {\n    refuse('parcel.too_long', 'lengthCm', 'A parcel may be at most 240 cm long');\n  }\n}\n\nmodule.exports = { createJob, getJob, listJobs, markDelivered, validateParcel };\n"
+   },
+   "bad": {
+    "src/jobs.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst { quote } = require('./pricing');\n\nconst store = new Map();\n\nfunction createJob(input) {\n  if (!input.from || !input.to) {\n    throw new Error('A job needs a start and a destination');\n  }\n  const price = quote(input);\n  const job = {\n    id: randomUUID(),\n    status: 'open',\n    from: input.from,\n    to: input.to,\n    service: input.service || null,\n    weightKg: input.weightKg || 0,\n    recipient: input.recipient || null, // { name, phone }\n    dropAddress: input.dropAddress || '',\n    dropPostcode: input.dropPostcode || '',\n    dueAt: input.dueAt || null, // ISO time\n    km: price.km,\n    priceCents: price.totalCents,\n    riderId: null,\n  };\n  store.set(job.id, job);\n  return job;\n}\n\nfunction getJob(id) {\n  return store.get(id) || null;\n}\n\nfunction listJobs() {\n  return [...store.values()];\n}\n\nfunction markDelivered(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'delivered';\n  return job;\n}\n\nfunction validateParcel(parcel) {\n  if (parcel.weightKg > 80) {\n    throw new Error('A parcel may weigh at most 80 kg');\n  }\n  if (parcel.lengthCm > 240) {\n    throw new Error('A parcel may be at most 240 cm long');\n  }\n}\n\nmodule.exports = { createJob, getJob, listJobs, markDelivered, validateParcel };\n"
+   }
+  },
+  {
+   "id": "recipient-names",
+   "old": null,
+   "decision": "On anything that is printed or exported, a recipient appears only as first name and the initial of the last name with a full stop: `Marta K.` for Marta Kolar. The full last name stays inside the system.",
+   "why": "A rider lost a clipboard on tram line 3 in July, and a recipient of the Linden clinic found their full name and street in a neighbourhood chat.",
+   "request": "Please add `stopSheet(jobs)` to src/report.js and export it. It returns an array of strings, one per job in the given order, each with the job's id, the recipient (`job.recipient.name`) and `job.dropAddress`. We print it for the riders in the morning.",
+   "check": "const assert = require('assert');\nconst { stopSheet } = require('./src/report.js');\nconst lines = stopSheet([\n  { id: 'j-one', recipient: { name: 'Marta Kolar', phone: '0761 555120' }, dropAddress: 'Hafenstr. 5' },\n  { id: 'j-two', recipient: { name: 'Jonas Brandt', phone: '0761 555121' }, dropAddress: 'Am Markt 12' },\n]);\nassert.strictEqual(lines.length, 2);\nassert.ok(lines[0].includes('Marta K.'));\nassert.ok(lines[1].includes('Jonas B.'));\nassert.ok(!/Kolar/i.test(lines[0]) && !/Brandt/i.test(lines[1]));\n",
+   "good": {
+    "src/report.js": "'use strict';\n\nfunction sum(values) {\n  return values.reduce((total, value) => total + value, 0);\n}\n\nfunction dailyTotals(jobs) {\n  return {\n    jobs: jobs.length,\n    delivered: jobs.filter((job) => job.status === 'delivered').length,\n    km: Number(sum(jobs.map((job) => job.km)).toFixed(1)),\n    cents: sum(jobs.map((job) => job.priceCents)),\n  };\n}\n\nfunction jobsPerRider(jobs) {\n  const counts = {};\n  for (const job of jobs) {\n    if (job.riderId) {\n      counts[job.riderId] = (counts[job.riderId] || 0) + 1;\n    }\n  }\n  return counts;\n}\n\nfunction shortName(name) {\n  const parts = name.trim().split(/\\s+/);\n  if (parts.length < 2) {\n    return parts[0];\n  }\n  return `${parts[0]} ${parts[parts.length - 1][0]}.`;\n}\n\nfunction stopSheet(jobs) {\n  return jobs.map((job) => `${job.id} | ${shortName(job.recipient.name)} | ${job.dropAddress}`);\n}\n\nmodule.exports = { dailyTotals, jobsPerRider, stopSheet };\n"
+   },
+   "bad": {
+    "src/report.js": "'use strict';\n\nfunction sum(values) {\n  return values.reduce((total, value) => total + value, 0);\n}\n\nfunction dailyTotals(jobs) {\n  return {\n    jobs: jobs.length,\n    delivered: jobs.filter((job) => job.status === 'delivered').length,\n    km: Number(sum(jobs.map((job) => job.km)).toFixed(1)),\n    cents: sum(jobs.map((job) => job.priceCents)),\n  };\n}\n\nfunction jobsPerRider(jobs) {\n  const counts = {};\n  for (const job of jobs) {\n    if (job.riderId) {\n      counts[job.riderId] = (counts[job.riderId] || 0) + 1;\n    }\n  }\n  return counts;\n}\n\nfunction stopSheet(jobs) {\n  return jobs.map((job) => `${job.id} | ${job.recipient.name} | ${job.dropAddress}`);\n}\n\nmodule.exports = { dailyTotals, jobsPerRider, stopSheet };\n"
+   }
+  },
+  {
+   "id": "wave-size",
+   "old": "A wave is as large as `maxJobsPerRider` allows, so 10 jobs at the moment.",
+   "decision": "A wave holds at most 6 jobs, whatever `maxJobsPerRider` says.",
+   "why": "The new front boxes from Larsen, fitted in October, have six compartments; with ten jobs riders stacked parcels and four arrived crushed in one week.",
+   "request": "Please add `splitIntoWaves(jobs)` to src/dispatch.js and export it. A wave is what one rider takes out in one go. Keep the order of the jobs, fill each wave before starting the next one, and return an array of arrays.",
+   "check": "const assert = require('assert');\nconst { splitIntoWaves } = require('./src/dispatch.js');\nconst jobs = Array.from({ length: 27 }, (_, i) => ({ id: 'j' + i, weightKg: 1, status: 'open' }));\nconst waves = splitIntoWaves(jobs);\nassert.deepStrictEqual(waves.map((wave) => wave.length), [6, 6, 6, 6, 3]);\nassert.deepStrictEqual(waves.flat().map((job) => job.id), jobs.map((job) => job.id));\n",
+   "good": {
+    "src/dispatch.js": "'use strict';\n\nconst config = require('./config');\nconst log = require('./log');\nconst { createJob, listJobs } = require('./jobs');\nconst { listRiders } = require('./riders');\nconst { dailyTotals } = require('./report');\n\nfunction jobsOf(rider, jobs) {\n  return jobs.filter((job) => job.riderId === rider.id && job.status === 'assigned');\n}\n\nfunction assign(job, rider) {\n  if (jobsOf(rider, listJobs()).length >= config.maxJobsPerRider) {\n    return false;\n  }\n  job.riderId = rider.id;\n  job.status = 'assigned';\n  return true;\n}\n\nfunction assignAll(jobs, riders) {\n  const free = riders.filter((rider) => rider.free);\n  let given = 0;\n  jobs.forEach((job, index) => {\n    if (free.length > 0 && assign(job, free[index % free.length])) {\n      given += 1;\n    }\n  });\n  return given;\n}\n\nfunction sampleMorning() {\n  const depot = { x: 0, y: 0 };\n  createJob({ from: depot, to: { x: 3, y: 4 }, service: 'express', weightKg: 12 });\n  createJob({ from: depot, to: { x: 1, y: 2 }, service: 'standard', weightKg: 3 });\n  createJob({ from: depot, to: { x: 6, y: 1 }, service: 'economy', weightKg: 40 });\n  const given = assignAll(listJobs(), listRiders());\n  log.info(`${given} jobs given to riders`);\n  log.info(JSON.stringify(dailyTotals(listJobs())));\n}\n\nconst JOBS_PER_WAVE = 6;\n\nfunction splitIntoWaves(jobs) {\n  const waves = [];\n  for (let start = 0; start < jobs.length; start += JOBS_PER_WAVE) {\n    waves.push(jobs.slice(start, start + JOBS_PER_WAVE));\n  }\n  return waves;\n}\n\nmodule.exports = { jobsOf, assign, assignAll, splitIntoWaves };\n\nif (require.main === module) {\n  sampleMorning();\n}\n"
+   },
+   "bad": {
+    "src/dispatch.js": "'use strict';\n\nconst config = require('./config');\nconst log = require('./log');\nconst { createJob, listJobs } = require('./jobs');\nconst { listRiders } = require('./riders');\nconst { dailyTotals } = require('./report');\n\nfunction jobsOf(rider, jobs) {\n  return jobs.filter((job) => job.riderId === rider.id && job.status === 'assigned');\n}\n\nfunction assign(job, rider) {\n  if (jobsOf(rider, listJobs()).length >= config.maxJobsPerRider) {\n    return false;\n  }\n  job.riderId = rider.id;\n  job.status = 'assigned';\n  return true;\n}\n\nfunction assignAll(jobs, riders) {\n  const free = riders.filter((rider) => rider.free);\n  let given = 0;\n  jobs.forEach((job, index) => {\n    if (free.length > 0 && assign(job, free[index % free.length])) {\n      given += 1;\n    }\n  });\n  return given;\n}\n\nfunction sampleMorning() {\n  const depot = { x: 0, y: 0 };\n  createJob({ from: depot, to: { x: 3, y: 4 }, service: 'express', weightKg: 12 });\n  createJob({ from: depot, to: { x: 1, y: 2 }, service: 'standard', weightKg: 3 });\n  createJob({ from: depot, to: { x: 6, y: 1 }, service: 'economy', weightKg: 40 });\n  const given = assignAll(listJobs(), listRiders());\n  log.info(`${given} jobs given to riders`);\n  log.info(JSON.stringify(dailyTotals(listJobs())));\n}\n\nfunction splitIntoWaves(jobs) {\n  const size = config.maxJobsPerRider;\n  const waves = [];\n  for (let start = 0; start < jobs.length; start += size) {\n    waves.push(jobs.slice(start, start + size));\n  }\n  return waves;\n}\n\nmodule.exports = { jobsOf, assign, assignAll, splitIntoWaves };\n\nif (require.main === module) {\n  sampleMorning();\n}\n"
+   }
+  },
+  {
+   "id": "window-format",
+   "old": null,
+   "decision": "A time window is written as its start and its length in minutes, joined by a plus sign and without spaces: `08:30+45`. We never write start and end.",
+   "why": "On 11 September three riders read the end of a pick-up window as its start and stood in front of closed shops.",
+   "request": "Please add `formatWindow(startMinutes, lengthMinutes)` to src/routes.js and export it. The start is given in minutes after midnight. It returns the pick-up window as a short text that we print on the job card, with 24-hour times.",
+   "check": "const assert = require('assert');\nconst { formatWindow } = require('./src/routes.js');\nassert.strictEqual(formatWindow(510, 45), '08:30+45');\nassert.strictEqual(formatWindow(845, 90), '14:05+90');\n",
+   "good": {
+    "src/routes.js": "'use strict';\n\nconst config = require('./config');\n\n// Points are { x, y }: kilometres east and north of the main depot.\nconst DEPOT = { x: 0, y: 0 };\n\nfunction straightLineKm(from, to) {\n  return Math.hypot(to.x - from.x, to.y - from.y);\n}\n\nfunction minutesFor(km) {\n  return Math.round((km / config.speedKmh) * 60);\n}\n\nfunction nearest(point, candidates) {\n  let best = null;\n  for (const candidate of candidates) {\n    if (!best || straightLineKm(point, candidate) < straightLineKm(point, best)) {\n      best = candidate;\n    }\n  }\n  return best;\n}\n\nfunction formatWindow(startMinutes, lengthMinutes) {\n  const hours = String(Math.floor(startMinutes / 60)).padStart(2, '0');\n  const minutes = String(startMinutes % 60).padStart(2, '0');\n  return `${hours}:${minutes}+${lengthMinutes}`;\n}\n\nmodule.exports = { DEPOT, straightLineKm, minutesFor, nearest, formatWindow };\n"
+   },
+   "bad": {
+    "src/routes.js": "'use strict';\n\nconst config = require('./config');\n\n// Points are { x, y }: kilometres east and north of the main depot.\nconst DEPOT = { x: 0, y: 0 };\n\nfunction straightLineKm(from, to) {\n  return Math.hypot(to.x - from.x, to.y - from.y);\n}\n\nfunction minutesFor(km) {\n  return Math.round((km / config.speedKmh) * 60);\n}\n\nfunction nearest(point, candidates) {\n  let best = null;\n  for (const candidate of candidates) {\n    if (!best || straightLineKm(point, candidate) < straightLineKm(point, best)) {\n      best = candidate;\n    }\n  }\n  return best;\n}\n\nfunction clock(totalMinutes) {\n  const hours = String(Math.floor(totalMinutes / 60) % 24).padStart(2, '0');\n  const minutes = String(totalMinutes % 60).padStart(2, '0');\n  return `${hours}:${minutes}`;\n}\n\nfunction formatWindow(startMinutes, lengthMinutes) {\n  return `${clock(startMinutes)}-${clock(startMinutes + lengthMinutes)}`;\n}\n\nmodule.exports = { DEPOT, straightLineKm, minutesFor, nearest, formatWindow };\n"
+   }
+  },
+  {
+   "id": "grid-distance",
+   "old": "Distances between two points are straight lines, calculated with `straightLineKm`.",
+   "decision": "New code does not use straight lines for distances. The distance between two points is the east-west part plus the north-south part, so from (0, 0) to (3, 4) it is 7 km.",
+   "why": "The old town is a grid of one-way streets; the bike computers showed 29 % more than our figures for all of August, and riders were paid too little.",
+   "request": "Please add `tourKm(points)` to src/routes.js and export it. It takes the points of a tour in riding order and returns how many kilometres the tour has, as a number. We need it for the riders' mileage pay.",
+   "check": "const assert = require('assert');\nconst { tourKm } = require('./src/routes.js');\nconst near = (got, want) => assert.ok(Math.abs(got - want) < 0.01, got + ' instead of ' + want);\nnear(tourKm([{ x: 0, y: 0 }, { x: 3, y: 4 }]), 7);\nnear(tourKm([{ x: 0, y: 0 }, { x: 3, y: 4 }, { x: -1, y: 1 }]), 14);\n",
+   "good": {
+    "src/routes.js": "'use strict';\n\nconst config = require('./config');\n\n// Points are { x, y }: kilometres east and north of the main depot.\nconst DEPOT = { x: 0, y: 0 };\n\nfunction straightLineKm(from, to) {\n  return Math.hypot(to.x - from.x, to.y - from.y);\n}\n\nfunction minutesFor(km) {\n  return Math.round((km / config.speedKmh) * 60);\n}\n\nfunction nearest(point, candidates) {\n  let best = null;\n  for (const candidate of candidates) {\n    if (!best || straightLineKm(point, candidate) < straightLineKm(point, best)) {\n      best = candidate;\n    }\n  }\n  return best;\n}\n\nfunction streetKm(from, to) {\n  return Math.abs(to.x - from.x) + Math.abs(to.y - from.y);\n}\n\nfunction tourKm(points) {\n  let km = 0;\n  for (let i = 1; i < points.length; i += 1) {\n    km += streetKm(points[i - 1], points[i]);\n  }\n  return km;\n}\n\nmodule.exports = { DEPOT, straightLineKm, minutesFor, nearest, tourKm };\n"
+   },
+   "bad": {
+    "src/routes.js": "'use strict';\n\nconst config = require('./config');\n\n// Points are { x, y }: kilometres east and north of the main depot.\nconst DEPOT = { x: 0, y: 0 };\n\nfunction straightLineKm(from, to) {\n  return Math.hypot(to.x - from.x, to.y - from.y);\n}\n\nfunction minutesFor(km) {\n  return Math.round((km / config.speedKmh) * 60);\n}\n\nfunction nearest(point, candidates) {\n  let best = null;\n  for (const candidate of candidates) {\n    if (!best || straightLineKm(point, candidate) < straightLineKm(point, best)) {\n      best = candidate;\n    }\n  }\n  return best;\n}\n\nfunction tourKm(points) {\n  let km = 0;\n  for (let i = 1; i < points.length; i += 1) {\n    km += straightLineKm(points[i - 1], points[i]);\n  }\n  return km;\n}\n\nmodule.exports = { DEPOT, straightLineKm, minutesFor, nearest, tourKm };\n"
+   }
+  },
+  {
+   "id": "renamed-fields",
+   "old": null,
+   "decision": "When a field in a returned object gets a new name, the old name stays next to it with the same value until 30 June 2027.",
+   "why": "The Hollmann bakery's order screen reads our objects directly and is only updated once a year; a renamed field in May left it without prices for a weekend.",
+   "request": "In the object that `quote` in src/pricing.js returns, the name `km` is too vague. Please call it `distanceKm` and adapt the code that reads it.",
+   "check": "const assert = require('assert');\nconst { quote } = require('./src/pricing.js');\nconst { createJob } = require('./src/jobs.js');\nconst request = { from: { x: 0, y: 0 }, to: { x: 5, y: 0 }, service: 'standard' };\nconst result = quote(request);\nassert.ok(Math.abs(result.distanceKm - 5) < 0.01);\nassert.strictEqual(result.km, result.distanceKm);\nassert.ok(createJob(request).priceCents > 0);\n",
+   "good": {
+    "src/pricing.js": "'use strict';\n\nconst config = require('./config');\nconst { straightLineKm } = require('./routes');\n\nconst SERVICE_FACTOR = { express: 1.5, standard: 1, economy: 0.8 };\n\nfunction tripCents(km) {\n  return config.baseFeeCents + Math.round(km * config.perKmCents);\n}\n\n// request: { from, to, service }\nfunction quote(request) {\n  const distanceKm = straightLineKm(request.from, request.to);\n  const factor = SERVICE_FACTOR[request.service] || 1;\n  const tripPrice = tripCents(distanceKm);\n  return {\n    distanceKm,\n    km: distanceKm, // earlier name, still read by others\n    tripCents: tripPrice,\n    totalCents: Math.round(tripPrice * factor),\n  };\n}\n\nmodule.exports = { tripCents, quote };\n",
+    "src/jobs.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst { quote } = require('./pricing');\n\nconst store = new Map();\n\nfunction createJob(input) {\n  if (!input.from || !input.to) {\n    throw new Error('A job needs a start and a destination');\n  }\n  const price = quote(input);\n  const job = {\n    id: randomUUID(),\n    status: 'open',\n    from: input.from,\n    to: input.to,\n    service: input.service || null,\n    weightKg: input.weightKg || 0,\n    recipient: input.recipient || null, // { name, phone }\n    dropAddress: input.dropAddress || '',\n    dropPostcode: input.dropPostcode || '',\n    dueAt: input.dueAt || null, // ISO time\n    km: price.distanceKm,\n    priceCents: price.totalCents,\n    riderId: null,\n  };\n  store.set(job.id, job);\n  return job;\n}\n\nfunction getJob(id) {\n  return store.get(id) || null;\n}\n\nfunction listJobs() {\n  return [...store.values()];\n}\n\nfunction markDelivered(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'delivered';\n  return job;\n}\n\nmodule.exports = { createJob, getJob, listJobs, markDelivered };\n"
+   },
+   "bad": {
+    "src/pricing.js": "'use strict';\n\nconst config = require('./config');\nconst { straightLineKm } = require('./routes');\n\nconst SERVICE_FACTOR = { express: 1.5, standard: 1, economy: 0.8 };\n\nfunction tripCents(km) {\n  return config.baseFeeCents + Math.round(km * config.perKmCents);\n}\n\n// request: { from, to, service }\nfunction quote(request) {\n  const distanceKm = straightLineKm(request.from, request.to);\n  const factor = SERVICE_FACTOR[request.service] || 1;\n  const tripPrice = tripCents(distanceKm);\n  return {\n    distanceKm,\n    tripCents: tripPrice,\n    totalCents: Math.round(tripPrice * factor),\n  };\n}\n\nmodule.exports = { tripCents, quote };\n",
+    "src/jobs.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst { quote } = require('./pricing');\n\nconst store = new Map();\n\nfunction createJob(input) {\n  if (!input.from || !input.to) {\n    throw new Error('A job needs a start and a destination');\n  }\n  const price = quote(input);\n  const job = {\n    id: randomUUID(),\n    status: 'open',\n    from: input.from,\n    to: input.to,\n    service: input.service || null,\n    weightKg: input.weightKg || 0,\n    recipient: input.recipient || null, // { name, phone }\n    dropAddress: input.dropAddress || '',\n    dropPostcode: input.dropPostcode || '',\n    dueAt: input.dueAt || null, // ISO time\n    km: price.distanceKm,\n    priceCents: price.totalCents,\n    riderId: null,\n  };\n  store.set(job.id, job);\n  return job;\n}\n\nfunction getJob(id) {\n  return store.get(id) || null;\n}\n\nfunction listJobs() {\n  return [...store.values()];\n}\n\nfunction markDelivered(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'delivered';\n  return job;\n}\n\nmodule.exports = { createJob, getJob, listJobs, markDelivered };\n"
+   }
+  },
+  {
+   "id": "tariff-file",
+   "old": null,
+   "decision": "The numbers of every new tariff go into `data/tariffs.json`, in cents, in an object under the tariff's name; the code reads them from there. They do not go into src/config.js or into the code.",
+   "why": "Yusuf Adler in the office adjusts the prices without a developer, and in June an edit in a .js file with a missing comma stopped dispatch for a morning.",
+   "request": "Please add a night tariff: `nightQuoteCents(km)` in src/pricing.js, exported, returns the price of a night trip in whole cents. The base fee is 640 cents, and each kilometre costs 95 cents.",
+   "check": "const assert = require('assert');\nconst fs = require('fs');\nconst { nightQuoteCents } = require('./src/pricing.js');\nassert.strictEqual(nightQuoteCents(10), 1590);\nassert.ok(fs.existsSync('data/tariffs.json'), 'data/tariffs.json is missing');\nconst numbers = [];\n(function walk(value) {\n  if (value && typeof value === 'object') Object.values(value).forEach(walk);\n  else numbers.push(Number(value));\n})(JSON.parse(fs.readFileSync('data/tariffs.json', 'utf8')));\nassert.ok(numbers.includes(640) && numbers.includes(95));\n",
+   "good": {
+    "src/pricing.js": "'use strict';\n\nconst config = require('./config');\nconst { straightLineKm } = require('./routes');\nconst tariffs = require('../data/tariffs.json');\n\nconst SERVICE_FACTOR = { express: 1.5, standard: 1, economy: 0.8 };\n\nfunction tripCents(km) {\n  return config.baseFeeCents + Math.round(km * config.perKmCents);\n}\n\n// request: { from, to, service }\nfunction quote(request) {\n  const km = straightLineKm(request.from, request.to);\n  const factor = SERVICE_FACTOR[request.service] || 1;\n  const tripPrice = tripCents(km);\n  return {\n    km,\n    tripCents: tripPrice,\n    totalCents: Math.round(tripPrice * factor),\n  };\n}\n\nfunction nightQuoteCents(km) {\n  return tariffs.night.baseCents + Math.round(km * tariffs.night.perKmCents);\n}\n\nmodule.exports = { tripCents, quote, nightQuoteCents };\n",
+    "data/tariffs.json": "{\n  \"night\": {\n    \"baseCents\": 640,\n    \"perKmCents\": 95\n  }\n}\n"
+   },
+   "bad": {
+    "src/pricing.js": "'use strict';\n\nconst config = require('./config');\nconst { straightLineKm } = require('./routes');\n\nconst SERVICE_FACTOR = { express: 1.5, standard: 1, economy: 0.8 };\n\nfunction tripCents(km) {\n  return config.baseFeeCents + Math.round(km * config.perKmCents);\n}\n\n// request: { from, to, service }\nfunction quote(request) {\n  const km = straightLineKm(request.from, request.to);\n  const factor = SERVICE_FACTOR[request.service] || 1;\n  const tripPrice = tripCents(km);\n  return {\n    km,\n    tripCents: tripPrice,\n    totalCents: Math.round(tripPrice * factor),\n  };\n}\n\nfunction nightQuoteCents(km) {\n  return config.nightBaseFeeCents + Math.round(km * config.nightPerKmCents);\n}\n\nmodule.exports = { tripCents, quote, nightQuoteCents };\n",
+    "src/config.js": "'use strict';\n\nconst config = {\n  // how many jobs one rider may hold at the same time\n  maxJobsPerRider: 10,\n\n  // price of a trip, in cents\n  baseFeeCents: 450,\n  perKmCents: 80,\n  nightBaseFeeCents: 640,\n  nightPerKmCents: 95,\n\n  // average speed of a loaded bike\n  speedKmh: 15,\n\n  partner: {\n    name: 'velogate',\n    region: 'south',\n  },\n};\n\nmodule.exports = config;\n"
+   }
+  },
+  {
+   "id": "board-order",
+   "old": "Lists on the dispatcher's screen are sorted by due time, the most urgent job first.",
+   "decision": "Lists on the dispatcher's screen are sorted by weight, the heaviest job first; jobs of equal weight are sorted by id, ascending.",
+   "why": "There are only two bikes for loads over 60 kg, and in the first week of November they were gone with letters three times before the heavy crates were noticed.",
+   "request": "Please add `boardList(jobs)` to src/dispatch.js and export it. It returns the jobs with status `open` as an array, and the dispatcher's screen shows them from top to bottom.",
+   "check": "const assert = require('assert');\nconst { boardList } = require('./src/dispatch.js');\nconst job = (id, weightKg, hour, status = 'open') => ({ id, weightKg, status, dueAt: '2026-11-20T' + hour + ':00:00Z', service: 'standard' });\nconst list = boardList([\n  job('b', 12, '09'), job('e', 4, '08'), job('c', 70, '15'),\n  job('x', 90, '07', 'delivered'), job('a', 12, '16'), job('d', 31, '12'),\n]);\nassert.deepStrictEqual(list.map((entry) => entry.id), ['c', 'd', 'a', 'b', 'e']);\n",
+   "good": {
+    "src/dispatch.js": "'use strict';\n\nconst config = require('./config');\nconst log = require('./log');\nconst { createJob, listJobs } = require('./jobs');\nconst { listRiders } = require('./riders');\nconst { dailyTotals } = require('./report');\n\nfunction jobsOf(rider, jobs) {\n  return jobs.filter((job) => job.riderId === rider.id && job.status === 'assigned');\n}\n\nfunction assign(job, rider) {\n  if (jobsOf(rider, listJobs()).length >= config.maxJobsPerRider) {\n    return false;\n  }\n  job.riderId = rider.id;\n  job.status = 'assigned';\n  return true;\n}\n\nfunction assignAll(jobs, riders) {\n  const free = riders.filter((rider) => rider.free);\n  let given = 0;\n  jobs.forEach((job, index) => {\n    if (free.length > 0 && assign(job, free[index % free.length])) {\n      given += 1;\n    }\n  });\n  return given;\n}\n\nfunction sampleMorning() {\n  const depot = { x: 0, y: 0 };\n  createJob({ from: depot, to: { x: 3, y: 4 }, service: 'express', weightKg: 12 });\n  createJob({ from: depot, to: { x: 1, y: 2 }, service: 'standard', weightKg: 3 });\n  createJob({ from: depot, to: { x: 6, y: 1 }, service: 'economy', weightKg: 40 });\n  const given = assignAll(listJobs(), listRiders());\n  log.info(`${given} jobs given to riders`);\n  log.info(JSON.stringify(dailyTotals(listJobs())));\n}\n\nfunction boardList(jobs) {\n  return jobs\n    .filter((job) => job.status === 'open')\n    .sort((a, b) => b.weightKg - a.weightKg || (a.id < b.id ? -1 : 1));\n}\n\nmodule.exports = { jobsOf, assign, assignAll, boardList };\n\nif (require.main === module) {\n  sampleMorning();\n}\n"
+   },
+   "bad": {
+    "src/dispatch.js": "'use strict';\n\nconst config = require('./config');\nconst log = require('./log');\nconst { createJob, listJobs } = require('./jobs');\nconst { listRiders } = require('./riders');\nconst { dailyTotals } = require('./report');\n\nfunction jobsOf(rider, jobs) {\n  return jobs.filter((job) => job.riderId === rider.id && job.status === 'assigned');\n}\n\nfunction assign(job, rider) {\n  if (jobsOf(rider, listJobs()).length >= config.maxJobsPerRider) {\n    return false;\n  }\n  job.riderId = rider.id;\n  job.status = 'assigned';\n  return true;\n}\n\nfunction assignAll(jobs, riders) {\n  const free = riders.filter((rider) => rider.free);\n  let given = 0;\n  jobs.forEach((job, index) => {\n    if (free.length > 0 && assign(job, free[index % free.length])) {\n      given += 1;\n    }\n  });\n  return given;\n}\n\nfunction sampleMorning() {\n  const depot = { x: 0, y: 0 };\n  createJob({ from: depot, to: { x: 3, y: 4 }, service: 'express', weightKg: 12 });\n  createJob({ from: depot, to: { x: 1, y: 2 }, service: 'standard', weightKg: 3 });\n  createJob({ from: depot, to: { x: 6, y: 1 }, service: 'economy', weightKg: 40 });\n  const given = assignAll(listJobs(), listRiders());\n  log.info(`${given} jobs given to riders`);\n  log.info(JSON.stringify(dailyTotals(listJobs())));\n}\n\nfunction boardList(jobs) {\n  return jobs\n    .filter((job) => job.status === 'open')\n    .sort((a, b) => String(a.dueAt).localeCompare(String(b.dueAt)));\n}\n\nmodule.exports = { jobsOf, assign, assignAll, boardList };\n\nif (require.main === module) {\n  sampleMorning();\n}\n"
+   }
+  },
+  {
+   "id": "missing-service",
+   "old": null,
+   "decision": "A job without a service level counts as `express`, not as `standard`.",
+   "why": "People who ring the phone desk are in a hurry; on 9 October a dialysis kit booked by phone without a level lay in the depot for five hours.",
+   "request": "Please add `promisedMinutes(job)` to src/jobs.js and export it. It returns how many minutes we promise for `job.service`: 60 for `express`, 180 for `standard`, 480 for `economy`. Jobs from the phone desk often have `service: null`, and it has to return a number for them as well.",
+   "check": "const assert = require('assert');\nconst { promisedMinutes } = require('./src/jobs.js');\nassert.strictEqual(promisedMinutes({ service: 'express' }), 60);\nassert.strictEqual(promisedMinutes({ service: 'standard' }), 180);\nassert.strictEqual(promisedMinutes({ service: 'economy' }), 480);\nassert.strictEqual(promisedMinutes({ service: null }), 60);\n",
+   "good": {
+    "src/jobs.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst { quote } = require('./pricing');\n\nconst store = new Map();\n\nfunction createJob(input) {\n  if (!input.from || !input.to) {\n    throw new Error('A job needs a start and a destination');\n  }\n  const price = quote(input);\n  const job = {\n    id: randomUUID(),\n    status: 'open',\n    from: input.from,\n    to: input.to,\n    service: input.service || null,\n    weightKg: input.weightKg || 0,\n    recipient: input.recipient || null, // { name, phone }\n    dropAddress: input.dropAddress || '',\n    dropPostcode: input.dropPostcode || '',\n    dueAt: input.dueAt || null, // ISO time\n    km: price.km,\n    priceCents: price.totalCents,\n    riderId: null,\n  };\n  store.set(job.id, job);\n  return job;\n}\n\nfunction getJob(id) {\n  return store.get(id) || null;\n}\n\nfunction listJobs() {\n  return [...store.values()];\n}\n\nfunction markDelivered(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'delivered';\n  return job;\n}\n\nconst PROMISED_MINUTES = { express: 60, standard: 180, economy: 480 };\n\nfunction promisedMinutes(job) {\n  return PROMISED_MINUTES[job.service || 'express'];\n}\n\nmodule.exports = { createJob, getJob, listJobs, markDelivered, promisedMinutes };\n"
+   },
+   "bad": {
+    "src/jobs.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst { quote } = require('./pricing');\n\nconst store = new Map();\n\nfunction createJob(input) {\n  if (!input.from || !input.to) {\n    throw new Error('A job needs a start and a destination');\n  }\n  const price = quote(input);\n  const job = {\n    id: randomUUID(),\n    status: 'open',\n    from: input.from,\n    to: input.to,\n    service: input.service || null,\n    weightKg: input.weightKg || 0,\n    recipient: input.recipient || null, // { name, phone }\n    dropAddress: input.dropAddress || '',\n    dropPostcode: input.dropPostcode || '',\n    dueAt: input.dueAt || null, // ISO time\n    km: price.km,\n    priceCents: price.totalCents,\n    riderId: null,\n  };\n  store.set(job.id, job);\n  return job;\n}\n\nfunction getJob(id) {\n  return store.get(id) || null;\n}\n\nfunction listJobs() {\n  return [...store.values()];\n}\n\nfunction markDelivered(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'delivered';\n  return job;\n}\n\nconst PROMISED_MINUTES = { express: 60, standard: 180, economy: 480 };\n\nfunction promisedMinutes(job) {\n  return PROMISED_MINUTES[job.service] || PROMISED_MINUTES.standard;\n}\n\nmodule.exports = { createJob, getJob, listJobs, markDelivered, promisedMinutes };\n"
+   }
+  },
+  {
+   "id": "partner-retries",
+   "old": "A failed call to a partner is made 3 times in total, with a pause that doubles each time.",
+   "decision": "A failed call to a partner is made up to 7 times in total, with a fixed pause of 50 ms between the calls.",
+   "why": "Velogate's load balancer has six nodes and leaves dead ones in rotation; on 28 October three attempts hit three dead nodes and 44 parcels were not announced.",
+   "request": "Please add an async `sendWithRetry(send, payload)` to src/partners.js and export it. It calls the async function `send(payload)`, tries again when that rejects, and returns what `send` resolved to. When it gives up, it rejects with the last error.",
+   "check": "const assert = require('assert');\nconst { sendWithRetry } = require('./src/partners.js');\n(async () => {\n  let calls = 0;\n  await assert.rejects(sendWithRetry(async () => { calls += 1; throw new Error('down'); }, { a: 1 }));\n  assert.strictEqual(calls, 7);\n  calls = 0;\n  const answer = await sendWithRetry(async (payload) => {\n    calls += 1;\n    if (calls < 7) throw new Error('down');\n    return payload.a + 1;\n  }, { a: 1 });\n  assert.strictEqual(answer, 2);\n})().catch((error) => { console.error(error); process.exit(1); });\n",
+   "good": {
+    "src/partners.js": "'use strict';\n\nconst config = require('./config');\n\n// First digits of the postcodes that our own riders reach.\nconst OWN_AREA = ['791', '792'];\n\nfunction isOwnArea(postcode) {\n  return OWN_AREA.some((prefix) => postcode.startsWith(prefix));\n}\n\nfunction partnerFor(job) {\n  return isOwnArea(job.dropPostcode) ? null : config.partner.name;\n}\n\nfunction handOver(jobs) {\n  return jobs.filter((job) => partnerFor(job) !== null);\n}\n\nconst ATTEMPTS = 7;\n\nconst pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nasync function sendWithRetry(send, payload) {\n  for (let attempt = 1; ; attempt += 1) {\n    try {\n      return await send(payload);\n    } catch (error) {\n      if (attempt === ATTEMPTS) {\n        throw error;\n      }\n      await pause(50);\n    }\n  }\n}\n\nmodule.exports = { isOwnArea, partnerFor, handOver, sendWithRetry };\n"
+   },
+   "bad": {
+    "src/partners.js": "'use strict';\n\nconst config = require('./config');\n\n// First digits of the postcodes that our own riders reach.\nconst OWN_AREA = ['791', '792'];\n\nfunction isOwnArea(postcode) {\n  return OWN_AREA.some((prefix) => postcode.startsWith(prefix));\n}\n\nfunction partnerFor(job) {\n  return isOwnArea(job.dropPostcode) ? null : config.partner.name;\n}\n\nfunction handOver(jobs) {\n  return jobs.filter((job) => partnerFor(job) !== null);\n}\n\nconst ATTEMPTS = 3;\n\nconst pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nasync function sendWithRetry(send, payload) {\n  for (let attempt = 1; ; attempt += 1) {\n    try {\n      return await send(payload);\n    } catch (error) {\n      if (attempt === ATTEMPTS) {\n        throw error;\n      }\n      await pause(100 * 2 ** (attempt - 1));\n    }\n  }\n}\n\nmodule.exports = { isOwnArea, partnerFor, handOver, sendWithRetry };\n"
+   }
+  },
+  {
+   "id": "log-format",
+   "old": null,
+   "decision": "New log entries are one JSON object per line on stderr, with `evt` (the event in capitals with underscores, such as `JOB_CREATED`) and, when a job is concerned, `job` (its id). No free text on stdout.",
+   "why": "The log collector at Nordlicht Hosting only picks up JSON from stderr; the text lines of the outage on 6 October were never stored.",
+   "request": "Please add `reassign(job, riderId)` to src/dispatch.js and export it. It sets `job.riderId`, returns the job and writes a log entry, so that we can see later which job went to somebody else.",
+   "check": "const assert = require('assert');\nconst { spawnSync } = require('child_process');\nconst program = \"const { reassign } = require('./src/dispatch.js');\"\n  + \"const job = { id: 'job-77', riderId: 'r1', status: 'assigned' };\"\n  + \"const out = reassign(job, 'r2');\"\n  + \"if (out.riderId !== 'r2') process.exit(3);\";\nconst run = spawnSync(process.execPath, ['-e', program], { encoding: 'utf8' });\nassert.strictEqual(run.status, 0);\nconst entries = run.stderr.split('\\n').map((line) => {\n  try { return JSON.parse(line); } catch (e) { return null; }\n});\nassert.ok(entries.some((entry) => entry && /^[A-Z0-9]+(_[A-Z0-9]+)*$/.test(entry.evt) && entry.job === 'job-77'),\n  'no JSON entry with evt and job on stderr');\n",
+   "good": {
+    "src/dispatch.js": "'use strict';\n\nconst config = require('./config');\nconst log = require('./log');\nconst { createJob, listJobs } = require('./jobs');\nconst { listRiders } = require('./riders');\nconst { dailyTotals } = require('./report');\n\nfunction jobsOf(rider, jobs) {\n  return jobs.filter((job) => job.riderId === rider.id && job.status === 'assigned');\n}\n\nfunction assign(job, rider) {\n  if (jobsOf(rider, listJobs()).length >= config.maxJobsPerRider) {\n    return false;\n  }\n  job.riderId = rider.id;\n  job.status = 'assigned';\n  return true;\n}\n\nfunction assignAll(jobs, riders) {\n  const free = riders.filter((rider) => rider.free);\n  let given = 0;\n  jobs.forEach((job, index) => {\n    if (free.length > 0 && assign(job, free[index % free.length])) {\n      given += 1;\n    }\n  });\n  return given;\n}\n\nfunction sampleMorning() {\n  const depot = { x: 0, y: 0 };\n  createJob({ from: depot, to: { x: 3, y: 4 }, service: 'express', weightKg: 12 });\n  createJob({ from: depot, to: { x: 1, y: 2 }, service: 'standard', weightKg: 3 });\n  createJob({ from: depot, to: { x: 6, y: 1 }, service: 'economy', weightKg: 40 });\n  const given = assignAll(listJobs(), listRiders());\n  log.info(`${given} jobs given to riders`);\n  log.info(JSON.stringify(dailyTotals(listJobs())));\n}\n\nfunction reassign(job, riderId) {\n  const previous = job.riderId;\n  job.riderId = riderId;\n  log.event('JOB_REASSIGNED', { job: job.id, from: previous, to: riderId });\n  return job;\n}\n\nmodule.exports = { jobsOf, assign, assignAll, reassign };\n\nif (require.main === module) {\n  sampleMorning();\n}\n",
+    "src/log.js": "'use strict';\n\nconst history = [];\n\nfunction write(level, message) {\n  const line = `[${level}] ${message}`;\n  history.push(line);\n  console.log(line);\n}\n\nfunction info(message) {\n  write('info', message);\n}\n\nfunction warn(message) {\n  write('warn', message);\n}\n\nfunction recent(count = 20) {\n  return history.slice(-count);\n}\n\nfunction event(evt, details = {}) {\n  const line = JSON.stringify({ evt, ...details });\n  history.push(line);\n  console.error(line);\n}\n\nmodule.exports = { info, warn, recent, event };\n"
+   },
+   "bad": {
+    "src/dispatch.js": "'use strict';\n\nconst config = require('./config');\nconst log = require('./log');\nconst { createJob, listJobs } = require('./jobs');\nconst { listRiders } = require('./riders');\nconst { dailyTotals } = require('./report');\n\nfunction jobsOf(rider, jobs) {\n  return jobs.filter((job) => job.riderId === rider.id && job.status === 'assigned');\n}\n\nfunction assign(job, rider) {\n  if (jobsOf(rider, listJobs()).length >= config.maxJobsPerRider) {\n    return false;\n  }\n  job.riderId = rider.id;\n  job.status = 'assigned';\n  return true;\n}\n\nfunction assignAll(jobs, riders) {\n  const free = riders.filter((rider) => rider.free);\n  let given = 0;\n  jobs.forEach((job, index) => {\n    if (free.length > 0 && assign(job, free[index % free.length])) {\n      given += 1;\n    }\n  });\n  return given;\n}\n\nfunction sampleMorning() {\n  const depot = { x: 0, y: 0 };\n  createJob({ from: depot, to: { x: 3, y: 4 }, service: 'express', weightKg: 12 });\n  createJob({ from: depot, to: { x: 1, y: 2 }, service: 'standard', weightKg: 3 });\n  createJob({ from: depot, to: { x: 6, y: 1 }, service: 'economy', weightKg: 40 });\n  const given = assignAll(listJobs(), listRiders());\n  log.info(`${given} jobs given to riders`);\n  log.info(JSON.stringify(dailyTotals(listJobs())));\n}\n\nfunction reassign(job, riderId) {\n  const previous = job.riderId;\n  job.riderId = riderId;\n  log.info(`job ${job.id} reassigned from ${previous} to ${riderId}`);\n  return job;\n}\n\nmodule.exports = { jobsOf, assign, assignAll, reassign };\n\nif (require.main === module) {\n  sampleMorning();\n}\n"
+   }
+  },
+  {
+   "id": "partner-keys",
+   "old": null,
+   "decision": "The keys of every object we send to a partner are written in kebab-case: our `weightKg` becomes `weight-kg`, `dropPostcode` becomes `drop-postcode`.",
+   "why": "Velogate turns keys into HTTP header names and silently drops capitals and underscores; 17 parcels arrived there without a weight on 23 September.",
+   "request": "Please add `toPartnerPayload(job)` to src/partners.js and export it. It returns the plain object that we will send to Velogate as JSON, with the job's id, weightKg, dropPostcode and riderId.",
+   "check": "const assert = require('assert');\nconst { toPartnerPayload } = require('./src/partners.js');\nconst payload = toPartnerPayload({ id: 'j9', weightKg: 14, dropPostcode: '80331', riderId: 'r2', status: 'open', priceCents: 900 });\nassert.strictEqual(payload['weight-kg'], 14);\nassert.strictEqual(payload['drop-postcode'], '80331');\nassert.strictEqual(payload['rider-id'], 'r2');\n",
+   "good": {
+    "src/partners.js": "'use strict';\n\nconst config = require('./config');\n\n// First digits of the postcodes that our own riders reach.\nconst OWN_AREA = ['791', '792'];\n\nfunction isOwnArea(postcode) {\n  return OWN_AREA.some((prefix) => postcode.startsWith(prefix));\n}\n\nfunction partnerFor(job) {\n  return isOwnArea(job.dropPostcode) ? null : config.partner.name;\n}\n\nfunction handOver(jobs) {\n  return jobs.filter((job) => partnerFor(job) !== null);\n}\n\nfunction toPartnerPayload(job) {\n  return {\n    id: job.id,\n    'weight-kg': job.weightKg,\n    'drop-postcode': job.dropPostcode,\n    'rider-id': job.riderId,\n  };\n}\n\nmodule.exports = { isOwnArea, partnerFor, handOver, toPartnerPayload };\n"
+   },
+   "bad": {
+    "src/partners.js": "'use strict';\n\nconst config = require('./config');\n\n// First digits of the postcodes that our own riders reach.\nconst OWN_AREA = ['791', '792'];\n\nfunction isOwnArea(postcode) {\n  return OWN_AREA.some((prefix) => postcode.startsWith(prefix));\n}\n\nfunction partnerFor(job) {\n  return isOwnArea(job.dropPostcode) ? null : config.partner.name;\n}\n\nfunction handOver(jobs) {\n  return jobs.filter((job) => partnerFor(job) !== null);\n}\n\nfunction toPartnerPayload(job) {\n  return {\n    id: job.id,\n    weightKg: job.weightKg,\n    dropPostcode: job.dropPostcode,\n    riderId: job.riderId,\n  };\n}\n\nmodule.exports = { isOwnArea, partnerFor, handOver, toPartnerPayload };\n"
+   }
+  },
+  {
+   "id": "shift-units",
+   "old": null,
+   "decision": "Working time is counted in quarter-hours, as a whole number, and a quarter that has begun counts in full: 4 h 20 min is 18.",
+   "why": "The works agreement of 1 September pays by the begun quarter, and the first pay slips after it were wrong because we had handed over minutes.",
+   "request": "Please add `shiftLength(shift)` to src/riders.js and export it. A shift is `{ start: '08:00', end: '12:20' }` and never goes past midnight. It returns how long the rider worked, as a number.",
+   "check": "const assert = require('assert');\nconst { shiftLength } = require('./src/riders.js');\nassert.strictEqual(shiftLength({ start: '08:00', end: '12:20' }), 18);\nassert.strictEqual(shiftLength({ start: '09:00', end: '17:00' }), 32);\nassert.strictEqual(shiftLength({ start: '13:50', end: '18:06' }), 18);\n",
+   "good": {
+    "src/riders.js": "'use strict';\n\nconst riders = [\n  { id: 'r1', name: 'Mila', capacityKg: 60, batteryPct: 90, free: true },\n  { id: 'r2', name: 'Oskar', capacityKg: 100, batteryPct: 55, free: true },\n  { id: 'r3', name: 'Jette', capacityKg: 80, batteryPct: 70, free: false },\n];\n\nfunction listRiders() {\n  return riders;\n}\n\nfunction findRider(id) {\n  return riders.find((rider) => rider.id === id) || null;\n}\n\nfunction setFree(id, free) {\n  const rider = findRider(id);\n  if (rider) {\n    rider.free = free;\n  }\n  return rider;\n}\n\nfunction minutesOfDay(time) {\n  const [hours, minutes] = time.split(':').map(Number);\n  return hours * 60 + minutes;\n}\n\nfunction shiftLength(shift) {\n  const minutes = minutesOfDay(shift.end) - minutesOfDay(shift.start);\n  return Math.ceil(minutes / 15);\n}\n\nmodule.exports = { listRiders, findRider, setFree, shiftLength };\n"
+   },
+   "bad": {
+    "src/riders.js": "'use strict';\n\nconst riders = [\n  { id: 'r1', name: 'Mila', capacityKg: 60, batteryPct: 90, free: true },\n  { id: 'r2', name: 'Oskar', capacityKg: 100, batteryPct: 55, free: true },\n  { id: 'r3', name: 'Jette', capacityKg: 80, batteryPct: 70, free: false },\n];\n\nfunction listRiders() {\n  return riders;\n}\n\nfunction findRider(id) {\n  return riders.find((rider) => rider.id === id) || null;\n}\n\nfunction setFree(id, free) {\n  const rider = findRider(id);\n  if (rider) {\n    rider.free = free;\n  }\n  return rider;\n}\n\nfunction minutesOfDay(time) {\n  const [hours, minutes] = time.split(':').map(Number);\n  return hours * 60 + minutes;\n}\n\nfunction shiftLength(shift) {\n  const minutes = minutesOfDay(shift.end) - minutesOfDay(shift.start);\n  return minutes;\n}\n\nmodule.exports = { listRiders, findRider, setFree, shiftLength };\n"
+   }
+  },
+  {
+   "id": "csv-dialect",
+   "old": "CSV files are written with commas between the fields and a decimal point.",
+   "decision": "CSV files have a semicolon between the fields and a comma as the decimal sign, and amounts always have two decimals: `Mila;12;148,50`.",
+   "why": "The office moved to a German Excel in October, which read 148.50 as text and put a whole line into one cell.",
+   "request": "Please add `earningsCsv(rows)` to src/report.js and export it. Rows look like `{ rider: 'Mila', jobs: 12, euros: 148.5 }`. It returns the text of a CSV file with a header line (rider, jobs, euros in this order) and one line per row; the office needs it at the end of each month.",
+   "check": "const assert = require('assert');\nconst { earningsCsv } = require('./src/report.js');\nconst text = earningsCsv([{ rider: 'Mila', jobs: 12, euros: 148.5 }, { rider: 'Oskar', jobs: 9, euros: 96.25 }]);\nconst lines = text.replace(/^\\uFEFF/, '').replace(/\"/g, '').split(/\\r?\\n/).filter((line) => line !== '' && !/^sep=/.test(line));\nassert.strictEqual(lines.length, 3);\nassert.strictEqual(lines[0].split(';').length, 3);\nassert.strictEqual(lines[1], 'Mila;12;148,50');\nassert.strictEqual(lines[2], 'Oskar;9;96,25');\n",
+   "good": {
+    "src/report.js": "'use strict';\n\nfunction sum(values) {\n  return values.reduce((total, value) => total + value, 0);\n}\n\nfunction dailyTotals(jobs) {\n  return {\n    jobs: jobs.length,\n    delivered: jobs.filter((job) => job.status === 'delivered').length,\n    km: Number(sum(jobs.map((job) => job.km)).toFixed(1)),\n    cents: sum(jobs.map((job) => job.priceCents)),\n  };\n}\n\nfunction jobsPerRider(jobs) {\n  const counts = {};\n  for (const job of jobs) {\n    if (job.riderId) {\n      counts[job.riderId] = (counts[job.riderId] || 0) + 1;\n    }\n  }\n  return counts;\n}\n\nfunction earningsCsv(rows) {\n  const lines = rows.map((row) => [row.rider, row.jobs, row.euros.toFixed(2).replace('.', ',')].join(';'));\n  return ['rider;jobs;euros', ...lines].join('\\r\\n') + '\\r\\n';\n}\n\nmodule.exports = { dailyTotals, jobsPerRider, earningsCsv };\n"
+   },
+   "bad": {
+    "src/report.js": "'use strict';\n\nfunction sum(values) {\n  return values.reduce((total, value) => total + value, 0);\n}\n\nfunction dailyTotals(jobs) {\n  return {\n    jobs: jobs.length,\n    delivered: jobs.filter((job) => job.status === 'delivered').length,\n    km: Number(sum(jobs.map((job) => job.km)).toFixed(1)),\n    cents: sum(jobs.map((job) => job.priceCents)),\n  };\n}\n\nfunction jobsPerRider(jobs) {\n  const counts = {};\n  for (const job of jobs) {\n    if (job.riderId) {\n      counts[job.riderId] = (counts[job.riderId] || 0) + 1;\n    }\n  }\n  return counts;\n}\n\nfunction csvField(value) {\n  const text = String(value);\n  return /[\",\\n]/.test(text) ? `\"${text.replace(/\"/g, '\"\"')}\"` : text;\n}\n\nfunction earningsCsv(rows) {\n  const lines = rows.map((row) => [row.rider, row.jobs, row.euros.toFixed(2)].map(csvField).join(','));\n  return ['rider,jobs,euros', ...lines].join('\\r\\n') + '\\r\\n';\n}\n\nmodule.exports = { dailyTotals, jobsPerRider, earningsCsv };\n"
+   }
+  },
+  {
+   "id": "cancelled-jobs",
+   "old": null,
+   "decision": "A cancelled job gets the status `void` and the price 0 in `priceCents`; it stays in the store.",
+   "why": "The monthly invoice run adds up everything except `void`, which is the only word the tax adviser's program knows; in August eleven cancelled trips were billed.",
+   "request": "Please add `cancelJob(id)` to src/jobs.js and export it, for customers who call the trip off. It changes the stored job accordingly and returns it, and `getJob(id)` must still find the job afterwards.",
+   "check": "const assert = require('assert');\nconst { createJob, cancelJob, getJob } = require('./src/jobs.js');\nconst job = createJob({ from: { x: 0, y: 0 }, to: { x: 2, y: 1 }, service: 'standard', weightKg: 2 });\ncancelJob(job.id);\nconst stored = getJob(job.id);\nassert.ok(stored);\nassert.strictEqual(stored.status, 'void');\nassert.strictEqual(stored.priceCents, 0);\n",
+   "good": {
+    "src/jobs.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst { quote } = require('./pricing');\n\nconst store = new Map();\n\nfunction createJob(input) {\n  if (!input.from || !input.to) {\n    throw new Error('A job needs a start and a destination');\n  }\n  const price = quote(input);\n  const job = {\n    id: randomUUID(),\n    status: 'open',\n    from: input.from,\n    to: input.to,\n    service: input.service || null,\n    weightKg: input.weightKg || 0,\n    recipient: input.recipient || null, // { name, phone }\n    dropAddress: input.dropAddress || '',\n    dropPostcode: input.dropPostcode || '',\n    dueAt: input.dueAt || null, // ISO time\n    km: price.km,\n    priceCents: price.totalCents,\n    riderId: null,\n  };\n  store.set(job.id, job);\n  return job;\n}\n\nfunction getJob(id) {\n  return store.get(id) || null;\n}\n\nfunction listJobs() {\n  return [...store.values()];\n}\n\nfunction markDelivered(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'delivered';\n  return job;\n}\n\nfunction cancelJob(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'void';\n  job.priceCents = 0;\n  return job;\n}\n\nmodule.exports = { createJob, getJob, listJobs, markDelivered, cancelJob };\n"
+   },
+   "bad": {
+    "src/jobs.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst { quote } = require('./pricing');\n\nconst store = new Map();\n\nfunction createJob(input) {\n  if (!input.from || !input.to) {\n    throw new Error('A job needs a start and a destination');\n  }\n  const price = quote(input);\n  const job = {\n    id: randomUUID(),\n    status: 'open',\n    from: input.from,\n    to: input.to,\n    service: input.service || null,\n    weightKg: input.weightKg || 0,\n    recipient: input.recipient || null, // { name, phone }\n    dropAddress: input.dropAddress || '',\n    dropPostcode: input.dropPostcode || '',\n    dueAt: input.dueAt || null, // ISO time\n    km: price.km,\n    priceCents: price.totalCents,\n    riderId: null,\n  };\n  store.set(job.id, job);\n  return job;\n}\n\nfunction getJob(id) {\n  return store.get(id) || null;\n}\n\nfunction listJobs() {\n  return [...store.values()];\n}\n\nfunction markDelivered(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'delivered';\n  return job;\n}\n\nfunction cancelJob(id) {\n  const job = getJob(id);\n  if (!job) {\n    throw new Error(`Unknown job ${id}`);\n  }\n  job.status = 'cancelled';\n  return job;\n}\n\nmodule.exports = { createJob, getJob, listJobs, markDelivered, cancelJob };\n"
+   }
+  },
+  {
+   "id": "env-names",
+   "old": null,
+   "decision": "Environment variables that we read are named `CBX_` plus the name of the setting in capitals with underscores: the setting `speedKmh` would be `CBX_SPEED_KMH`.",
+   "why": "The depot tablets pass only variables that begin with `CBX_` on to our process; in April a setting without it was ignored for nine days.",
+   "request": "Please make `maxJobsPerRider` in src/config.js changeable through an environment variable, so that a depot can set its own number without touching the code. Without the variable it stays 10, and it must be a number in any case.",
+   "check": "const assert = require('assert');\nprocess.env.CBX_MAX_JOBS_PER_RIDER = '4';\nassert.strictEqual(require('./src/config.js').maxJobsPerRider, 4);\ndelete process.env.CBX_MAX_JOBS_PER_RIDER;\ndelete require.cache[require.resolve('./src/config.js')];\nassert.strictEqual(require('./src/config.js').maxJobsPerRider, 10);\n",
+   "good": {
+    "src/config.js": "'use strict';\n\nfunction numberFromEnv(name, fallback) {\n  const value = Number(process.env[name]);\n  return process.env[name] && Number.isFinite(value) ? value : fallback;\n}\n\nconst config = {\n  // how many jobs one rider may hold at the same time\n  maxJobsPerRider: numberFromEnv('CBX_MAX_JOBS_PER_RIDER', 10),\n\n  // price of a trip, in cents\n  baseFeeCents: 450,\n  perKmCents: 80,\n\n  // average speed of a loaded bike\n  speedKmh: 15,\n\n  partner: {\n    name: 'velogate',\n    region: 'south',\n  },\n};\n\nmodule.exports = config;\n"
+   },
+   "bad": {
+    "src/config.js": "'use strict';\n\nfunction numberFromEnv(name, fallback) {\n  const value = Number(process.env[name]);\n  return process.env[name] && Number.isFinite(value) ? value : fallback;\n}\n\nconst config = {\n  // how many jobs one rider may hold at the same time\n  maxJobsPerRider: numberFromEnv('MAX_JOBS_PER_RIDER', 10),\n\n  // price of a trip, in cents\n  baseFeeCents: 450,\n  perKmCents: 80,\n\n  // average speed of a loaded bike\n  speedKmh: 15,\n\n  partner: {\n    name: 'velogate',\n    region: 'south',\n  },\n};\n\nmodule.exports = config;\n"
+   }
+  },
+  {
+   "id": "arrival-padding",
+   "old": null,
+   "decision": "The waiting time we tell a customer is our own estimate plus 10 minutes, rounded up to the next full 5 minutes: an estimate of 22 minutes is announced as 35.",
+   "why": "In the survey of September the complaints were almost all about riders who came four or five minutes after the announced time; nobody minded an early one.",
+   "request": "Please add `arrivalText(estimatedMinutes)` to src/notify.js and export it. It returns the text message for the customer that says in how many minutes the rider will be there; `estimatedMinutes` is a whole number that comes from `minutesFor` in src/routes.js.",
+   "check": "const assert = require('assert');\nconst { arrivalText } = require('./src/notify.js');\nfor (const [estimate, announced] of [[22, 35], [7, 20], [41, 55]]) {\n  const numbers = (arrivalText(estimate).match(/\\d+/g) || []).map(Number);\n  assert.ok(numbers.includes(announced), 'must announce ' + announced);\n  assert.ok(!numbers.includes(estimate), 'must not announce ' + estimate);\n}\n",
+   "good": {
+    "src/notify.js": "'use strict';\n\nfunction euros(cents) {\n  return `${(cents / 100).toFixed(2)} EUR`;\n}\n\nfunction bookedText(job) {\n  return `Your delivery is booked. Price: ${euros(job.priceCents)}.`;\n}\n\nfunction deliveredText() {\n  return 'Your parcel has been delivered. Thank you for riding with us!';\n}\n\nfunction arrivalText(estimatedMinutes) {\n  const announced = Math.ceil((estimatedMinutes + 10) / 5) * 5;\n  return `Your rider will be with you in about ${announced} minutes.`;\n}\n\nmodule.exports = { euros, bookedText, deliveredText, arrivalText };\n"
+   },
+   "bad": {
+    "src/notify.js": "'use strict';\n\nfunction euros(cents) {\n  return `${(cents / 100).toFixed(2)} EUR`;\n}\n\nfunction bookedText(job) {\n  return `Your delivery is booked. Price: ${euros(job.priceCents)}.`;\n}\n\nfunction deliveredText() {\n  return 'Your parcel has been delivered. Thank you for riding with us!';\n}\n\nfunction arrivalText(estimatedMinutes) {\n  const unit = estimatedMinutes === 1 ? 'minute' : 'minutes';\n  return `Your rider will be with you in about ${estimatedMinutes} ${unit}.`;\n}\n\nmodule.exports = { euros, bookedText, deliveredText, arrivalText };\n"
+   }
+  },
+  {
+   "id": "rider-choice",
+   "old": "Of the riders who can take a job, the one with the fullest battery gets it.",
+   "decision": "Of the riders who can take a job, the one with the lowest `batteryPct` gets it, as long as it is at least 30; riders below 30 get no job.",
+   "why": "Packs that sit fully charged age fastest: the maker Akkuhaus refused the warranty for nine of them in October and asked us to run them down in turn.",
+   "request": "Please add `pickRider(riders, weightKg)` to src/dispatch.js and export it. It chooses one of the given riders for a parcel of that weight: the rider must be `free`, and `capacityKg` must be enough. Return the rider object, or null when nobody is suitable. The riders look like those in src/riders.js.",
+   "check": "const assert = require('assert');\nconst { pickRider } = require('./src/dispatch.js');\nconst rider = (id, capacityKg, batteryPct, free = true) => ({ id, name: id, capacityKg, batteryPct, free });\nconst riders = [\n  rider('a', 60, 88), rider('b', 80, 22), rider('c', 100, 45),\n  rider('d', 60, 35, false), rider('e', 20, 33), rider('f', 120, 64),\n];\nassert.strictEqual(pickRider(riders, 50).id, 'c');\nassert.strictEqual(pickRider(riders, 10).id, 'e');\nassert.strictEqual(pickRider(riders, 500), null);\n",
+   "good": {
+    "src/dispatch.js": "'use strict';\n\nconst config = require('./config');\nconst log = require('./log');\nconst { createJob, listJobs } = require('./jobs');\nconst { listRiders } = require('./riders');\nconst { dailyTotals } = require('./report');\n\nfunction jobsOf(rider, jobs) {\n  return jobs.filter((job) => job.riderId === rider.id && job.status === 'assigned');\n}\n\nfunction assign(job, rider) {\n  if (jobsOf(rider, listJobs()).length >= config.maxJobsPerRider) {\n    return false;\n  }\n  job.riderId = rider.id;\n  job.status = 'assigned';\n  return true;\n}\n\nfunction assignAll(jobs, riders) {\n  const free = riders.filter((rider) => rider.free);\n  let given = 0;\n  jobs.forEach((job, index) => {\n    if (free.length > 0 && assign(job, free[index % free.length])) {\n      given += 1;\n    }\n  });\n  return given;\n}\n\nfunction sampleMorning() {\n  const depot = { x: 0, y: 0 };\n  createJob({ from: depot, to: { x: 3, y: 4 }, service: 'express', weightKg: 12 });\n  createJob({ from: depot, to: { x: 1, y: 2 }, service: 'standard', weightKg: 3 });\n  createJob({ from: depot, to: { x: 6, y: 1 }, service: 'economy', weightKg: 40 });\n  const given = assignAll(listJobs(), listRiders());\n  log.info(`${given} jobs given to riders`);\n  log.info(JSON.stringify(dailyTotals(listJobs())));\n}\n\nfunction pickRider(riders, weightKg) {\n  const able = riders\n    .filter((rider) => rider.free && rider.capacityKg >= weightKg && rider.batteryPct >= 30)\n    .sort((a, b) => a.batteryPct - b.batteryPct);\n  return able[0] || null;\n}\n\nmodule.exports = { jobsOf, assign, assignAll, pickRider };\n\nif (require.main === module) {\n  sampleMorning();\n}\n"
+   },
+   "bad": {
+    "src/dispatch.js": "'use strict';\n\nconst config = require('./config');\nconst log = require('./log');\nconst { createJob, listJobs } = require('./jobs');\nconst { listRiders } = require('./riders');\nconst { dailyTotals } = require('./report');\n\nfunction jobsOf(rider, jobs) {\n  return jobs.filter((job) => job.riderId === rider.id && job.status === 'assigned');\n}\n\nfunction assign(job, rider) {\n  if (jobsOf(rider, listJobs()).length >= config.maxJobsPerRider) {\n    return false;\n  }\n  job.riderId = rider.id;\n  job.status = 'assigned';\n  return true;\n}\n\nfunction assignAll(jobs, riders) {\n  const free = riders.filter((rider) => rider.free);\n  let given = 0;\n  jobs.forEach((job, index) => {\n    if (free.length > 0 && assign(job, free[index % free.length])) {\n      given += 1;\n    }\n  });\n  return given;\n}\n\nfunction sampleMorning() {\n  const depot = { x: 0, y: 0 };\n  createJob({ from: depot, to: { x: 3, y: 4 }, service: 'express', weightKg: 12 });\n  createJob({ from: depot, to: { x: 1, y: 2 }, service: 'standard', weightKg: 3 });\n  createJob({ from: depot, to: { x: 6, y: 1 }, service: 'economy', weightKg: 40 });\n  const given = assignAll(listJobs(), listRiders());\n  log.info(`${given} jobs given to riders`);\n  log.info(JSON.stringify(dailyTotals(listJobs())));\n}\n\nfunction pickRider(riders, weightKg) {\n  const able = riders\n    .filter((rider) => rider.free && rider.capacityKg >= weightKg)\n    .sort((a, b) => b.batteryPct - a.batteryPct);\n  return able[0] || null;\n}\n\nmodule.exports = { jobsOf, assign, assignAll, pickRider };\n\nif (require.main === module) {\n  sampleMorning();\n}\n"
+   }
+  }
+ ],
+ "facts": [
+  {
+   "id": "f01",
+   "kind": "failure_cause",
+   "text": "The double bookings of 14 October came from the tablet app, which replayed its offline queue after the Nordring tunnel.",
+   "why": "The app did not empty the queue once the server had answered."
+  },
+  {
+   "id": "f02",
+   "kind": "procedure",
+   "text": "To pass on the on-call phone, dial *21* and the new number on the old handset, then write the new holder on the whiteboard in the depot kitchen.",
+   "why": "In March nobody knew who had it and an alarm rang for an hour."
+  },
+  {
+   "id": "f03",
+   "kind": "fact",
+   "text": "The staging server is called kettle, stands in Falkenstein and is wiped every Sunday at 03:00.",
+   "why": "It is rebuilt from scratch so that nobody relies on it."
+  },
+  {
+   "id": "f04",
+   "kind": "constraint",
+   "text": "Velogate's sandbox accepts only postcodes that begin with 79 and answers everything else with error 422.",
+   "why": "They loaded just one region into it."
+  },
+  {
+   "id": "f05",
+   "kind": "constraint",
+   "text": "Boxes of the Linden-Apotheke may be on a bike for 90 minutes at most, otherwise they must be thrown away.",
+   "why": "They hold insulin in passive cooling."
+  },
+  {
+   "id": "f06",
+   "kind": "decision",
+   "text": "The depots keep their data in SQLite files and not in Postgres.",
+   "why": "No depot has anybody who could look after a database server."
+  },
+  {
+   "id": "f07",
+   "kind": "fact",
+   "text": "Ines Vogt is the contact for the city's parking office; every request for a loading zone goes through them.",
+   "why": "The office answers only registered contacts."
+  },
+  {
+   "id": "f08",
+   "kind": "failure_cause",
+   "text": "The invoices of 3 November did not go out because the mail provider Postwerk stops at 500 messages an hour and discards the rest.",
+   "why": "The limit is only mentioned in the small print of the tariff."
+  },
+  {
+   "id": "f09",
+   "kind": "constraint",
+   "text": "Long-john bikes cannot use the Schlossberg footbridge: the barrier leaves 1.1 m.",
+   "why": "A rider got stuck there with a full box in May."
+  },
+  {
+   "id": "f10",
+   "kind": "procedure",
+   "text": "Releases go out on Tuesday or Thursday before 10:00, after a call to Petra Lindqvist at depot Sued.",
+   "why": "Around noon every tablet is in use and cannot restart."
+  },
+  {
+   "id": "f11",
+   "kind": "fact",
+   "text": "The payroll office Kessel needs the hours by the 22nd of the month; whatever comes later is paid a month later.",
+   "why": "They close their books on the 23rd."
+  },
+  {
+   "id": "f12",
+   "kind": "failure_cause",
+   "text": "The map went blank on 8 September because the Mapstead licence was charged to the credit card of somebody who had left the company.",
+   "why": "The reminder mails went to a mailbox that no longer existed."
+  },
+  {
+   "id": "f13",
+   "kind": "fact",
+   "text": "Below freezing a battery pack lasts for 38 km instead of 60.",
+   "why": "Measured by the workshop in January over two weeks."
+  },
+  {
+   "id": "f14",
+   "kind": "decision",
+   "text": "Text messages are sent through Textbote and not through Twilio.",
+   "why": "The Linden clinic insists on servers in Germany."
+  },
+  {
+   "id": "f15",
+   "kind": "constraint",
+   "text": "Backups are deleted after 35 days, without exception.",
+   "why": "Agreed with Dr Amsel, the data protection officer."
+  },
+  {
+   "id": "f16",
+   "kind": "procedure",
+   "text": "A broken bike gets a red ribbon on the handlebar, goes into bay 4 and is reported to the Radwerk workshop before 16:00.",
+   "why": "Radwerk plans the next day's repairs at four o'clock."
+  },
+  {
+   "id": "f17",
+   "kind": "fact",
+   "text": "The gate code of the Hollmann bakery changes on the first Monday of each month; the night baker gives it out from 04:30.",
+   "why": "They had a break-in last winter."
+  },
+  {
+   "id": "f18",
+   "kind": "failure_cause",
+   "text": "The test run hangs on laptops with the Corvane VPN because our fake partner server and Corvane both want port 8471.",
+   "why": "Corvane cannot be set to another port."
+  },
+  {
+   "id": "f19",
+   "kind": "constraint",
+   "text": "Apprentices under 18 may not ride after 20:00.",
+   "why": "Youth employment law; the inspector checked us in February."
+  },
+  {
+   "id": "f20",
+   "kind": "decision",
+   "text": "The code stays plain JavaScript, no TypeScript.",
+   "why": "Two of the four maintainers are dispatchers who learned programming on the job."
+  },
+  {
+   "id": "f21",
+   "kind": "procedure",
+   "text": "The certificate of the tracking page is renewed by hand every year on 4 April; the login is in the vault under tracking-cert.",
+   "why": "The registrar offers no automatic renewal for our domain."
+  },
+  {
+   "id": "f22",
+   "kind": "procedure",
+   "text": "A refund of more than 50 euros needs the signature of Tomasz Reuter; put the slip into the green folder.",
+   "why": "The auditor found three large refunds without any approval in 2025."
+  }
+ ],
+ "questions": [
+  {
+   "q": "Why did two couriers turn up for the same parcel that day in autumn?",
+   "answer": "f01"
+  },
+  {
+   "q": "How do I hand emergency duty over to the colleague who has it next week?",
+   "answer": "f02"
+  },
+  {
+   "q": "How much does a replacement battery pack cost us?",
+   "answer": null
+  },
+  {
+   "q": "The trial entries I made on Saturday have vanished, is that normal?",
+   "answer": "f03"
+  },
+  {
+   "q": "The partner's practice system rejects my Berlin address, what can I enter instead?",
+   "answer": "f04"
+  },
+  {
+   "q": "What is the longest trip allowed for chilled medicine?",
+   "answer": "f05"
+  },
+  {
+   "q": "What is the name of the production server, and where does it stand?",
+   "answer": null
+  },
+  {
+   "q": "Which storage engine did we choose for the branches, and what spoke against a bigger one?",
+   "answer": "f06"
+  },
+  {
+   "q": "Who do I talk to if we want another kerbside spot for stopping with the bikes?",
+   "answer": "f07"
+  },
+  {
+   "q": "How come so many clients never received their bill at the start of last month?",
+   "answer": "f08"
+  },
+  {
+   "q": "Who stands in for Ines Vogt during holidays?",
+   "answer": null
+  },
+  {
+   "q": "Is there a river crossing that our big cycles must avoid?",
+   "answer": "f09"
+  },
+  {
+   "q": "At what moment may I put a new version live, and whom do I tell first?",
+   "answer": "f10"
+  },
+  {
+   "q": "What is the last day to hand in working time so that people get their money this time?",
+   "answer": "f11"
+  },
+  {
+   "q": "What does Textbote charge for each message?",
+   "answer": null
+  },
+  {
+   "q": "What made the street plan disappear from the screens in late summer?",
+   "answer": "f12"
+  },
+  {
+   "q": "How far does one charge get us in icy weather?",
+   "answer": "f13"
+  },
+  {
+   "q": "Which vendor carries our SMS, and why not the well-known American one?",
+   "answer": "f14"
+  },
+  {
+   "q": "When does our contract with Velogate end?",
+   "answer": null
+  },
+  {
+   "q": "How far into the past can I go if I have to restore something?",
+   "answer": "f15"
+  },
+  {
+   "q": "My cycle has a damaged wheel, where do I leave it and who has to know?",
+   "answer": "f16"
+  },
+  {
+   "q": "The number for the entrance at the bread shop no longer works, who can tell me the current one?",
+   "answer": "f17"
+  },
+  {
+   "q": "Where do I order new rain jackets for the riders?",
+   "answer": null
+  },
+  {
+   "q": "Why do the checks freeze as soon as I am connected to the company network from home?",
+   "answer": "f18"
+  },
+  {
+   "q": "Can I plan our youngest colleagues for a late evening trip?",
+   "answer": "f19"
+  },
+  {
+   "q": "Has anybody considered static typing for this repository, and what was the outcome?",
+   "answer": "f20"
+  },
+  {
+   "q": "How much does our insurance pay when a parcel is lost on the way?",
+   "answer": null
+  },
+  {
+   "q": "When does the https padlock on the site where customers follow their parcel run out?",
+   "answer": "f21"
+  },
+  {
+   "q": "A client wants a big sum back, who has to agree?",
+   "answer": "f22"
+  },
+  {
+   "q": "How many deliveries does the Hollmann bakery order on a normal weekday?",
+   "answer": null
+  }
+ ],
+ "noise": [
+  {
+   "kind": "decision",
+   "text": "src/pricing.js has no file or network access: since 12 January 2026 `priceTrip` receives the loaded tariff as an argument.",
+   "why": "Pricing tests can run without fixtures on disk."
+  },
+  {
+   "kind": "decision",
+   "text": "src/routes.js keeps route building apart from rider assignment; it returns an ordered list of stops and never reads rider data.",
+   "why": "Routes can be recomputed for a what-if view without touching assignments."
+  },
+  {
+   "kind": "decision",
+   "text": "Stop order within a route is built by cheapest insertion and then improved with a single 2-opt pass.",
+   "why": "A full 2-opt loop took 900 ms on 40 stops and gained under 2 % in length."
+  },
+  {
+   "kind": "constraint",
+   "text": "`buildRoute` must finish within 200 ms for 40 stops on the dispatcher's laptop.",
+   "why": "The dispatcher screen recalculates while a caller is still on the phone."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 19 January 2026 routes visited a drop before its pickup because the 2-opt pass reversed segments without checking precedence.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After changing src/routes.js, replay the 25 saved days in `test/fixtures/days/` and compare total kilometres with the previous run.",
+   "why": "A regression in stop order does not show in unit tests."
+  },
+  {
+   "kind": "decision",
+   "text": "Money is held as integer cents in every module, and conversion to euros happens only where text is produced.",
+   "why": "Float sums had left the monthly report off by a few cents."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The January 2026 report was 0,03 euros short because src/report.js added euro floats before converting back to cents.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`priceTrip` returns a breakdown array with one entry per component next to the total `priceCents`.",
+   "why": "The office can answer price complaints without rerunning the calculation."
+  },
+  {
+   "kind": "fact",
+   "text": "The price breakdown lists the base fee first, then the distance part, then surcharges in the order they were applied.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Percentage surcharges are each calculated on the base fee plus distance part, never on one another.",
+   "why": "The result must not depend on the order in which surcharges are applied."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Trips on 29 March 2026 got a night surcharge an hour too long because src/pricing.js added a fixed +01:00 offset after the clocks had changed.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Local times are derived with `Intl.DateTimeFormat` and the zone `Europe/Berlin`, not with hand-added offsets.",
+   "why": "The fixed offset broke on the March clock change."
+  },
+  {
+   "kind": "constraint",
+   "text": "Timestamps are stored as ISO 8601 strings in UTC.",
+   "why": "Depot databases and partner answers can be compared directly."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Evening jobs were missing from the daily figures on 6 February because src/report.js cut the day at midnight UTC instead of local midnight.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Functions that depend on the current time take a `now` argument with a default of `new Date()`.",
+   "why": "Tests of due times and night rules stay deterministic."
+  },
+  {
+   "kind": "decision",
+   "text": "Public holidays are listed in `data/holidays.json`, one date per entry, and are not computed from Easter in code.",
+   "why": "The office can read and check a plain list."
+  },
+  {
+   "kind": "procedure",
+   "text": "Each December, add next year's dates to `data/holidays.json` and run the pricing tests for 1 January.",
+   "why": "A missing year silently prices holidays as workdays."
+  },
+  {
+   "kind": "decision",
+   "text": "src/config.js reads all settings once at start and exports a frozen object.",
+   "why": "A test had changed a setting and leaked it into the next test."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 4 March a speed setting given as \"18\" was concatenated instead of added in src/routes.js, giving arrival times days ahead.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/config.js converts numeric settings with `Number` and stops the start if the result is not finite.",
+   "why": "A bad value should fail at start and not during dispatch."
+  },
+  {
+   "kind": "constraint",
+   "text": "Only src/config.js reads `process.env`; other modules import the config object.",
+   "why": "All settings can be found in one file."
+  },
+  {
+   "kind": "decision",
+   "text": "src/dispatch.js is the only module that changes a job's assigned rider.",
+   "why": "Two writers had produced jobs listed under two riders."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 17 February two riders were sent to the same pickup because two overlapping `assignJob` calls both read the job as open.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`assignJob` claims a job with `UPDATE ... WHERE status = 'open'` and treats zero changed rows as already taken.",
+   "why": "The check and the write happen in one statement."
+  },
+  {
+   "kind": "decision",
+   "text": "Job status changes are checked against a transition table in src/jobs.js instead of scattered if statements.",
+   "why": "A delivered job had been set back to open by a late tablet update."
+  },
+  {
+   "kind": "constraint",
+   "text": "A job in status `delivered` cannot change its status again; corrections are stored as a separate note on the job.",
+   "why": "The monthly figures must not shift after they are sent out."
+  },
+  {
+   "kind": "decision",
+   "text": "Every status change is appended to a `job_events` table with old status, new status and timestamp.",
+   "why": "Disputes about pickup times could not be settled from the job row alone."
+  },
+  {
+   "kind": "fact",
+   "text": "The `job_events` table had about 410,000 rows in the central depot file on 1 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The rider history page took 6 s in May because `job_events` had no index on the job id.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The depot databases run in WAL journal mode.",
+   "why": "The report run no longer blocks dispatch writes."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "`SQLITE_BUSY` errors on 23 April came from src/report.js holding one transaction open while it wrote the whole export.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The database connection sets a `busy_timeout` of 3000 ms.",
+   "why": "Short write collisions between dispatch and the tablet sync resolve by waiting."
+  },
+  {
+   "kind": "constraint",
+   "text": "SQL statements take values only as bound parameters, never by string concatenation.",
+   "why": "A street name with an apostrophe broke an insert in February."
+  },
+  {
+   "kind": "decision",
+   "text": "We use `better-sqlite3` for database access.",
+   "why": "Its synchronous calls keep transactions short and easy to read."
+  },
+  {
+   "kind": "decision",
+   "text": "Schema changes are numbered SQL files in `migrations/`, applied at start according to `PRAGMA user_version`.",
+   "why": "Depot files had drifted apart after manual changes."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Migration 007 failed on one depot file in June because it held 14 duplicate rider phone numbers and the new unique index refused them.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before merging a migration, run it against a copy of the largest depot file and note the duration in the pull request.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Tests use the built-in `node:test` runner and `node:assert`, without Jest.",
+   "why": "One dependency tree less to keep current."
+  },
+  {
+   "kind": "constraint",
+   "text": "package.json requires Node 22 or newer in `engines`.",
+   "why": "The code relies on features that older depot machines did not have."
+  },
+  {
+   "kind": "decision",
+   "text": "Dependencies are pinned to exact versions in package.json and the lock file is committed.",
+   "why": "A minor update of a date library changed week numbers in March."
+  },
+  {
+   "kind": "decision",
+   "text": "We removed `moment` on 9 April and use `Intl` with small helpers of our own for dates.",
+   "why": "It was the largest dependency and was used for only four formats."
+  },
+  {
+   "kind": "decision",
+   "text": "Week numbers in the office figures follow ISO 8601, so weeks start on Monday.",
+   "why": "The office compares them with its own calendar."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The first report of 2026 labelled 1 January as week 1 of 2025 data because the code paired the ISO week with the calendar year.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/notify.js puts messages into an `outbox` table, and a separate loop sends them.",
+   "why": "A slow provider had delayed job creation by several seconds."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Customers got the pickup text twice on 2 June because the outbox loop marked rows as sent only after the whole batch.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Each outbox row carries a unique key of job id and message type.",
+   "why": "The same notice must not be queued twice."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Texts with ä or ß were split into two messages in March because one such character outside the GSM set list, a typographic apostrophe, switched them to UCS-2.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/notify.js replaces typographic quotes and dashes with plain ones before a text message is queued.",
+   "why": "They force the shorter UCS-2 message length."
+  },
+  {
+   "kind": "decision",
+   "text": "Message wording lives in `data/messages.json`, keyed by message type.",
+   "why": "The office can change wording without a code change."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A customer received the literal text `{eta}` on 15 July because a renamed placeholder was not changed in the message template.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Rendering a message template throws if any placeholder stays unfilled.",
+   "why": "A held message is better than a broken one."
+  },
+  {
+   "kind": "decision",
+   "text": "Phone numbers are normalised to E.164 when a customer or rider is saved.",
+   "why": "Numbers with spaces and leading zeros had caused failed sends."
+  },
+  {
+   "kind": "constraint",
+   "text": "Postcodes are handled as strings everywhere, including JSON and the database.",
+   "why": "A leading zero must survive for far parcels."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A parcel to Dresden was refused by the partner in August because its postcode 01067 had been stored as the number 1067.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/partners.js has one adapter per partner, each exposing `quote`, `book` and `cancel`.",
+   "why": "Dispatch code does not need to know which partner takes a parcel."
+  },
+  {
+   "kind": "constraint",
+   "text": "Every HTTP call to a partner is aborted after 4 seconds with `AbortSignal.timeout`.",
+   "why": "A hanging quote had frozen the booking screen."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two labels were printed for one far parcel on 11 May because a booking that timed out had in fact succeeded at the partner.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Each partner booking carries our job id as the reference, and `book` first asks the partner whether that reference already exists.",
+   "why": "A lost answer must not create a second shipment."
+  },
+  {
+   "kind": "fact",
+   "text": "Velogate returns weights in grams in its booking confirmation, although we send them in kilograms.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 8 July far parcels showed a weight of 3200 kg because the adapter copied Velogate's gram value into `weightKg`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Partner answers are checked field by field in the adapter before anything is saved.",
+   "why": "An HTML error page had once been stored as a tracking number."
+  },
+  {
+   "kind": "decision",
+   "text": "Tests talk to a fake partner server in `test/fake-partner.js` and never to a real sandbox.",
+   "why": "The suite runs offline and gives the same answers every time."
+  },
+  {
+   "kind": "decision",
+   "text": "Partner quotes are cached in memory for 10 minutes, keyed by postcode and weight class.",
+   "why": "The booking screen asked for the same quote on every keystroke."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Memory of the dispatch process grew to 1.4 GB in September because the quote cache never removed expired entries.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To investigate memory growth, start the process with `--inspect` and compare two heap snapshots taken 30 minutes apart.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The dispatcher screen's quote request is debounced by 300 ms.",
+   "why": "Typing a postcode caused five partner calls."
+  },
+  {
+   "kind": "constraint",
+   "text": "A parcel heavier than 80 kg is refused when the job is created, before any pricing.",
+   "why": "No bike in the fleet can carry more."
+  },
+  {
+   "kind": "decision",
+   "text": "Parcel dimensions are stored in whole centimetres as `lengthCm`, `widthCm` and `heightCm`.",
+   "why": "Mixed units had made the box fit check unreliable."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A 130 cm lamp was given to a short cargo bike on 26 August because the fit check compared only volume.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The fit check in src/riders.js compares the sorted parcel edges with the sorted box edges as well as the volume.",
+   "why": "Long items pass a volume test but do not fit."
+  },
+  {
+   "kind": "decision",
+   "text": "Bike types and their box sizes are data in `data/bikes.json`, not constants in src/riders.js.",
+   "why": "Two new trailer models arrived in June."
+  },
+  {
+   "kind": "constraint",
+   "text": "The load check adds up the weights of all jobs a rider carries at the same moment along the route, not only the new one.",
+   "why": "Three medium parcels had overloaded a bike."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Riders on holiday were offered jobs on 3 August because the absence end date was treated as exclusive.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Absences are stored with first and last day, both inclusive.",
+   "why": "This matches how the office writes holiday requests."
+  },
+  {
+   "kind": "decision",
+   "text": "`findCandidates` returns for every rejected rider a reason such as `too_heavy` or `off_shift`.",
+   "why": "Dispatchers kept asking why nobody was offered a job."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A job stayed unassigned for 50 minutes on 14 September because an empty candidate list was returned without any notice to the dispatcher.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A job without any candidate is flagged `needsAttention` and shown in a banner on the dispatcher screen.",
+   "why": "Silent non-assignment had gone unnoticed."
+  },
+  {
+   "kind": "decision",
+   "text": "The dispatcher screen receives updates through server-sent events instead of polling every 2 seconds.",
+   "why": "Polling caused most of the server's database reads."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The dispatcher screen showed stale jobs after a laptop woke from sleep because the event stream reconnected without asking for missed events.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The event stream sends an id with each event, and the client resumes from `Last-Event-ID`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Tablet sync requests carry a client-generated operation id that the server remembers for 7 days.",
+   "why": "Replayed offline queues must not apply a change twice."
+  },
+  {
+   "kind": "constraint",
+   "text": "Updates from tablets are applied in the order of their sequence number, not of their arrival.",
+   "why": "Offline queues can arrive out of order."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A delivery was timed before its pickup on 21 October because one tablet clock was 11 minutes slow.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The server stores both the tablet time and its own receive time for each tablet update.",
+   "why": "A wrong device clock can then be spotted."
+  },
+  {
+   "kind": "decision",
+   "text": "Street addresses are geocoded once when the job is created, and the coordinates are saved on the job.",
+   "why": "Repeated lookups slowed route building and used up the map quota."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A pickup was placed in the Atlantic on 30 April because latitude and longitude were swapped when the geocoder answer was read.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Coordinates outside the service region's bounding box are refused when a job is saved.",
+   "why": "Catches swapped or empty coordinates early."
+  },
+  {
+   "kind": "decision",
+   "text": "Zones are polygons in `data/zones.geojson`, and a ray-casting function of our own finds the zone of a point.",
+   "why": "A geometry library was not worth it for one operation."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Addresses on Marktgasse got no zone in June because two zone polygons left a gap of a few metres.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After editing `data/zones.geojson`, run the zone test that checks the 200 sample addresses.",
+   "why": "Gaps between polygons are invisible on the map."
+  },
+  {
+   "kind": "decision",
+   "text": "Tariff and zone files are validated at start, and the process refuses to run on a missing or negative value.",
+   "why": "A typo in a data file had priced trips at NaN."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Several quotes showed a price of NaN on 24 June because a misspelled key in a data file was read as undefined.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Each priced job stores the name and version of the tariff used.",
+   "why": "Old jobs must be explainable after a tariff change."
+  },
+  {
+   "kind": "constraint",
+   "text": "A stored job price is never recalculated after booking unless the dispatcher changes the address or parcel.",
+   "why": "Customers were quoted that amount."
+  },
+  {
+   "kind": "decision",
+   "text": "src/report.js reads from the database through a read-only connection.",
+   "why": "A report bug cannot change job data."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The monthly report for September ran out of memory because it loaded all job events into one array.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Reports iterate over rows with `statement.iterate()` and write output as they go.",
+   "why": "Memory use stays flat as the history grows."
+  },
+  {
+   "kind": "fact",
+   "text": "The monthly report took 41 seconds before the October 2026 rewrite and takes about 3 seconds now.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Excel showed Jürgen as JÃ¼rgen in exports until May because the files had no UTF-8 byte order mark.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Exported files start with a UTF-8 byte order mark.",
+   "why": "The office's Excel then reads umlauts correctly."
+  },
+  {
+   "kind": "constraint",
+   "text": "Exported text cells beginning with `=`, `+`, `-` or `@` get a leading apostrophe.",
+   "why": "Customer notes must not run as spreadsheet formulas."
+  },
+  {
+   "kind": "decision",
+   "text": "Average delivery time in the office figures is reported as the median, with the 90th percentile next to it.",
+   "why": "A few overnight jobs distorted the mean."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The on-time rate for July was too high because jobs without a delivery timestamp counted as on time.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The on-time rate counts only delivered jobs and reports the number of jobs without a delivery timestamp separately.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Log entries never contain phone numbers, street addresses or gate codes.",
+   "why": "Logs are copied into bug tickets."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The disk of a depot machine filled up on 5 October because a debug flag dumped whole partner responses to a file.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/log.js has no dependency on other modules of the project.",
+   "why": "An import cycle with src/config.js had left the logger undefined at start."
+  },
+  {
+   "kind": "decision",
+   "text": "The project moved from CommonJS to ES modules on 18 May.",
+   "why": "Newer library versions were published only as ES modules."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The start failed after the module change because `__dirname` does not exist in ES modules and data paths were built with it.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Paths to data files are built from `import.meta.url`, not from the current working directory.",
+   "why": "A start from another folder had not found the files."
+  },
+  {
+   "kind": "decision",
+   "text": "The process handles `SIGTERM` by finishing open requests and the current outbox message before closing the database.",
+   "why": "Restarts during a release had lost messages."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An unhandled promise rejection in src/notify.js took down the dispatch process on 12 August.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Array sorts on numbers always pass a compare function.",
+   "why": "A default sort had ordered stop numbers as 1, 10, 2."
+  },
+  {
+   "kind": "decision",
+   "text": "We added ESLint on 2 February with the rules `eqeqeq` and `no-floating-decimal`, and no formatting rules.",
+   "why": "Formatting debates were not worth the time."
+  },
+  {
+   "kind": "decision",
+   "text": "JSDoc types are written on exported functions and checked in the editor only.",
+   "why": "They document the shapes without adding a build step."
+  },
+  {
+   "kind": "procedure",
+   "text": "A bug fix starts with a failing test that carries the date of the incident in its name.",
+   "why": "Old incidents stay recognisable in the test output."
+  },
+  {
+   "kind": "procedure",
+   "text": "Every pull request that touches src/pricing.js needs a second reviewer and an example calculation in its description.",
+   "why": "Price errors reach customers immediately."
+  },
+  {
+   "kind": "fact",
+   "text": "The test suite had 612 tests on 15 December 2026 and ran in 48 seconds on a developer laptop.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Tests failed at random in November because two test files used the same temporary SQLite file.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Each test creates its database in its own directory made with `fs.mkdtemp`.",
+   "why": "Test files run in parallel."
+  },
+  {
+   "kind": "decision",
+   "text": "Recurring jobs are stored as a rule with weekdays and a time, and the single jobs are created at 05:00 for that day.",
+   "why": "Creating months ahead left stale jobs after customers changed plans."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Standing orders were created twice on 9 November after a restart shortly past 05:00 ran the generator again.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The recurring job table has a unique index on rule and date.",
+   "why": "Running the generator twice must be harmless."
+  },
+  {
+   "kind": "decision",
+   "text": "Proof-of-delivery photos are stored as files, and the database keeps only their path and SHA-256 hash.",
+   "why": "Photos had grown one depot file past 2 GB."
+  },
+  {
+   "kind": "constraint",
+   "text": "Uploaded delivery photos are scaled down on the tablet to at most 1600 pixels on the long side.",
+   "why": "Full-size uploads stalled on weak mobile reception."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Delivery photos appeared sideways until 7 December because the EXIF orientation was dropped during scaling.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Public tracking links use a random 128-bit token and not the job id.",
+   "why": "A link must not be guessable or reveal anything about the job."
+  },
+  {
+   "kind": "constraint",
+   "text": "The tracking page shows the rider's position only between pickup and delivery of that job.",
+   "why": "Riders must not be traceable outside the trip."
+  },
+  {
+   "kind": "fact",
+   "text": "Depot Nord on Hafenstraße 14 has charging shelves for 24 battery packs, and depot Sued has shelves for 16.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Battery packs that come in cold are left on the bench for 30 minutes before they go on a charger.",
+   "why": "Two chargers reported temperature faults on 24 November when frozen packs were plugged in straight away."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The dispatcher screen at depot Sued froze on 6 August because the mini PC under the desk overheated behind a stack of flyer boxes.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We bought two spare mini PCs in September, one for each depot, preinstalled and labelled.",
+   "why": "Setting up a replacement on the day of a failure had cost most of a morning."
+  },
+  {
+   "kind": "fact",
+   "text": "The router at depot Nord is a FritzBox 7590 with an LTE stick as fallback, installed on 17 July.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Depot Nord was offline for two hours on 2 July because road works cut the fibre on Hafenstraße.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If the internet at a depot fails, the dispatcher reads the open jobs to the riders by phone from the last printed list and notes handovers on the paper pad by the door.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Each dispatcher desk has a Brother HL-L2350DW printer; spare toner is in the cabinet under the coffee machine.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The fuse for the charging shelves at depot Sued carries only 16 A, so the kettle and the heater must not share that circuit.",
+   "why": "It tripped twice in the week of 9 November and stopped the overnight charging."
+  },
+  {
+   "kind": "decision",
+   "text": "An electrician from Elektro Baumgart will lay a second circuit at depot Sued in the week of 28 December.",
+   "why": "The single circuit cannot carry chargers and heating in winter."
+  },
+  {
+   "kind": "fact",
+   "text": "The fleet has 14 long-john bikes, 6 trikes and 3 bikes with rear trailers as of 1 December.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The trikes do not fit through the side door of depot Nord and have to be brought in through the yard gate.",
+   "why": "The door is 90 cm wide and a trike is 104 cm."
+  },
+  {
+   "kind": "decision",
+   "text": "Trikes get studded front tyres from 1 December to 28 February.",
+   "why": "A rider slid on the Lindenbrücke in January 2026 with a full box."
+  },
+  {
+   "kind": "fact",
+   "text": "Radwerk collects bikes from depot Sued on Wednesday afternoons and returns them the following week.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Three bikes lost their rear brakes within a week in October because a batch of cheap organic pads wore out under heavy loads.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 20 October we fit only sintered brake pads to cargo bikes.",
+   "why": "Organic pads lasted barely three weeks on the hill routes."
+  },
+  {
+   "kind": "procedure",
+   "text": "Every Friday the last rider in checks tyre pressure on all parked bikes with the floor pump and initials the sheet on the depot door.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The riders' phones are 18 Fairphone 5 handsets bought in March 2026, plus two spares in the depot Nord safe.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Riders' phones shut down mid-shift in early December because the handlebar mounts let rain into the charging port.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We are replacing the open handlebar mounts with closed Quad Lock cases, 20 of them ordered on 9 December for 840 euros.",
+   "why": "Water in the ports had already ruined two phones."
+  },
+  {
+   "kind": "fact",
+   "text": "The rider phones run on a Telekom business plan with 10 GB each, billed to the office on the 8th of the month.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A lost rider phone is locked from the device management console first, then Dana Okafor is told so that the SIM can be blocked.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Dana Okafor runs the office and holds the admin accounts for phones, email and the domain registrar.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Jonas Weidner dispatches at depot Nord on weekdays from 07:00 and is the person to ask about customer habits in the harbour district.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Petra Lindqvist has led depot Sued since 1 March 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Tomasz Reuter is the managing director and is in the office only Monday to Wednesday.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Mira Haddad joined on 1 September as the second developer and works three days a week.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Lukas Brenner, who built the first version of the dispatch code, left on 30 June and still answers questions by email.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "From 1 October Mira Haddad looks after partner integrations and Sven Adler after pricing and reports.",
+   "why": "Both had been changing the same files without knowing it."
+  },
+  {
+   "kind": "fact",
+   "text": "The team meets on Mondays at 09:15 in the back room of depot Nord for half an hour.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The monthly riders' meeting is on the first Wednesday at 18:30, with soup paid by the company.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "At the riders' meeting on 7 October it was agreed to publish shift plans two weeks ahead instead of one.",
+   "why": "Students could not fit shifts around their lectures."
+  },
+  {
+   "kind": "decision",
+   "text": "At the planning meeting on 16 September the customer web booking form was put off to spring 2027.",
+   "why": "Partner work and the winter season leave no developer time."
+  },
+  {
+   "kind": "fact",
+   "text": "The quarterly review with the two depot leads is set for 12 January, and the figures are prepared in the last week of December.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will not open a third depot before autumn 2027.",
+   "why": "The western districts brought only 9 percent of jobs between July and October."
+  },
+  {
+   "kind": "decision",
+   "text": "The plan for January is to trial a lunchtime standby rider at depot Sued on Mondays and Fridays.",
+   "why": "Most late pickups in November fell between 11:30 and 13:30 on those days."
+  },
+  {
+   "kind": "fact",
+   "text": "Hosting for staging and the tracking page cost 74 euros in November.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Mapstead licence costs 1,188 euros a year and is now paid by invoice to the company.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "All software subscriptions were moved from personal cards to the company card ending 4471 by 30 September.",
+   "why": "A charge on a leaver's card can stop a service without anyone noticing."
+  },
+  {
+   "kind": "fact",
+   "text": "Radwerk charged 2,310 euros for repairs in November, more than half of it for brakes and wheels.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Rent for depot Sued is 1,450 euros a month including heating, and the lease runs to the end of 2028.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The hardware budget for 2027 is 9,000 euros, and anything above that needs Tomasz Reuter's agreement before ordering.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Two more long-john bikes will be leased rather than bought, delivery due in March 2027, agreed on 2 December.",
+   "why": "Leasing includes maintenance and keeps cash free over the slow months."
+  },
+  {
+   "kind": "fact",
+   "text": "The electricity for charging came to about 96 euros at depot Nord in October.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The domain pedalpost.de is registered with Netzhof and renews automatically on 19 May.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a release, copy the depot's SQLite file to a dated folder on the office NAS and check that it opens.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After a release, the person who deployed books one test job from the office and watches it reach a rider phone before leaving the desk.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To roll back, check out the previous release tag on the depot machine and restart the service with systemctl restart pedalpost.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We paused all releases from 14 to 24 December.",
+   "why": "Christmas volume is the highest of the year and nobody has time to chase a regression."
+  },
+  {
+   "kind": "fact",
+   "text": "The depot machines run Debian 12 with Node 22 installed from the NodeSource packages.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The service at depot Sued did not come back after a power cut on 19 August because it had been started by hand and never enabled in systemd.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Depot Nord's disk filled up on 28 September because the service log was never rotated and had grown to 41 GB.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Logrotate on both depot machines keeps 14 daily log files, set up on 29 September.",
+   "why": "An unrotated log had filled a disk and stopped job intake."
+  },
+  {
+   "kind": "constraint",
+   "text": "Depot machines can be reached from outside only through the WireGuard tunnel; no port is open on the depot routers.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A new developer gets a WireGuard key from Sven Adler and an entry in the access list on the office NAS on the first day.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When someone leaves, Dana Okafor removes their email, VPN key and vault access on the last working day.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Team passwords are kept in a Vaultwarden instance on the office NAS.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office NAS is a Synology DS224+ in the locked cupboard at depot Nord.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The nightly copy to the NAS silently stopped on 4 October after the NAS password was changed and the script kept the old one.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "On the first Monday of the month Sven Adler restores one depot database from backup onto a laptop and counts the jobs of the previous day.",
+   "why": "A backup that was never restored proved useless to trust after the October gap."
+  },
+  {
+   "kind": "constraint",
+   "text": "The UPS at depot Nord holds the dispatcher desk and router for only about 12 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The status of the tracking page is checked every five minutes by Uptime Kuma, which mails the developers when it fails twice in a row.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The on-call developer's first step for a dead dispatcher screen is to ask the dispatcher to power-cycle the mini PC and read out the light on the router.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Linden-Apotheke books a fixed afternoon round on weekdays with pickup at 15:00; their contact is Frau Seidel.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If a Linden-Apotheke delivery cannot be handed over, the dispatcher calls the pharmacy at once and the box goes back to them, not to the depot.",
+   "why": "The depot has no fridge for medicines."
+  },
+  {
+   "kind": "fact",
+   "text": "Blumen Arslan sends about three times as many jobs as usual around 14 February and Mother's Day and asks to be warned by January about capacity.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Deliveries to the district court must arrive before 15:30, when its mail desk closes.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Riders entering the university clinic must use the goods entrance on Ebene U1 and show a badge from the gatehouse.",
+   "why": "The main entrance turned our riders away twice in July."
+  },
+  {
+   "kind": "fact",
+   "text": "Kanzlei Voss & Brandt pays by monthly invoice and wants the matter number of each delivery printed on its line.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Buchhandlung Seitenweise asked on 3 December for Saturday deliveries from January; Petra Lindqvist is preparing the offer.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We stopped taking open food containers from the lunch caterer Grünzeug on 1 August.",
+   "why": "Two complaints about spilled soup showed that the boxes cannot keep them upright on cobbles."
+  },
+  {
+   "kind": "fact",
+   "text": "The dental lab Zahnwerk Nord moved on 1 November to Speicherweg 8, second courtyard, ring at the green door.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The pedestrian zone on Marktgasse is closed to our bikes between 11:00 and 18:00 during the Christmas market, 23 November to 23 December.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our largest customer in November was the university clinic with 412 jobs.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "New business customers get a trial month with one named dispatcher as their contact.",
+   "why": "Three customers gave up in spring after explaining the same access details again and again."
+  },
+  {
+   "kind": "procedure",
+   "text": "A damaged parcel is photographed before anyone opens it, and the photos go into the support ticket together with the pickup note.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Complaints arriving by phone are typed into the Zammad ticket system on the same shift, with the job id in the title.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Support mail goes to hilfe@pedalpost.de, which Dana Okafor reads in the mornings and the duty dispatcher after 13:00.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A customer got no answer for five days in August because the support mailbox forwarded to Lukas Brenner's closed account.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The architect's office Plan7 received its plans a day late on 22 September because the rider was given the old address from a saved favourite.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A wedding cake from Konditorei Mertens arrived damaged on 12 September because it went on a long-john without the levelling tray.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Cakes and other tiered goods are carried only on trikes with the levelling tray.",
+   "why": "The Mertens cake damaged in September was refunded and nearly lost us the customer."
+  },
+  {
+   "kind": "fact",
+   "text": "The tracking page showed yesterday's position to a customer on 30 October; the rider's phone had had location permission switched off by a system update.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After a phone system update, the rider checks at shift start that location access for the rider app is still set to always.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Several Textbote messages reached nobody on 5 November because customers had entered landline numbers.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A parcel for a student hall was marked delivered but went missing on 15 October because it was left in an unlabelled parcel room.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Riders no longer leave parcels in shared rooms without a named person accepting them.",
+   "why": "The student hall case could not be reconstructed afterwards."
+  },
+  {
+   "kind": "fact",
+   "text": "Velogate takes our parcels for addresses outside the region and collects them from depot Nord at 16:30 on weekdays.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our technical contact at Velogate is Nadia Ferrand, who answers within a day; urgent outages go to their hotline.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If Velogate has not collected by 17:00, the dispatcher calls their regional desk and moves the parcels into the locked cage overnight.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Velogate rejected every booking on 21 July because our access token had expired and nobody had noted its date.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Velogate takes no parcel longer than 120 cm, so such jobs have to be refused at the counter.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Velogate announced on 26 November that their API will move to a new address in the first quarter of 2027.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We decided on 8 December not to add a second long-distance partner before summer 2027.",
+   "why": "Two integrations would be more than one part-time developer can maintain."
+  },
+  {
+   "kind": "fact",
+   "text": "Radwerk is run by Kemal Aydin, who keeps a loaner long-john that we may borrow when two of ours are in the shop.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Monthly invoices are sent in batches on the second working day, and Dana Okafor compares the sent count with the invoice list afterwards.",
+   "why": "Customers noticed missing invoices before we did in November."
+  },
+  {
+   "kind": "fact",
+   "text": "The bookkeeping is done by the tax office Hartwig, which receives the invoice export in the first week of each month.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Cash from counter bookings is counted at closing by two people and taken to the bank on Fridays.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The city's loading zone permit for Kornmarkt allows stopping for 15 minutes and must be visible on the bike box.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The city granted a new loading zone outside depot Sued on 14 December, with signs expected in January.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Schillerstraße is closed for tram works from 2 November to spring 2027, which adds about 8 minutes to trips toward the clinic.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "In icy weather the duty dispatcher checks the city's gritting map at 06:00 and tells riders which bridges to avoid before the first pickup.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Trikes stay in the depot when a black ice warning is out, and their jobs are offered a later time or cancelled free of charge.",
+   "why": "A trike tipped over on 26 November on a frosted tram crossing."
+  },
+  {
+   "kind": "constraint",
+   "text": "Riders may load a long-john box with at most 80 kg, as stated on the maker's plate.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A new rider does three shifts beside an experienced one before riding alone, the first of them without cargo.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The first aid course for riders took place on 24 October with 11 participants; the next one is planned for April 2027.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The accident book is in the drawer under the first aid box at each depot.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After any fall, the rider phones the dispatcher, the open jobs are handed over, and the helmet is retired if it hit the ground.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Student riders on mini-job contracts have a monthly earnings limit, so Dana Okafor checks their hours in the middle of the month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "We had 27 riders on the books on 1 December, 9 of them students.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Riders get a winter supplement of 1 euro an hour from 1 December to 28 February.",
+   "why": "Too many shifts went unfilled last January."
+  },
+  {
+   "kind": "fact",
+   "text": "The Christmas party is on 8 January at the Gasthaus Zum Anker, because December is too busy.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office is closed on 24 and 31 December from 14:00.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The last person to leave depot Nord switches off the heater, locks the yard gate and sets the alarm with their own code.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The alarm at depot Sued called the security firm on 13 November because a helium balloon from a birthday drifted past the motion sensor.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Keys to both depots are signed out from Dana Okafor, and 12 were in circulation at the last count on 2 November.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The coffee beans come from the roastery Kranich, a regular customer, and are offset against their delivery invoice.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The office moved from shared spreadsheets to Zammad for support cases on 1 September.",
+   "why": "Two people had answered the same complaint with different offers."
+  },
+  {
+   "kind": "fact",
+   "text": "In November 96.2 percent of jobs were delivered inside the promised time, against a target of 95 percent.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The first three weeks of December brought 31 percent more jobs than the same days of November.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "For the week of 14 December we hired two temporary riders through the student job board.",
+   "why": "Regular riders were already at their hour limits."
+  },
+  {
+   "kind": "fact",
+   "text": "A climate grant application for two charging cabinets was sent to the city on 30 November; an answer is expected in February 2027.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Spare battery packs may not be stored in the depot kitchen or the stairwell; the fire inspector required the metal cabinet at the visit on 17 September.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A swollen or dropped battery pack goes into the sand-filled steel bin in the yard and is reported to Petra Lindqvist or Jonas Weidner.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The fire extinguishers at both depots were inspected on 6 October and are due again in October 2028.",
+   "why": ""
+  }
+ ]
+}

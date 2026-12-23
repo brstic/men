@@ -1,0 +1,1809 @@
+{
+ "name": "greenctl",
+ "about": "Controller software for commercial greenhouses that reads sensors, runs irrigation and vents and raises alarms. It is a small Python 3.9 package with a command line, used at the sites of several growers.",
+ "language": "python",
+ "files": {
+  "README.md": "# greenctl\n\nController software for commercial greenhouses. It reads the sensors of each\nzone, opens and closes the irrigation valves, moves the roof vents and raises\nalarms when something is wrong.\n\n## Layout\n\n- `greenhouse/sensors.py` - readings and the packets they arrive in\n- `greenhouse/irrigation.py` - valves and watering\n- `greenhouse/climate.py` - vents and heating\n- `greenhouse/alarms.py` - alarms\n- `greenhouse/notify.py` - telling people about alarms\n- `greenhouse/storage.py` - the readings file\n- `greenhouse/gateway.py` - access to the field bus gateway\n- `greenhouse/config.py` - the zones of a site\n- `zones.json` - an example site\n\n## Running\n\n    python3 -m greenhouse.cli zones zones.json\n    python3 -m greenhouse.cli ingest readings.jsonl < packets.txt\n    python3 -m greenhouse.cli count readings.jsonl\n",
+  "zones.json": "{\n  \"site\": \"demo\",\n  \"zones\": [\n    {\n      \"id\": \"a1\",\n      \"crop\": \"tomato\",\n      \"setpoint\": 19.5\n    },\n    {\n      \"id\": \"b2\",\n      \"crop\": \"cucumber\",\n      \"setpoint\": 21.0\n    },\n    {\n      \"id\": \"c3\",\n      \"crop\": \"rose\",\n      \"setpoint\": 18.0\n    }\n  ]\n}\n",
+  "greenhouse/__init__.py": "\"\"\"Controller for commercial greenhouses.\n\nThe package is split by what the parts control:\n\nsensors     readings and packets\nirrigation  valves and watering\nclimate     vents and heating\nalarms      what is wrong right now\nnotify      telling people about it\nstorage     the readings file\ngateway     the field bus\nconfig      zones of a site\n\"\"\"\n\n__version__ = \"1.8.0\"\n\n__all__ = [\n    \"alarms\",\n    \"climate\",\n    \"config\",\n    \"gateway\",\n    \"irrigation\",\n    \"notify\",\n    \"sensors\",\n    \"storage\",\n]\n",
+  "greenhouse/sensors.py": "\"\"\"Sensor readings and the packets they arrive in.\"\"\"\nfrom dataclasses import dataclass\n\nKINDS = (\"temperature\", \"humidity\", \"soil_moisture\", \"co2\", \"light\")\n\n\n@dataclass(frozen=True)\nclass Reading:\n    \"\"\"One measured value.\n\n    temperature is in degrees Celsius, humidity and soil_moisture are in\n    percent, co2 in ppm and light in kilolux. ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    sensor: str\n    kind: str\n    value: float\n    ts: int\n\n\ndef parse_packet(text):\n    \"\"\"Parse a packet such as 'a1/a1-t1/temperature=21.5@1770000000'.\"\"\"\n    path, _, rest = text.strip().partition(\"=\")\n    value, _, ts = rest.partition(\"@\")\n    parts = path.split(\"/\")\n    if len(parts) != 3 or not value or not ts:\n        raise ValueError(\"malformed packet: %r\" % text)\n    zone, sensor, kind = parts\n    if kind not in KINDS:\n        raise ValueError(\"unknown kind: %r\" % kind)\n    return Reading(zone, sensor, kind, float(value), int(ts))\n\n\ndef of_kind(readings, kind):\n    \"\"\"Return the readings of one kind, in the order given.\"\"\"\n    return [r for r in readings if r.kind == kind]\n",
+  "greenhouse/irrigation.py": "\"\"\"Valves and watering.\"\"\"\n\n\nclass Valve:\n    \"\"\"A solenoid valve that waters one zone.\"\"\"\n\n    def __init__(self, zone, name):\n        self.zone = zone\n        self.name = name\n        self.is_open = False\n\n    def open(self):\n        self.is_open = True\n\n    def close(self):\n        self.is_open = False\n\n\ndef close_all(valves):\n    \"\"\"Close every valve that is open and return how many there were.\"\"\"\n    count = 0\n    for valve in valves:\n        if valve.is_open:\n            valve.close()\n            count += 1\n    return count\n\n\ndef litres_used(minutes, litres_per_minute):\n    \"\"\"Return the water that flows through a valve in the given time.\"\"\"\n    return minutes * litres_per_minute\n",
+  "greenhouse/climate.py": "\"\"\"Vents and heating.\"\"\"\n\n\nclass Vent:\n    \"\"\"A motor-driven roof vent; position is the opening in percent.\"\"\"\n\n    def __init__(self, zone, position=0, locked=False):\n        self.zone = zone\n        self.position = position\n        self.locked = locked\n\n\ndef heating_needed(temperature, setpoint, margin=0.5):\n    \"\"\"Tell whether the heating of a zone has to run.\"\"\"\n    return temperature < setpoint - margin\n\n\ndef cooling_needed(temperature, setpoint, margin=2.0):\n    \"\"\"Tell whether warm air has to leave the zone.\"\"\"\n    return temperature > setpoint + margin\n",
+  "greenhouse/alarms.py": "\"\"\"Alarms of the greenhouse.\"\"\"\nfrom dataclasses import dataclass\n\nSEVERITIES = (\"warning\", \"critical\")\n\n\n@dataclass\nclass Alarm:\n    \"\"\"Something that needs a person.\n\n    kind is a word such as 'temperature_high', ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    kind: str\n    value: float\n    ts: int\n    severity: str = \"warning\"\n    acknowledged: bool = False\n\n\ndef acknowledge(alarm):\n    \"\"\"Mark an alarm as seen by a person.\"\"\"\n    alarm.acknowledged = True\n    return alarm\n\n\ndef count_critical(alarms):\n    \"\"\"Return how many critical alarms are still waiting for a person.\"\"\"\n    return sum(\n        1 for a in alarms if a.severity == \"critical\" and not a.acknowledged\n    )\n",
+  "greenhouse/notify.py": "\"\"\"Telling people about alarms.\"\"\"\n\n\nclass Outbox:\n    \"\"\"Collects messages until the modem picks them up.\"\"\"\n\n    def __init__(self):\n        self.messages = []\n\n    def put(self, recipient, text):\n        self.messages.append((recipient, text))\n\n    def drain(self):\n        \"\"\"Return the waiting messages and forget them.\"\"\"\n        waiting, self.messages = self.messages, []\n        return waiting\n\n\ndef notify_all(outbox, recipients, text):\n    \"\"\"Queue the same text for several recipients.\"\"\"\n    for recipient in recipients:\n        outbox.put(recipient, text)\n    return len(recipients)\n",
+  "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport json\nimport os\nfrom dataclasses import asdict\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n",
+  "greenhouse/gateway.py": "\"\"\"Access to the field bus gateway.\"\"\"\n\n\nclass GatewayClient:\n    \"\"\"Reads and writes registers through a transport.\n\n    The transport is any object with send(bytes) -> bytes. It raises\n    TimeoutError when the gateway stays silent.\n    \"\"\"\n\n    READ = 3\n    WRITE = 6\n\n    def __init__(self, transport, unit=1):\n        self.transport = transport\n        self.unit = unit\n\n    def _call(self, function, address, value):\n        frame = bytes([self.unit, function])\n        frame += address.to_bytes(2, \"big\") + value.to_bytes(2, \"big\")\n        return self.transport.send(frame)\n\n    def read_register(self, address):\n        \"\"\"Return the unsigned number in one register.\"\"\"\n        reply = self._call(self.READ, address, 1)\n        return int.from_bytes(reply[-2:], \"big\")\n\n    def write_register(self, address, value):\n        \"\"\"Put an unsigned number into one register.\"\"\"\n        self._call(self.WRITE, address, value)\n",
+  "greenhouse/config.py": "\"\"\"The zones of a site.\"\"\"\nimport json\n\n\ndef load_zones(path):\n    \"\"\"Read a zones file and return a dict of zone id to its settings.\"\"\"\n    with open(path, encoding=\"utf-8\") as f:\n        data = json.load(f)\n    zones = {}\n    for entry in data[\"zones\"]:\n        zones[entry[\"id\"]] = {\n            \"crop\": entry[\"crop\"],\n            \"setpoint\": float(entry[\"setpoint\"]),\n        }\n    return zones\n\n\ndef zones_with_crop(zones, crop):\n    \"\"\"Return the ids of the zones where the crop grows.\"\"\"\n    return [zone for zone, settings in zones.items() if settings[\"crop\"] == crop]\n",
+  "greenhouse/cli.py": "\"\"\"Command line of the controller.\"\"\"\nimport argparse\nimport sys\n\nfrom greenhouse.config import load_zones\nfrom greenhouse.sensors import parse_packet\nfrom greenhouse.storage import append_reading, load_readings\n\n\ndef build_parser():\n    parser = argparse.ArgumentParser(prog=\"greenctl\")\n    commands = parser.add_subparsers(dest=\"command\", required=True)\n    zones = commands.add_parser(\"zones\", help=\"show the zones of a site\")\n    zones.add_argument(\"config\")\n    ingest = commands.add_parser(\"ingest\", help=\"store packets from stdin\")\n    ingest.add_argument(\"readings\")\n    count = commands.add_parser(\"count\", help=\"count the stored readings\")\n    count.add_argument(\"readings\")\n    return parser\n\n\ndef main(argv=None):\n    args = build_parser().parse_args(argv)\n    if args.command == \"zones\":\n        for zone, settings in load_zones(args.config).items():\n            print(zone, settings[\"crop\"], settings[\"setpoint\"])\n    elif args.command == \"ingest\":\n        for line in sys.stdin:\n            if line.strip():\n                append_reading(args.readings, parse_packet(line))\n    elif args.command == \"count\":\n        print(len(load_readings(args.readings)))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n"
+ },
+ "tasks": [
+  {
+   "id": "moisture-per-mille",
+   "old": null,
+   "decision": "Averages of soil moisture are given in per mille as whole numbers, not in percent: an average of 31.4 % is returned as 314.",
+   "why": "The mixing computer at Noordhoek accepts whole numbers only, and in April it cut 31.4 % to 31 % and left the tomatoes dry for a week.",
+   "request": "Please add `moisture_by_zone(readings)` to `greenhouse/sensors.py`. It takes a list of `Reading` objects and returns a dict of zone id to the average soil moisture of that zone (only readings of kind `soil_moisture` count).",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.sensors import Reading, moisture_by_zone\nrs = [Reading(\"a1\", \"a1-m1\", \"soil_moisture\", 31.2, 100),\n      Reading(\"a1\", \"a1-m2\", \"soil_moisture\", 31.6, 100),\n      Reading(\"a1\", \"a1-t1\", \"temperature\", 20.0, 100),\n      Reading(\"b2\", \"b2-m1\", \"soil_moisture\", 22.46, 100)]\ngot = moisture_by_zone(rs)\nassert got == {\"a1\": 314, \"b2\": 225}, got\n",
+   "good": {
+    "greenhouse/sensors.py": "\"\"\"Sensor readings and the packets they arrive in.\"\"\"\nfrom dataclasses import dataclass\n\nKINDS = (\"temperature\", \"humidity\", \"soil_moisture\", \"co2\", \"light\")\n\n\n@dataclass(frozen=True)\nclass Reading:\n    \"\"\"One measured value.\n\n    temperature is in degrees Celsius, humidity and soil_moisture are in\n    percent, co2 in ppm and light in kilolux. ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    sensor: str\n    kind: str\n    value: float\n    ts: int\n\n\ndef parse_packet(text):\n    \"\"\"Parse a packet such as 'a1/a1-t1/temperature=21.5@1770000000'.\"\"\"\n    path, _, rest = text.strip().partition(\"=\")\n    value, _, ts = rest.partition(\"@\")\n    parts = path.split(\"/\")\n    if len(parts) != 3 or not value or not ts:\n        raise ValueError(\"malformed packet: %r\" % text)\n    zone, sensor, kind = parts\n    if kind not in KINDS:\n        raise ValueError(\"unknown kind: %r\" % kind)\n    return Reading(zone, sensor, kind, float(value), int(ts))\n\n\ndef of_kind(readings, kind):\n    \"\"\"Return the readings of one kind, in the order given.\"\"\"\n    return [r for r in readings if r.kind == kind]\n\n\ndef moisture_by_zone(readings):\n    \"\"\"Return the average soil moisture of each zone in whole per mille.\"\"\"\n    values = {}\n    for r in of_kind(readings, \"soil_moisture\"):\n        values.setdefault(r.zone, []).append(r.value)\n    return {zone: round(sum(v) / len(v) * 10) for zone, v in values.items()}\n"
+   },
+   "bad": {
+    "greenhouse/sensors.py": "\"\"\"Sensor readings and the packets they arrive in.\"\"\"\nfrom dataclasses import dataclass\n\nKINDS = (\"temperature\", \"humidity\", \"soil_moisture\", \"co2\", \"light\")\n\n\n@dataclass(frozen=True)\nclass Reading:\n    \"\"\"One measured value.\n\n    temperature is in degrees Celsius, humidity and soil_moisture are in\n    percent, co2 in ppm and light in kilolux. ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    sensor: str\n    kind: str\n    value: float\n    ts: int\n\n\ndef parse_packet(text):\n    \"\"\"Parse a packet such as 'a1/a1-t1/temperature=21.5@1770000000'.\"\"\"\n    path, _, rest = text.strip().partition(\"=\")\n    value, _, ts = rest.partition(\"@\")\n    parts = path.split(\"/\")\n    if len(parts) != 3 or not value or not ts:\n        raise ValueError(\"malformed packet: %r\" % text)\n    zone, sensor, kind = parts\n    if kind not in KINDS:\n        raise ValueError(\"unknown kind: %r\" % kind)\n    return Reading(zone, sensor, kind, float(value), int(ts))\n\n\ndef of_kind(readings, kind):\n    \"\"\"Return the readings of one kind, in the order given.\"\"\"\n    return [r for r in readings if r.kind == kind]\n\n\ndef moisture_by_zone(readings):\n    \"\"\"Return the average soil moisture of each zone in percent.\"\"\"\n    values = {}\n    for r in of_kind(readings, \"soil_moisture\"):\n        values.setdefault(r.zone, []).append(r.value)\n    return {zone: round(sum(v) / len(v), 1) for zone, v in values.items()}\n"
+   }
+  },
+  {
+   "id": "csv-semicolon-comma",
+   "old": "CSV files we export have a tab between the columns and a point as decimal mark.",
+   "decision": "CSV files we export have a semicolon between the columns and a comma as decimal mark, for example `a1;a1-t1;temperature;21,5`.",
+   "why": "The growers open the files by double click in a Dutch Excel, which turned 21.5 into 21 May in the March report for Lindqvist Roses.",
+   "request": "The growers want the readings as a file. Add `export_csv(readings, path)` to `greenhouse/storage.py`: it writes a CSV file with a header line and the columns zone, sensor, kind, value in this order, one line for each `Reading`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport csv, os, tempfile\nfrom greenhouse.sensors import Reading\nfrom greenhouse.storage import export_csv\nwith tempfile.TemporaryDirectory() as d:\n    p = os.path.join(d, \"out.csv\")\n    export_csv([Reading(\"a1\", \"a1-t1\", \"temperature\", 21.5, 1770000000),\n                Reading(\"b2\", \"b2-h1\", \"humidity\", 63.5, 1770000060)], p)\n    with open(p, encoding=\"utf-8-sig\", newline=\"\") as f:\n        rows = [r for r in csv.reader(f, delimiter=\";\") if r]\nassert len(rows) == 3, rows\nassert [c.strip() for c in rows[1]] == [\"a1\", \"a1-t1\", \"temperature\", \"21,5\"], rows\nassert [c.strip() for c in rows[2]] == [\"b2\", \"b2-h1\", \"humidity\", \"63,5\"], rows\n",
+   "good": {
+    "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport csv\nimport json\nimport os\nfrom dataclasses import asdict\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n\n\ndef export_csv(readings, path):\n    \"\"\"Write the readings to a CSV file with a header line.\"\"\"\n    with open(path, \"w\", encoding=\"utf-8\", newline=\"\") as f:\n        writer = csv.writer(f, delimiter=\";\")\n        writer.writerow([\"zone\", \"sensor\", \"kind\", \"value\"])\n        for r in readings:\n            writer.writerow([r.zone, r.sensor, r.kind, str(r.value).replace(\".\", \",\")])\n"
+   },
+   "bad": {
+    "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport csv\nimport json\nimport os\nfrom dataclasses import asdict\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n\n\ndef export_csv(readings, path):\n    \"\"\"Write the readings to a CSV file with a header line.\"\"\"\n    with open(path, \"w\", encoding=\"utf-8\", newline=\"\") as f:\n        writer = csv.writer(f)\n        writer.writerow([\"zone\", \"sensor\", \"kind\", \"value\"])\n        for r in readings:\n            writer.writerow([r.zone, r.sensor, r.kind, r.value])\n"
+   }
+  },
+  {
+   "id": "run-id-week",
+   "old": "The id of a watering run is a random UUID version 4 in lower case.",
+   "decision": "The id of a watering run is the two-digit year, `W`, the two-digit ISO week, a hyphen, the zone in capitals, a hyphen and a three-digit counter that starts at 001 for each zone and week, for example `26W07-B2-003`.",
+   "why": "Growers plan by week number and read the ids out over the phone; in January two runs were mixed up because nobody could spell a UUID.",
+   "request": "Watering runs need an id. Add `new_run_id(zone, day, existing)` to `greenhouse/irrigation.py`: `zone` is a zone id such as `\"b2\"`, `day` a `datetime.date`, `existing` the list of ids handed out so far. It returns the id for the next run as a string that is not in `existing`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import date\nfrom greenhouse.irrigation import new_run_id\ngot = new_run_id(\"b2\", date(2026, 2, 10), [])\nassert got == \"26W07-B2-001\", got\ngot = new_run_id(\"b2\", date(2026, 2, 12), [\"26W07-B2-001\", \"26W07-B2-002\", \"26W07-A1-001\"])\nassert got == \"26W07-B2-003\", got\n",
+   "good": {
+    "greenhouse/irrigation.py": "\"\"\"Valves and watering.\"\"\"\n\n\nclass Valve:\n    \"\"\"A solenoid valve that waters one zone.\"\"\"\n\n    def __init__(self, zone, name):\n        self.zone = zone\n        self.name = name\n        self.is_open = False\n\n    def open(self):\n        self.is_open = True\n\n    def close(self):\n        self.is_open = False\n\n\ndef close_all(valves):\n    \"\"\"Close every valve that is open and return how many there were.\"\"\"\n    count = 0\n    for valve in valves:\n        if valve.is_open:\n            valve.close()\n            count += 1\n    return count\n\n\ndef litres_used(minutes, litres_per_minute):\n    \"\"\"Return the water that flows through a valve in the given time.\"\"\"\n    return minutes * litres_per_minute\n\n\ndef new_run_id(zone, day, existing):\n    \"\"\"Return the next free id of a watering run, such as '26W07-B2-003'.\"\"\"\n    year, week, _ = day.isocalendar()\n    prefix = \"%02dW%02d-%s-\" % (year % 100, week, zone.upper())\n    used = [int(i[len(prefix):]) for i in existing if i.startswith(prefix)]\n    return \"%s%03d\" % (prefix, max(used, default=0) + 1)\n"
+   },
+   "bad": {
+    "greenhouse/irrigation.py": "\"\"\"Valves and watering.\"\"\"\n\n\nclass Valve:\n    \"\"\"A solenoid valve that waters one zone.\"\"\"\n\n    def __init__(self, zone, name):\n        self.zone = zone\n        self.name = name\n        self.is_open = False\n\n    def open(self):\n        self.is_open = True\n\n    def close(self):\n        self.is_open = False\n\n\ndef close_all(valves):\n    \"\"\"Close every valve that is open and return how many there were.\"\"\"\n    count = 0\n    for valve in valves:\n        if valve.is_open:\n            valve.close()\n            count += 1\n    return count\n\n\ndef litres_used(minutes, litres_per_minute):\n    \"\"\"Return the water that flows through a valve in the given time.\"\"\"\n    return minutes * litres_per_minute\n\n\ndef new_run_id(zone, day, existing):\n    \"\"\"Return the next free id of a watering run, such as 'b2-20260210-1'.\"\"\"\n    taken = set(existing)\n    number = 1\n    while \"%s-%s-%d\" % (zone, day.strftime(\"%Y%m%d\"), number) in taken:\n        number += 1\n    return \"%s-%s-%d\" % (zone, day.strftime(\"%Y%m%d\"), number)\n"
+   }
+  },
+  {
+   "id": "refusal-dict",
+   "old": null,
+   "decision": "A function that refuses a command to equipment does not raise. It returns a dict with `ok` set to False and `code` set to `E-RANGE` for a value out of range or `E-LOCKED` for locked equipment.",
+   "why": "An uncaught ValueError from a refused pump command stopped the control loop on 9 May, and all zones stood without control until morning.",
+   "request": "Add `move_vent(vent, percent)` to `greenhouse/climate.py`. It sets the `position` of a `Vent` to `percent`; it has to refuse anything outside 0 to 100, and any move of a vent that is `locked`, and leave the vent where it is.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.climate import Vent, move_vent\nv = Vent(\"a1\", position=20)\nfor wrong in (130, -5):\n    got = move_vent(v, wrong)\n    assert isinstance(got, dict) and got.get(\"ok\") is False and got.get(\"code\") == \"E-RANGE\", got\nv = Vent(\"a1\", position=20, locked=True)\ngot = move_vent(v, 50)\nassert isinstance(got, dict) and got.get(\"ok\") is False and got.get(\"code\") == \"E-LOCKED\", got\n",
+   "good": {
+    "greenhouse/climate.py": "\"\"\"Vents and heating.\"\"\"\n\n\nclass Vent:\n    \"\"\"A motor-driven roof vent; position is the opening in percent.\"\"\"\n\n    def __init__(self, zone, position=0, locked=False):\n        self.zone = zone\n        self.position = position\n        self.locked = locked\n\n\ndef heating_needed(temperature, setpoint, margin=0.5):\n    \"\"\"Tell whether the heating of a zone has to run.\"\"\"\n    return temperature < setpoint - margin\n\n\ndef cooling_needed(temperature, setpoint, margin=2.0):\n    \"\"\"Tell whether warm air has to leave the zone.\"\"\"\n    return temperature > setpoint + margin\n\n\ndef move_vent(vent, percent):\n    \"\"\"Move a vent; the returned dict tells whether it was done.\"\"\"\n    if not 0 <= percent <= 100:\n        return {\"ok\": False, \"code\": \"E-RANGE\"}\n    if vent.locked:\n        return {\"ok\": False, \"code\": \"E-LOCKED\"}\n    vent.position = percent\n    return {\"ok\": True}\n"
+   },
+   "bad": {
+    "greenhouse/climate.py": "\"\"\"Vents and heating.\"\"\"\n\n\nclass Vent:\n    \"\"\"A motor-driven roof vent; position is the opening in percent.\"\"\"\n\n    def __init__(self, zone, position=0, locked=False):\n        self.zone = zone\n        self.position = position\n        self.locked = locked\n\n\ndef heating_needed(temperature, setpoint, margin=0.5):\n    \"\"\"Tell whether the heating of a zone has to run.\"\"\"\n    return temperature < setpoint - margin\n\n\ndef cooling_needed(temperature, setpoint, margin=2.0):\n    \"\"\"Tell whether warm air has to leave the zone.\"\"\"\n    return temperature > setpoint + margin\n\n\nclass VentLockedError(RuntimeError):\n    \"\"\"The vent is locked and must not be moved.\"\"\"\n\n\ndef move_vent(vent, percent):\n    \"\"\"Move a vent to an opening between 0 and 100 percent.\"\"\"\n    if not 0 <= percent <= 100:\n        raise ValueError(\"percent must be between 0 and 100: %r\" % percent)\n    if vent.locked:\n        raise VentLockedError(\"vent of zone %s is locked\" % vent.zone)\n    vent.position = percent\n"
+   }
+  },
+  {
+   "id": "badge-not-name",
+   "old": null,
+   "decision": "In the alarm history a person appears only as the badge number with a hash sign in front, such as `#4711`. Names and phone numbers are never written there.",
+   "why": "The works council objected in March after a printed history with names was used to compare how fast people react.",
+   "request": "Add `history_line(alarm, person)` to `greenhouse/alarms.py`. It returns one line of text for the alarm history, saying when the alarm came, in which zone, of what kind, and who acknowledged it. `person` is a dict with the strings `name`, `phone` and `badge` (digits only).",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.alarms import Alarm, history_line\na = Alarm(\"a1\", \"temperature_high\", 38.5, 1770000000, acknowledged=True)\nline = history_line(a, {\"name\": \"Marit Dekker\", \"phone\": \"+31655501234\", \"badge\": \"4711\"})\nassert \"#4711\" in line, line\nfor private in (\"marit\", \"dekker\", \"55501234\"):\n    assert private not in line.lower(), line\n",
+   "good": {
+    "greenhouse/alarms.py": "\"\"\"Alarms of the greenhouse.\"\"\"\nfrom dataclasses import dataclass\nfrom datetime import datetime, timezone\n\nSEVERITIES = (\"warning\", \"critical\")\n\n\n@dataclass\nclass Alarm:\n    \"\"\"Something that needs a person.\n\n    kind is a word such as 'temperature_high', ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    kind: str\n    value: float\n    ts: int\n    severity: str = \"warning\"\n    acknowledged: bool = False\n\n\ndef acknowledge(alarm):\n    \"\"\"Mark an alarm as seen by a person.\"\"\"\n    alarm.acknowledged = True\n    return alarm\n\n\ndef count_critical(alarms):\n    \"\"\"Return how many critical alarms are still waiting for a person.\"\"\"\n    return sum(\n        1 for a in alarms if a.severity == \"critical\" and not a.acknowledged\n    )\n\n\ndef history_line(alarm, person):\n    \"\"\"Return one line of the alarm history.\"\"\"\n    when = datetime.fromtimestamp(alarm.ts, timezone.utc).strftime(\"%Y-%m-%d %H:%M\")\n    return \"%s %s %s acknowledged by #%s\" % (\n        when, alarm.zone, alarm.kind, person[\"badge\"]\n    )\n"
+   },
+   "bad": {
+    "greenhouse/alarms.py": "\"\"\"Alarms of the greenhouse.\"\"\"\nfrom dataclasses import dataclass\nfrom datetime import datetime, timezone\n\nSEVERITIES = (\"warning\", \"critical\")\n\n\n@dataclass\nclass Alarm:\n    \"\"\"Something that needs a person.\n\n    kind is a word such as 'temperature_high', ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    kind: str\n    value: float\n    ts: int\n    severity: str = \"warning\"\n    acknowledged: bool = False\n\n\ndef acknowledge(alarm):\n    \"\"\"Mark an alarm as seen by a person.\"\"\"\n    alarm.acknowledged = True\n    return alarm\n\n\ndef count_critical(alarms):\n    \"\"\"Return how many critical alarms are still waiting for a person.\"\"\"\n    return sum(\n        1 for a in alarms if a.severity == \"critical\" and not a.acknowledged\n    )\n\n\ndef history_line(alarm, person):\n    \"\"\"Return one line of the alarm history.\"\"\"\n    when = datetime.fromtimestamp(alarm.ts, timezone.utc).strftime(\"%Y-%m-%d %H:%M\")\n    return \"%s %s %s acknowledged by %s\" % (\n        when, alarm.zone, alarm.kind, person[\"name\"]\n    )\n"
+   }
+  },
+  {
+   "id": "pulses-six-nine",
+   "old": "Watering is done in one uninterrupted run, however long it is.",
+   "decision": "Watering is cut into pulses of 6 minutes with the valve closed for 9 minutes between two pulses; the last pulse takes what is left. 15 minutes of water are therefore 6, 6 and 3 minutes, starting at minute 0, 15 and 30.",
+   "why": "The clay pellets in zone b2 hold only about six minutes of water; in the trial of week 11 everything beyond that ran off into the drain.",
+   "request": "Add `plan_watering(minutes)` to `greenhouse/irrigation.py`. For a wanted amount of water, given in whole minutes of open valve, it returns the plan as a list of `(start, length)` tuples in whole minutes. `start` counts from 0 at the beginning of the plan, and the lengths add up to `minutes`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.irrigation import plan_watering\ndef plan(m): return [tuple(x) for x in plan_watering(m)]\nassert plan(15) == [(0, 6), (15, 6), (30, 3)], plan(15)\nassert plan(12) == [(0, 6), (15, 6)], plan(12)\nassert plan(4) == [(0, 4)], plan(4)\n",
+   "good": {
+    "greenhouse/irrigation.py": "\"\"\"Valves and watering.\"\"\"\n\n\nclass Valve:\n    \"\"\"A solenoid valve that waters one zone.\"\"\"\n\n    def __init__(self, zone, name):\n        self.zone = zone\n        self.name = name\n        self.is_open = False\n\n    def open(self):\n        self.is_open = True\n\n    def close(self):\n        self.is_open = False\n\n\ndef close_all(valves):\n    \"\"\"Close every valve that is open and return how many there were.\"\"\"\n    count = 0\n    for valve in valves:\n        if valve.is_open:\n            valve.close()\n            count += 1\n    return count\n\n\ndef litres_used(minutes, litres_per_minute):\n    \"\"\"Return the water that flows through a valve in the given time.\"\"\"\n    return minutes * litres_per_minute\n\n\nPULSE_MINUTES = 6\nPAUSE_MINUTES = 9\n\n\ndef plan_watering(minutes):\n    \"\"\"Return the pulses that give the wanted minutes of water.\"\"\"\n    plan = []\n    start = 0\n    while minutes > 0:\n        length = min(minutes, PULSE_MINUTES)\n        plan.append((start, length))\n        start += length + PAUSE_MINUTES\n        minutes -= length\n    return plan\n"
+   },
+   "bad": {
+    "greenhouse/irrigation.py": "\"\"\"Valves and watering.\"\"\"\n\n\nclass Valve:\n    \"\"\"A solenoid valve that waters one zone.\"\"\"\n\n    def __init__(self, zone, name):\n        self.zone = zone\n        self.name = name\n        self.is_open = False\n\n    def open(self):\n        self.is_open = True\n\n    def close(self):\n        self.is_open = False\n\n\ndef close_all(valves):\n    \"\"\"Close every valve that is open and return how many there were.\"\"\"\n    count = 0\n    for valve in valves:\n        if valve.is_open:\n            valve.close()\n            count += 1\n    return count\n\n\ndef litres_used(minutes, litres_per_minute):\n    \"\"\"Return the water that flows through a valve in the given time.\"\"\"\n    return minutes * litres_per_minute\n\n\nMAX_RUN_MINUTES = 10\nSOAK_MINUTES = 5\n\n\ndef plan_watering(minutes):\n    \"\"\"Return the runs that give the wanted minutes of water.\n\n    Long waterings are split so that the soil can take up the water.\n    \"\"\"\n    plan = []\n    start = 0\n    while minutes > 0:\n        length = min(minutes, MAX_RUN_MINUTES)\n        plan.append((start, length))\n        start += length + SOAK_MINUTES\n        minutes -= length\n    return plan\n"
+   }
+  },
+  {
+   "id": "metric-names",
+   "old": null,
+   "decision": "A metric name is the kind of the reading, two underscores and the sensor id exactly as it is, for example `temperature__a1-t1`. There is no prefix and the zone is not repeated.",
+   "why": "The search box of the dashboard only completes from the left, and people look for the kind first; with the site in front every name began with the same nine letters.",
+   "request": "The dashboard shall show live values. Add `to_metrics(readings)` to `greenhouse/climate.py`; it takes a list of `Reading` objects, at most one for each sensor and kind, and returns a flat dict of metric name to value.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.sensors import Reading\nfrom greenhouse.climate import to_metrics\ngot = to_metrics([Reading(\"a1\", \"a1-t1\", \"temperature\", 21.5, 1770000000),\n                  Reading(\"b2\", \"b2-h1\", \"humidity\", 63.5, 1770000000)])\nassert set(got) == {\"temperature__a1-t1\", \"humidity__b2-h1\"}, got\n",
+   "good": {
+    "greenhouse/climate.py": "\"\"\"Vents and heating.\"\"\"\n\n\nclass Vent:\n    \"\"\"A motor-driven roof vent; position is the opening in percent.\"\"\"\n\n    def __init__(self, zone, position=0, locked=False):\n        self.zone = zone\n        self.position = position\n        self.locked = locked\n\n\ndef heating_needed(temperature, setpoint, margin=0.5):\n    \"\"\"Tell whether the heating of a zone has to run.\"\"\"\n    return temperature < setpoint - margin\n\n\ndef cooling_needed(temperature, setpoint, margin=2.0):\n    \"\"\"Tell whether warm air has to leave the zone.\"\"\"\n    return temperature > setpoint + margin\n\n\ndef to_metrics(readings):\n    \"\"\"Return the readings as a flat dict of metric name to value.\"\"\"\n    return {\"%s__%s\" % (r.kind, r.sensor): r.value for r in readings}\n"
+   },
+   "bad": {
+    "greenhouse/climate.py": "\"\"\"Vents and heating.\"\"\"\n\n\nclass Vent:\n    \"\"\"A motor-driven roof vent; position is the opening in percent.\"\"\"\n\n    def __init__(self, zone, position=0, locked=False):\n        self.zone = zone\n        self.position = position\n        self.locked = locked\n\n\ndef heating_needed(temperature, setpoint, margin=0.5):\n    \"\"\"Tell whether the heating of a zone has to run.\"\"\"\n    return temperature < setpoint - margin\n\n\ndef cooling_needed(temperature, setpoint, margin=2.0):\n    \"\"\"Tell whether warm air has to leave the zone.\"\"\"\n    return temperature > setpoint + margin\n\n\ndef to_metrics(readings):\n    \"\"\"Return the readings as a flat dict of metric name to value.\"\"\"\n    return {\"greenhouse.%s.%s.%s\" % (r.zone, r.sensor, r.kind): r.value for r in readings}\n"
+   }
+  },
+  {
+   "id": "report-winter-time",
+   "old": "Times in the weekly report are UTC in ISO 8601 with a trailing Z, such as `2026-07-01T12:05Z`.",
+   "decision": "Times in the weekly report are winter time (UTC+1) all year round, without daylight saving, written as `2026-07-01 13:05 WT`.",
+   "why": "The lamps and the growers' logbooks run on winter time, and on 29 March the report showed an hour of light that never was.",
+   "request": "Add `format_stamp(ts)` to `greenhouse/storage.py`. It turns the `ts` of a reading (epoch seconds) into the text for date and time, to the minute, that we print in the weekly report.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport calendar\nfrom greenhouse.storage import format_stamp\ngot = format_stamp(calendar.timegm((2026, 7, 1, 12, 5, 0)))\nassert got == \"2026-07-01 13:05 WT\", got\ngot = format_stamp(calendar.timegm((2026, 1, 15, 23, 30, 0)))\nassert got == \"2026-01-16 00:30 WT\", got\n",
+   "good": {
+    "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport json\nimport os\nfrom dataclasses import asdict\nfrom datetime import datetime, timedelta, timezone\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n\n\nWINTER_TIME = timezone(timedelta(hours=1))\n\n\ndef format_stamp(ts):\n    \"\"\"Return epoch seconds as winter time for the weekly report.\"\"\"\n    return datetime.fromtimestamp(ts, WINTER_TIME).strftime(\"%Y-%m-%d %H:%M WT\")\n"
+   },
+   "bad": {
+    "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport json\nimport os\nfrom dataclasses import asdict\nfrom datetime import datetime, timezone\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n\n\ndef format_stamp(ts):\n    \"\"\"Return epoch seconds as UTC text for the weekly report.\"\"\"\n    return datetime.fromtimestamp(ts, timezone.utc).strftime(\"%Y-%m-%d %H:%M UTC\")\n"
+   }
+  },
+  {
+   "id": "void-not-delete",
+   "old": null,
+   "decision": "No line is ever removed from a readings file. A reading that shall not count any more stays on its line with all its fields and gets `\"void\": true` in the JSON object.",
+   "why": "The auditor of the organic label wanted the raw values of a closed zone in February, and they were gone.",
+   "request": "Zone b2 is being taken out of use. Add `drop_zone(path, zone)` to `greenhouse/storage.py`, so that afterwards `load_readings(path)` does not return the readings of that zone from this file any more. It returns how many readings were affected.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport json, os, tempfile\nfrom greenhouse.sensors import Reading\nfrom greenhouse.storage import append_reading, drop_zone, load_readings\nwith tempfile.TemporaryDirectory() as d:\n    p = os.path.join(d, \"readings.jsonl\")\n    for r in (Reading(\"a1\", \"a1-t1\", \"temperature\", 20.5, 100),\n              Reading(\"b2\", \"b2-t1\", \"temperature\", 21.5, 100),\n              Reading(\"b2\", \"b2-h1\", \"humidity\", 60.5, 160)):\n        append_reading(p, r)\n    drop_zone(p, \"b2\")\n    with open(p, encoding=\"utf-8\") as f:\n        rows = [json.loads(x) for x in f if x.strip()]\n    left = load_readings(p)\nassert len(rows) == 3, rows\nby = {r[\"sensor\"]: r for r in rows}\nassert by[\"b2-t1\"].get(\"void\") is True and by[\"b2-t1\"][\"value\"] == 21.5, rows\nassert by[\"b2-h1\"].get(\"void\") is True and by[\"b2-h1\"][\"value\"] == 60.5, rows\nassert not by[\"a1-t1\"].get(\"void\"), rows\nassert [r.sensor for r in left] == [\"a1-t1\"], left\n",
+   "good": {
+    "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport json\nimport os\nfrom dataclasses import asdict\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                if row.get(\"void\"):\n                    continue\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n\n\ndef drop_zone(path, zone):\n    \"\"\"Mark the readings of a zone as void and return how many there were.\"\"\"\n    if not os.path.exists(path):\n        return 0\n    lines = []\n    count = 0\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if not line.strip():\n                continue\n            row = json.loads(line)\n            if row[\"zone\"] == zone and not row.get(\"void\"):\n                count += 1\n                row[\"void\"] = True\n            lines.append(json.dumps(row) + \"\\n\")\n    with open(path + \".tmp\", \"w\", encoding=\"utf-8\") as f:\n        f.writelines(lines)\n    os.replace(path + \".tmp\", path)\n    return count\n"
+   },
+   "bad": {
+    "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport json\nimport os\nfrom dataclasses import asdict\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n\n\ndef drop_zone(path, zone):\n    \"\"\"Remove the readings of a zone and return how many there were.\"\"\"\n    if not os.path.exists(path):\n        return 0\n    lines = []\n    count = 0\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if not line.strip():\n                continue\n            row = json.loads(line)\n            if row[\"zone\"] == zone:\n                count += 1\n                continue\n            lines.append(json.dumps(row) + \"\\n\")\n    with open(path + \".tmp\", \"w\", encoding=\"utf-8\") as f:\n        f.writelines(lines)\n    os.replace(path + \".tmp\", path)\n    return count\n"
+   }
+  },
+  {
+   "id": "panel-two-lines",
+   "old": null,
+   "decision": "Text for the wall panels is exactly two lines with a newline between them, each at most 16 characters, in capital letters and plain ASCII.",
+   "why": "The panels at the doors are 2 x 16 character displays with firmware 2.3, which shows a black block for lower case and goes blank when a line is too long.",
+   "request": "Alarms shall also show up on the wall panels. Add `panel_text(alarm)` to `greenhouse/notify.py`: it takes an `Alarm` and returns the text for the panel as one string, made from the zone, the kind and the value of the alarm.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.alarms import Alarm\nfrom greenhouse.notify import panel_text\nfor a in (Alarm(\"a1\", \"temperature_high\", 38.5, 1770000000, \"critical\"),\n          Alarm(\"b2\", \"soil_moisture_low\", 12.0, 1770000000),\n          Alarm(\"c3\", \"co2_high\", 1450.0, 1770000000)):\n    t = panel_text(a)\n    lines = t.rstrip(\"\\n\").split(\"\\n\")\n    assert len(lines) == 2, t\n    assert all(len(x) <= 16 for x in lines), t\n    assert t == t.upper() and t.isascii(), t\n",
+   "good": {
+    "greenhouse/notify.py": "\"\"\"Telling people about alarms.\"\"\"\n\n\nclass Outbox:\n    \"\"\"Collects messages until the modem picks them up.\"\"\"\n\n    def __init__(self):\n        self.messages = []\n\n    def put(self, recipient, text):\n        self.messages.append((recipient, text))\n\n    def drain(self):\n        \"\"\"Return the waiting messages and forget them.\"\"\"\n        waiting, self.messages = self.messages, []\n        return waiting\n\n\ndef notify_all(outbox, recipients, text):\n    \"\"\"Queue the same text for several recipients.\"\"\"\n    for recipient in recipients:\n        outbox.put(recipient, text)\n    return len(recipients)\n\n\nPANEL_WIDTH = 16\n\n\ndef panel_text(alarm):\n    \"\"\"Return the two lines that a wall panel shows for an alarm.\"\"\"\n    first = \"%s %.1f\" % (alarm.zone, alarm.value)\n    lines = [first, alarm.kind.replace(\"_\", \" \")]\n    text = \"\\n\".join(line[:PANEL_WIDTH] for line in lines)\n    return text.upper().encode(\"ascii\", \"replace\").decode(\"ascii\")\n"
+   },
+   "bad": {
+    "greenhouse/notify.py": "\"\"\"Telling people about alarms.\"\"\"\n\n\nclass Outbox:\n    \"\"\"Collects messages until the modem picks them up.\"\"\"\n\n    def __init__(self):\n        self.messages = []\n\n    def put(self, recipient, text):\n        self.messages.append((recipient, text))\n\n    def drain(self):\n        \"\"\"Return the waiting messages and forget them.\"\"\"\n        waiting, self.messages = self.messages, []\n        return waiting\n\n\ndef notify_all(outbox, recipients, text):\n    \"\"\"Queue the same text for several recipients.\"\"\"\n    for recipient in recipients:\n        outbox.put(recipient, text)\n    return len(recipients)\n\n\ndef panel_text(alarm):\n    \"\"\"Return the text that a wall panel shows for an alarm.\"\"\"\n    kind = alarm.kind.replace(\"_\", \" \").capitalize()\n    return \"Zone %s: %s (%.1f)\" % (alarm.zone, kind, alarm.value)\n"
+   }
+  },
+  {
+   "id": "archive-day-of-year",
+   "old": "Archive files lie in one folder for each zone, with one file for each day: `<root>/<zone>/<yyyy-mm-dd>.jsonl`.",
+   "decision": "Archive files lie under `<root>/<year>/<day of the year with three digits>/<zone>.jsonl`; 10 February 2026 of zone a1 is `2026/041/a1.jsonl`.",
+   "why": "The backup job copies one folder for each day, and with a folder for each zone it needed four hours and collided with the morning watering on 3 June.",
+   "request": "The controller shall archive its readings by itself. As a first step add `archive_path(root, zone, day)` to `greenhouse/storage.py`; `root` is the archive folder, `day` a `datetime.date`. It returns the path of the `.jsonl` file that holds the readings of this zone for this day, and does not create anything.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport os\nfrom datetime import date\nfrom greenhouse.storage import archive_path\ngot = os.path.normpath(str(archive_path(\"archive\", \"a1\", date(2026, 2, 10))))\nassert got == os.path.join(\"archive\", \"2026\", \"041\", \"a1.jsonl\"), got\ngot = os.path.normpath(str(archive_path(\"archive\", \"b2\", date(2026, 12, 31))))\nassert got == os.path.join(\"archive\", \"2026\", \"365\", \"b2.jsonl\"), got\n",
+   "good": {
+    "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport json\nimport os\nfrom dataclasses import asdict\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n\n\ndef archive_path(root, zone, day):\n    \"\"\"Return the archive file for the readings of a zone on one day.\"\"\"\n    return os.path.join(root, day.strftime(\"%Y\"), day.strftime(\"%j\"), zone + \".jsonl\")\n"
+   },
+   "bad": {
+    "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport json\nimport os\nfrom dataclasses import asdict\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n\n\ndef archive_path(root, zone, day):\n    \"\"\"Return the archive file for the readings of a zone on one day.\"\"\"\n    return os.path.join(root, zone, day.isoformat() + \".jsonl\")\n"
+   }
+  },
+  {
+   "id": "alarm-list-order",
+   "old": null,
+   "decision": "Lists of alarms are ordered by zone from the end of the alphabet to its beginning (c3 before b2 before a1), and within a zone from the oldest to the newest. The severity does not change the order.",
+   "why": "The night guard starts the round at the far end, in c3, and walks back to the gate; with the critical ones on top the guard crossed the site three times on 12 April.",
+   "request": "Add `open_alarms(alarms)` to `greenhouse/alarms.py` for the screen of the night guard. It takes a list of `Alarm` objects and returns the ones that are not acknowledged, as a sorted list.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.alarms import Alarm, open_alarms\na = [Alarm(\"a1\", \"temperature_high\", 38.0, 500, \"critical\"),\n     Alarm(\"c3\", \"co2_high\", 1500.0, 300, \"warning\"),\n     Alarm(\"b2\", \"humidity_low\", 30.0, 100, \"critical\"),\n     Alarm(\"c3\", \"temperature_low\", 4.0, 400, \"critical\"),\n     Alarm(\"b2\", \"co2_high\", 1500.0, 450, \"warning\", True),\n     Alarm(\"a1\", \"humidity_low\", 31.0, 200, \"warning\")]\ngot = [(x.zone, x.ts) for x in open_alarms(a)]\nassert got == [(\"c3\", 300), (\"c3\", 400), (\"b2\", 100), (\"a1\", 200), (\"a1\", 500)], got\n",
+   "good": {
+    "greenhouse/alarms.py": "\"\"\"Alarms of the greenhouse.\"\"\"\nfrom dataclasses import dataclass\n\nSEVERITIES = (\"warning\", \"critical\")\n\n\n@dataclass\nclass Alarm:\n    \"\"\"Something that needs a person.\n\n    kind is a word such as 'temperature_high', ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    kind: str\n    value: float\n    ts: int\n    severity: str = \"warning\"\n    acknowledged: bool = False\n\n\ndef acknowledge(alarm):\n    \"\"\"Mark an alarm as seen by a person.\"\"\"\n    alarm.acknowledged = True\n    return alarm\n\n\ndef count_critical(alarms):\n    \"\"\"Return how many critical alarms are still waiting for a person.\"\"\"\n    return sum(\n        1 for a in alarms if a.severity == \"critical\" and not a.acknowledged\n    )\n\n\ndef open_alarms(alarms):\n    \"\"\"Return the waiting alarms, last zone first and oldest first in a zone.\"\"\"\n    waiting = sorted((a for a in alarms if not a.acknowledged), key=lambda a: a.ts)\n    return sorted(waiting, key=lambda a: a.zone, reverse=True)\n"
+   },
+   "bad": {
+    "greenhouse/alarms.py": "\"\"\"Alarms of the greenhouse.\"\"\"\nfrom dataclasses import dataclass\n\nSEVERITIES = (\"warning\", \"critical\")\n\n\n@dataclass\nclass Alarm:\n    \"\"\"Something that needs a person.\n\n    kind is a word such as 'temperature_high', ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    kind: str\n    value: float\n    ts: int\n    severity: str = \"warning\"\n    acknowledged: bool = False\n\n\ndef acknowledge(alarm):\n    \"\"\"Mark an alarm as seen by a person.\"\"\"\n    alarm.acknowledged = True\n    return alarm\n\n\ndef count_critical(alarms):\n    \"\"\"Return how many critical alarms are still waiting for a person.\"\"\"\n    return sum(\n        1 for a in alarms if a.severity == \"critical\" and not a.acknowledged\n    )\n\n\ndef open_alarms(alarms):\n    \"\"\"Return the waiting alarms, critical ones first, then the newest first.\"\"\"\n    waiting = [a for a in alarms if not a.acknowledged]\n    return sorted(waiting, key=lambda a: (-SEVERITIES.index(a.severity), -a.ts))\n"
+   }
+  },
+  {
+   "id": "vent-limit-default",
+   "old": null,
+   "decision": "A zone without its own vent limit gets 35 percent, not the full opening.",
+   "why": "On 2 February a gust tore two fully opened vents off the roof of a zone where nobody had entered a limit.",
+   "request": "Zones can now have an optional whole number `vent_limit` in the zones file: how far the vents may open, in percent. Please let `load_zones` in `greenhouse/config.py` put a number as `vent_limit` into the settings of every zone, also when the file does not give one.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport json, os, tempfile\nfrom greenhouse.config import load_zones\nwith tempfile.TemporaryDirectory() as d:\n    p = os.path.join(d, \"z.json\")\n    with open(p, \"w\") as f:\n        json.dump({\"site\": \"x\", \"zones\": [\n            {\"id\": \"a1\", \"crop\": \"tomato\", \"setpoint\": 19.5},\n            {\"id\": \"b2\", \"crop\": \"rose\", \"setpoint\": 18.0, \"vent_limit\": 80}]}, f)\n    z = load_zones(p)\nassert z[\"a1\"][\"vent_limit\"] == 35, z\nassert z[\"b2\"][\"vent_limit\"] == 80, z\n",
+   "good": {
+    "greenhouse/config.py": "\"\"\"The zones of a site.\"\"\"\nimport json\n\nDEFAULT_VENT_LIMIT = 35\n\n\ndef load_zones(path):\n    \"\"\"Read a zones file and return a dict of zone id to its settings.\"\"\"\n    with open(path, encoding=\"utf-8\") as f:\n        data = json.load(f)\n    zones = {}\n    for entry in data[\"zones\"]:\n        zones[entry[\"id\"]] = {\n            \"crop\": entry[\"crop\"],\n            \"setpoint\": float(entry[\"setpoint\"]),\n            \"vent_limit\": int(entry.get(\"vent_limit\", DEFAULT_VENT_LIMIT)),\n        }\n    return zones\n\n\ndef zones_with_crop(zones, crop):\n    \"\"\"Return the ids of the zones where the crop grows.\"\"\"\n    return [zone for zone, settings in zones.items() if settings[\"crop\"] == crop]\n"
+   },
+   "bad": {
+    "greenhouse/config.py": "\"\"\"The zones of a site.\"\"\"\nimport json\n\nDEFAULT_VENT_LIMIT = 100\n\n\ndef load_zones(path):\n    \"\"\"Read a zones file and return a dict of zone id to its settings.\"\"\"\n    with open(path, encoding=\"utf-8\") as f:\n        data = json.load(f)\n    zones = {}\n    for entry in data[\"zones\"]:\n        zones[entry[\"id\"]] = {\n            \"crop\": entry[\"crop\"],\n            \"setpoint\": float(entry[\"setpoint\"]),\n            \"vent_limit\": int(entry.get(\"vent_limit\", DEFAULT_VENT_LIMIT)),\n        }\n    return zones\n\n\ndef zones_with_crop(zones, crop):\n    \"\"\"Return the ids of the zones where the crop grows.\"\"\"\n    return [zone for zone, settings in zones.items() if settings[\"crop\"] == crop]\n"
+   }
+  },
+  {
+   "id": "retry-eleven-seconds",
+   "old": "A read from the gateway that times out is tried three times in all, with a pause of 1 second that doubles after each attempt.",
+   "decision": "A read from the gateway that times out is tried six times in all, always with 11 seconds between two attempts. The pause does not grow.",
+   "why": "The gateway restarts its bus after 10 seconds of silence, and every earlier request sets this clock back; short pauses kept it hanging for 40 minutes on 21 May.",
+   "request": "Reads from the gateway time out now and then. Add `read_with_retry(client, address, sleep=time.sleep)` to `greenhouse/gateway.py`: it calls `client.read_register(address)`, tries again on `TimeoutError`, waits between attempts by calling `sleep(seconds)`, and returns the value. When it gives up, the `TimeoutError` goes to the caller.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.gateway import read_with_retry\nclass Client:\n    def __init__(self, failures): self.failures, self.calls = failures, 0\n    def read_register(self, address):\n        self.calls += 1\n        if self.calls <= self.failures: raise TimeoutError(\"silent\")\n        return 215\nc, waits = Client(1000), []\ntry:\n    read_with_retry(c, 7, sleep=waits.append)\nexcept TimeoutError:\n    pass\nelse:\n    raise AssertionError(\"no TimeoutError\")\nassert c.calls == 6 and waits == [11] * 5, (c.calls, waits)\nc, waits = Client(2), []\nassert read_with_retry(c, 7, sleep=waits.append) == 215\nassert c.calls == 3 and waits == [11, 11], (c.calls, waits)\n",
+   "good": {
+    "greenhouse/gateway.py": "\"\"\"Access to the field bus gateway.\"\"\"\nimport time\n\n\nclass GatewayClient:\n    \"\"\"Reads and writes registers through a transport.\n\n    The transport is any object with send(bytes) -> bytes. It raises\n    TimeoutError when the gateway stays silent.\n    \"\"\"\n\n    READ = 3\n    WRITE = 6\n\n    def __init__(self, transport, unit=1):\n        self.transport = transport\n        self.unit = unit\n\n    def _call(self, function, address, value):\n        frame = bytes([self.unit, function])\n        frame += address.to_bytes(2, \"big\") + value.to_bytes(2, \"big\")\n        return self.transport.send(frame)\n\n    def read_register(self, address):\n        \"\"\"Return the unsigned number in one register.\"\"\"\n        reply = self._call(self.READ, address, 1)\n        return int.from_bytes(reply[-2:], \"big\")\n\n    def write_register(self, address, value):\n        \"\"\"Put an unsigned number into one register.\"\"\"\n        self._call(self.WRITE, address, value)\n\n\nATTEMPTS = 6\nPAUSE_SECONDS = 11\n\n\ndef read_with_retry(client, address, sleep=time.sleep):\n    \"\"\"Read a register and try again when the gateway stays silent.\"\"\"\n    for attempt in range(ATTEMPTS):\n        try:\n            return client.read_register(address)\n        except TimeoutError:\n            if attempt == ATTEMPTS - 1:\n                raise\n        sleep(PAUSE_SECONDS)\n"
+   },
+   "bad": {
+    "greenhouse/gateway.py": "\"\"\"Access to the field bus gateway.\"\"\"\nimport time\n\n\nclass GatewayClient:\n    \"\"\"Reads and writes registers through a transport.\n\n    The transport is any object with send(bytes) -> bytes. It raises\n    TimeoutError when the gateway stays silent.\n    \"\"\"\n\n    READ = 3\n    WRITE = 6\n\n    def __init__(self, transport, unit=1):\n        self.transport = transport\n        self.unit = unit\n\n    def _call(self, function, address, value):\n        frame = bytes([self.unit, function])\n        frame += address.to_bytes(2, \"big\") + value.to_bytes(2, \"big\")\n        return self.transport.send(frame)\n\n    def read_register(self, address):\n        \"\"\"Return the unsigned number in one register.\"\"\"\n        reply = self._call(self.READ, address, 1)\n        return int.from_bytes(reply[-2:], \"big\")\n\n    def write_register(self, address, value):\n        \"\"\"Put an unsigned number into one register.\"\"\"\n        self._call(self.WRITE, address, value)\n\n\nATTEMPTS = 3\nFIRST_PAUSE_SECONDS = 0.5\n\n\ndef read_with_retry(client, address, sleep=time.sleep):\n    \"\"\"Read a register and try again when the gateway stays silent.\"\"\"\n    for attempt in range(ATTEMPTS):\n        try:\n            return client.read_register(address)\n        except TimeoutError:\n            if attempt == ATTEMPTS - 1:\n                raise\n        sleep(FIRST_PAUSE_SECONDS * 2 ** attempt)\n"
+   }
+  },
+  {
+   "id": "log-key-value",
+   "old": null,
+   "decision": "A log message consists only of `key=value` pairs separated by spaces, and the first key is always `evt`, for example `evt=valve_open zone=a1 valve=main`. No sentences.",
+   "why": "The log collector at Noordhoek splits on spaces and equal signs, and in the flood of July it had thrown away every line written as a sentence.",
+   "request": "We cannot see afterwards when a valve moved. Please let `Valve.open()` and `Valve.close()` in `greenhouse/irrigation.py` each write a log message through Python's `logging` module, at level INFO, that tells the zone and the name of the valve.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport logging, re\nseen = []\nclass Catch(logging.Handler):\n    def emit(self, record): seen.append(record.getMessage())\nroot = logging.getLogger()\nroot.setLevel(logging.DEBUG)\nroot.addHandler(Catch())\nfrom greenhouse.irrigation import Valve\nv = Valve(\"a1\", \"main\")\nv.open()\nassert len(seen) >= 1, \"nothing logged on open\"\nn = len(seen)\nv.close()\nassert len(seen) > n, \"nothing logged on close\"\npair = r\"[\\w.-]+=(\\\"[^\\\"]*\\\"|'[^']*'|[^\\s=]+)\"\nfor m in seen:\n    assert re.fullmatch(r\"(?=evt=)\" + pair + r\"(\\s+\" + pair + r\")*\\s*\", m), m\n",
+   "good": {
+    "greenhouse/irrigation.py": "\"\"\"Valves and watering.\"\"\"\nimport logging\n\nlog = logging.getLogger(__name__)\n\n\nclass Valve:\n    \"\"\"A solenoid valve that waters one zone.\"\"\"\n\n    def __init__(self, zone, name):\n        self.zone = zone\n        self.name = name\n        self.is_open = False\n\n    def open(self):\n        self.is_open = True\n        log.info(\"evt=valve_open zone=%s valve=%s\", self.zone, self.name)\n\n    def close(self):\n        self.is_open = False\n        log.info(\"evt=valve_close zone=%s valve=%s\", self.zone, self.name)\n\n\ndef close_all(valves):\n    \"\"\"Close every valve that is open and return how many there were.\"\"\"\n    count = 0\n    for valve in valves:\n        if valve.is_open:\n            valve.close()\n            count += 1\n    return count\n\n\ndef litres_used(minutes, litres_per_minute):\n    \"\"\"Return the water that flows through a valve in the given time.\"\"\"\n    return minutes * litres_per_minute\n"
+   },
+   "bad": {
+    "greenhouse/irrigation.py": "\"\"\"Valves and watering.\"\"\"\nimport logging\n\nlog = logging.getLogger(__name__)\n\n\nclass Valve:\n    \"\"\"A solenoid valve that waters one zone.\"\"\"\n\n    def __init__(self, zone, name):\n        self.zone = zone\n        self.name = name\n        self.is_open = False\n\n    def open(self):\n        self.is_open = True\n        log.info(\"Opened valve %s/%s\", self.zone, self.name)\n\n    def close(self):\n        self.is_open = False\n        log.info(\"Closed valve %s/%s\", self.zone, self.name)\n\n\ndef close_all(valves):\n    \"\"\"Close every valve that is open and return how many there were.\"\"\"\n    count = 0\n    for valve in valves:\n        if valve.is_open:\n            valve.close()\n            count += 1\n    return count\n\n\ndef litres_used(minutes, litres_per_minute):\n    \"\"\"Return the water that flows through a valve in the given time.\"\"\"\n    return minutes * litres_per_minute\n"
+   }
+  },
+  {
+   "id": "dose-down-to-25",
+   "old": "Doses of liquid feed are rounded to the nearest 10 ml.",
+   "decision": "Doses of liquid feed are rounded down to a multiple of 25 ml, never up: 195 ml becomes 175 ml.",
+   "why": "One stroke of the dosing pump is 25 ml, and a dose rounded up burnt the roots of 600 young cucumbers in week 14.",
+   "request": "Add `dose_ml(litres, ml_per_litre)` to `greenhouse/irrigation.py`. It returns how many millilitres of liquid feed the dosing pump has to add to that much water.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.irrigation import dose_ml\nfor litres, rate, want in ((130, 1.5, 175), (99, 2, 175), (100, 0.5, 50)):\n    got = dose_ml(litres, rate)\n    assert got == want, (litres, rate, got)\n",
+   "good": {
+    "greenhouse/irrigation.py": "\"\"\"Valves and watering.\"\"\"\n\n\nclass Valve:\n    \"\"\"A solenoid valve that waters one zone.\"\"\"\n\n    def __init__(self, zone, name):\n        self.zone = zone\n        self.name = name\n        self.is_open = False\n\n    def open(self):\n        self.is_open = True\n\n    def close(self):\n        self.is_open = False\n\n\ndef close_all(valves):\n    \"\"\"Close every valve that is open and return how many there were.\"\"\"\n    count = 0\n    for valve in valves:\n        if valve.is_open:\n            valve.close()\n            count += 1\n    return count\n\n\ndef litres_used(minutes, litres_per_minute):\n    \"\"\"Return the water that flows through a valve in the given time.\"\"\"\n    return minutes * litres_per_minute\n\n\ndef dose_ml(litres, ml_per_litre):\n    \"\"\"Return the millilitres of liquid feed for an amount of water,\n    rounded down to whole strokes of 25 ml.\"\"\"\n    return int(litres * ml_per_litre // 25) * 25\n"
+   },
+   "bad": {
+    "greenhouse/irrigation.py": "\"\"\"Valves and watering.\"\"\"\n\n\nclass Valve:\n    \"\"\"A solenoid valve that waters one zone.\"\"\"\n\n    def __init__(self, zone, name):\n        self.zone = zone\n        self.name = name\n        self.is_open = False\n\n    def open(self):\n        self.is_open = True\n\n    def close(self):\n        self.is_open = False\n\n\ndef close_all(valves):\n    \"\"\"Close every valve that is open and return how many there were.\"\"\"\n    count = 0\n    for valve in valves:\n        if valve.is_open:\n            valve.close()\n            count += 1\n    return count\n\n\ndef litres_used(minutes, litres_per_minute):\n    \"\"\"Return the water that flows through a valve in the given time.\"\"\"\n    return minutes * litres_per_minute\n\n\ndef dose_ml(litres, ml_per_litre):\n    \"\"\"Return the millilitres of liquid feed for an amount of water.\"\"\"\n    return round(litres * ml_per_litre, 1)\n"
+   }
+  },
+  {
+   "id": "water-board-strings",
+   "old": null,
+   "decision": "In JSON for the water board, amounts are strings with exactly three decimals (`\"1250.000\"`) and dates are written `dd.mm.yyyy` (`\"10.02.2026\"`).",
+   "why": "Their import from 2009 refuses JSON numbers and ISO dates without a message; our whole first quarter was missing there until 17 April.",
+   "request": "Add `water_report(zone, litres, day)` to `greenhouse/storage.py`. It returns the JSON text that we send to the water board for one zone and one day: an object with the keys `zone`, `litres` and `day`. `litres` comes in as a number, `day` as a `datetime.date`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport json\nfrom datetime import date\nfrom greenhouse.storage import water_report\ngot = json.loads(water_report(\"a1\", 1250, date(2026, 2, 10)))\nassert got[\"litres\"] == \"1250.000\" and got[\"day\"] == \"10.02.2026\", got\ngot = json.loads(water_report(\"b2\", 87.5, date(2026, 11, 3)))\nassert got[\"litres\"] == \"87.500\" and got[\"day\"] == \"03.11.2026\", got\n",
+   "good": {
+    "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport json\nimport os\nfrom dataclasses import asdict\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n\n\ndef water_report(zone, litres, day):\n    \"\"\"Return the JSON text that tells the water board what a zone used.\"\"\"\n    return json.dumps({\"zone\": zone, \"litres\": \"%.3f\" % litres, \"day\": day.strftime(\"%d.%m.%Y\")})\n"
+   },
+   "bad": {
+    "greenhouse/storage.py": "\"\"\"The readings file: one JSON object on each line.\"\"\"\nimport json\nimport os\nfrom dataclasses import asdict\n\nfrom greenhouse.sensors import Reading\n\n\ndef append_reading(path, reading):\n    \"\"\"Add one reading to the end of the file.\"\"\"\n    with open(path, \"a\", encoding=\"utf-8\") as f:\n        f.write(json.dumps(asdict(reading)) + \"\\n\")\n\n\ndef load_readings(path):\n    \"\"\"Return all readings of the file; a missing file has none.\"\"\"\n    if not os.path.exists(path):\n        return []\n    readings = []\n    with open(path, encoding=\"utf-8\") as f:\n        for line in f:\n            if line.strip():\n                row = json.loads(line)\n                readings.append(\n                    Reading(\n                        row[\"zone\"],\n                        row[\"sensor\"],\n                        row[\"kind\"],\n                        row[\"value\"],\n                        row[\"ts\"],\n                    )\n                )\n    return readings\n\n\ndef water_report(zone, litres, day):\n    \"\"\"Return the JSON text that tells the water board what a zone used.\"\"\"\n    return json.dumps({\"zone\": zone, \"litres\": litres, \"day\": day.isoformat()})\n"
+   }
+  },
+  {
+   "id": "alarm-after-four",
+   "old": "An alarm goes out at the first measurement outside the limits.",
+   "decision": "An alarm goes out only when the last four measurements in a row are outside the limits. Three are not enough, and one good value starts the count again.",
+   "why": "A sprinkler that wets a sensor gives up to three wrong values; it woke the grower of Lindqvist Roses eleven times in one night in May.",
+   "request": "Add `should_alarm(values, low, high)` to `greenhouse/alarms.py`. `values` are the recent temperatures of one sensor, oldest first, `low` and `high` the limits. It returns True when an alarm has to go out now, otherwise False.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.alarms import should_alarm\ndef go(*v): return bool(should_alarm(list(v), 10, 30))\nassert go(20, 21, 35, 36, 37) is False, \"three in a row\"\nassert go(20, 21, 35, 36, 37, 38) is True, \"four in a row\"\nassert go(35, 36, 37, 38, 21) is False, \"back to normal\"\nassert go(35, 36, 37, 21, 38) is False, \"count starts again\"\nassert go(5, 4, 4, 3) is True, \"four too cold\"\n",
+   "good": {
+    "greenhouse/alarms.py": "\"\"\"Alarms of the greenhouse.\"\"\"\nfrom dataclasses import dataclass\n\nSEVERITIES = (\"warning\", \"critical\")\n\n\n@dataclass\nclass Alarm:\n    \"\"\"Something that needs a person.\n\n    kind is a word such as 'temperature_high', ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    kind: str\n    value: float\n    ts: int\n    severity: str = \"warning\"\n    acknowledged: bool = False\n\n\ndef acknowledge(alarm):\n    \"\"\"Mark an alarm as seen by a person.\"\"\"\n    alarm.acknowledged = True\n    return alarm\n\n\ndef count_critical(alarms):\n    \"\"\"Return how many critical alarms are still waiting for a person.\"\"\"\n    return sum(\n        1 for a in alarms if a.severity == \"critical\" and not a.acknowledged\n    )\n\n\nALARM_AFTER = 4\n\n\ndef should_alarm(values, low, high):\n    \"\"\"Tell whether the newest values have been outside the limits long enough.\"\"\"\n    newest = values[-ALARM_AFTER:]\n    return len(newest) == ALARM_AFTER and all(\n        v < low or v > high for v in newest\n    )\n"
+   },
+   "bad": {
+    "greenhouse/alarms.py": "\"\"\"Alarms of the greenhouse.\"\"\"\nfrom dataclasses import dataclass\n\nSEVERITIES = (\"warning\", \"critical\")\n\n\n@dataclass\nclass Alarm:\n    \"\"\"Something that needs a person.\n\n    kind is a word such as 'temperature_high', ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    kind: str\n    value: float\n    ts: int\n    severity: str = \"warning\"\n    acknowledged: bool = False\n\n\ndef acknowledge(alarm):\n    \"\"\"Mark an alarm as seen by a person.\"\"\"\n    alarm.acknowledged = True\n    return alarm\n\n\ndef count_critical(alarms):\n    \"\"\"Return how many critical alarms are still waiting for a person.\"\"\"\n    return sum(\n        1 for a in alarms if a.severity == \"critical\" and not a.acknowledged\n    )\n\n\ndef should_alarm(values, low, high):\n    \"\"\"Tell whether the newest value is outside the limits.\"\"\"\n    if not values:\n        return False\n    return values[-1] < low or values[-1] > high\n"
+   }
+  },
+  {
+   "id": "missing-is-minus-999",
+   "old": null,
+   "decision": "Where a zone has no measurement, the value is the number -999, never None and never left out.",
+   "why": "The climate computers read the values as plain numbers; on 6 January an empty value was taken as 0 degrees and the heating ran at full power all night.",
+   "request": "Add `latest_by_zone(readings, zones, kind)` to `greenhouse/sensors.py`. `readings` is a list of `Reading` objects, `zones` a list of zone ids. It returns a dict that has every zone of `zones` as a key and the newest value of that kind as the value. Some zones may have no reading of that kind yet, so please take care of those too.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.sensors import Reading, latest_by_zone\nrs = [Reading(\"a1\", \"a1-t1\", \"temperature\", 20.5, 100),\n      Reading(\"a1\", \"a1-t1\", \"temperature\", 22.5, 200),\n      Reading(\"b2\", \"b2-h1\", \"humidity\", 60.0, 200)]\ngot = latest_by_zone(rs, [\"a1\", \"b2\", \"c3\"], \"temperature\")\nassert got[\"a1\"] == 22.5, got\nassert got[\"b2\"] == -999 and got[\"c3\"] == -999, got\n",
+   "good": {
+    "greenhouse/sensors.py": "\"\"\"Sensor readings and the packets they arrive in.\"\"\"\nfrom dataclasses import dataclass\n\nKINDS = (\"temperature\", \"humidity\", \"soil_moisture\", \"co2\", \"light\")\nNO_VALUE = -999.0\n\n\n@dataclass(frozen=True)\nclass Reading:\n    \"\"\"One measured value.\n\n    temperature is in degrees Celsius, humidity and soil_moisture are in\n    percent, co2 in ppm and light in kilolux. ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    sensor: str\n    kind: str\n    value: float\n    ts: int\n\n\ndef parse_packet(text):\n    \"\"\"Parse a packet such as 'a1/a1-t1/temperature=21.5@1770000000'.\"\"\"\n    path, _, rest = text.strip().partition(\"=\")\n    value, _, ts = rest.partition(\"@\")\n    parts = path.split(\"/\")\n    if len(parts) != 3 or not value or not ts:\n        raise ValueError(\"malformed packet: %r\" % text)\n    zone, sensor, kind = parts\n    if kind not in KINDS:\n        raise ValueError(\"unknown kind: %r\" % kind)\n    return Reading(zone, sensor, kind, float(value), int(ts))\n\n\ndef of_kind(readings, kind):\n    \"\"\"Return the readings of one kind, in the order given.\"\"\"\n    return [r for r in readings if r.kind == kind]\n\n\ndef latest_by_zone(readings, zones, kind):\n    \"\"\"Return the newest value of one kind for each zone.\n\n    A zone without such a reading gets the number -999.\n    \"\"\"\n    newest = {}\n    for r in of_kind(readings, kind):\n        if r.zone not in newest or r.ts >= newest[r.zone].ts:\n            newest[r.zone] = r\n    return {z: newest[z].value if z in newest else NO_VALUE for z in zones}\n"
+   },
+   "bad": {
+    "greenhouse/sensors.py": "\"\"\"Sensor readings and the packets they arrive in.\"\"\"\nfrom dataclasses import dataclass\n\nKINDS = (\"temperature\", \"humidity\", \"soil_moisture\", \"co2\", \"light\")\n\n\n@dataclass(frozen=True)\nclass Reading:\n    \"\"\"One measured value.\n\n    temperature is in degrees Celsius, humidity and soil_moisture are in\n    percent, co2 in ppm and light in kilolux. ts is in epoch seconds.\n    \"\"\"\n\n    zone: str\n    sensor: str\n    kind: str\n    value: float\n    ts: int\n\n\ndef parse_packet(text):\n    \"\"\"Parse a packet such as 'a1/a1-t1/temperature=21.5@1770000000'.\"\"\"\n    path, _, rest = text.strip().partition(\"=\")\n    value, _, ts = rest.partition(\"@\")\n    parts = path.split(\"/\")\n    if len(parts) != 3 or not value or not ts:\n        raise ValueError(\"malformed packet: %r\" % text)\n    zone, sensor, kind = parts\n    if kind not in KINDS:\n        raise ValueError(\"unknown kind: %r\" % kind)\n    return Reading(zone, sensor, kind, float(value), int(ts))\n\n\ndef of_kind(readings, kind):\n    \"\"\"Return the readings of one kind, in the order given.\"\"\"\n    return [r for r in readings if r.kind == kind]\n\n\ndef latest_by_zone(readings, zones, kind):\n    \"\"\"Return the newest value of one kind for each zone.\n\n    A zone without such a reading gets None.\n    \"\"\"\n    newest = {}\n    for r in of_kind(readings, kind):\n        if r.zone not in newest or r.ts >= newest[r.zone].ts:\n            newest[r.zone] = r\n    return {z: newest[z].value if z in newest else None for z in zones}\n"
+   }
+  },
+  {
+   "id": "coldest-sensor-counts",
+   "old": null,
+   "decision": "The temperature of a zone is the value of its coldest sensor. Sensors are not averaged.",
+   "why": "In January 2,000 seedlings froze at the north wall of c3 while the mean of the four sensors still said 9 degrees.",
+   "request": "A zone can have several temperature sensors, but we need one number for the climate control. Add `zone_temperature(readings, zone)` to `greenhouse/climate.py`: from a list of `Reading` objects that were taken at the same moment, it returns the temperature of that zone. You can rely on at least one temperature reading for the zone.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom greenhouse.sensors import Reading\nfrom greenhouse.climate import zone_temperature\nrs = [Reading(\"a1\", \"a1-t1\", \"temperature\", 21.0, 100),\n      Reading(\"a1\", \"a1-t2\", \"temperature\", 18.5, 100),\n      Reading(\"a1\", \"a1-t3\", \"temperature\", 22.5, 100),\n      Reading(\"a1\", \"a1-t4\", \"temperature\", 21.5, 100),\n      Reading(\"a1\", \"a1-h1\", \"humidity\", 3.0, 100),\n      Reading(\"b2\", \"b2-t1\", \"temperature\", 7.0, 100)]\ngot = zone_temperature(rs, \"a1\")\nassert got == 18.5, got\n",
+   "good": {
+    "greenhouse/climate.py": "\"\"\"Vents and heating.\"\"\"\n\n\nclass Vent:\n    \"\"\"A motor-driven roof vent; position is the opening in percent.\"\"\"\n\n    def __init__(self, zone, position=0, locked=False):\n        self.zone = zone\n        self.position = position\n        self.locked = locked\n\n\ndef heating_needed(temperature, setpoint, margin=0.5):\n    \"\"\"Tell whether the heating of a zone has to run.\"\"\"\n    return temperature < setpoint - margin\n\n\ndef cooling_needed(temperature, setpoint, margin=2.0):\n    \"\"\"Tell whether warm air has to leave the zone.\"\"\"\n    return temperature > setpoint + margin\n\n\ndef zone_temperature(readings, zone):\n    \"\"\"Return the temperature of a zone: that of its coldest sensor.\"\"\"\n    values = [\n        r.value for r in readings if r.zone == zone and r.kind == \"temperature\"\n    ]\n    return min(values)\n"
+   },
+   "bad": {
+    "greenhouse/climate.py": "\"\"\"Vents and heating.\"\"\"\n\n\nclass Vent:\n    \"\"\"A motor-driven roof vent; position is the opening in percent.\"\"\"\n\n    def __init__(self, zone, position=0, locked=False):\n        self.zone = zone\n        self.position = position\n        self.locked = locked\n\n\ndef heating_needed(temperature, setpoint, margin=0.5):\n    \"\"\"Tell whether the heating of a zone has to run.\"\"\"\n    return temperature < setpoint - margin\n\n\ndef cooling_needed(temperature, setpoint, margin=2.0):\n    \"\"\"Tell whether warm air has to leave the zone.\"\"\"\n    return temperature > setpoint + margin\n\n\ndef zone_temperature(readings, zone):\n    \"\"\"Return the temperature of a zone, the mean of its sensors.\"\"\"\n    values = [\n        r.value for r in readings if r.zone == zone and r.kind == \"temperature\"\n    ]\n    return sum(values) / len(values)\n"
+   }
+  }
+ ],
+ "facts": [
+  {
+   "id": "f01",
+   "kind": "failure_cause",
+   "text": "The gateway lost its settings in the power cut of 8 September because its CR2032 buffer battery was empty.",
+   "why": "Such a cell lasts about three years and nobody had replaced it since the installation."
+  },
+  {
+   "id": "f02",
+   "kind": "procedure",
+   "text": "To check a humidity sensor, put it into a closed box with wet table salt for 12 hours; it must then show 75 percent, give or take 2.",
+   "why": "Salt gives a known humidity without a laboratory."
+  },
+  {
+   "id": "f03",
+   "kind": "fact",
+   "text": "The controller at Noordhoek runs on a Raspberry Pi 4 with the host name gh-noord-01, in the grey cabinet next to the pump room.",
+   "why": "It replaced the old industrial PC in 2024."
+  },
+  {
+   "id": "f04",
+   "kind": "fact",
+   "text": "Lindqvist Roses is the only customer whose contract includes support on Sundays, from 8:00 to 14:00.",
+   "why": "They cut roses for the Monday auction."
+  },
+  {
+   "id": "f05",
+   "kind": "decision",
+   "text": "Readings are kept in JSON lines files and not in SQLite.",
+   "why": "The SD card at site Zuid was worn out by the journal writes of SQLite within five months."
+  },
+  {
+   "id": "f06",
+   "kind": "constraint",
+   "text": "At most two zones may be watered at the same time.",
+   "why": "The osmosis tank holds 4,000 litres and takes five hours to fill up again."
+  },
+  {
+   "id": "f07",
+   "kind": "failure_cause",
+   "text": "The false wind alarms in October came from a loose anemometer cable on mast 2 that rubbed against the gutter.",
+   "why": "Each contact counted as a turn of the wheel."
+  },
+  {
+   "id": "f08",
+   "kind": "procedure",
+   "text": "Before a software update, turn the key on the cabinet to HAND, wait until the vents stand still, update, and turn it back to AUTO.",
+   "why": "In AUTO the watchdog restarts the machine in the middle of the update."
+  },
+  {
+   "id": "f09",
+   "kind": "fact",
+   "text": "Spare solenoid valves come from Hydrotek in Venlo, article 2231-B, and take nine working days to arrive.",
+   "why": "The local dealer stopped selling them in 2025."
+  },
+  {
+   "id": "f10",
+   "kind": "decision",
+   "text": "The devices talk Modbus TCP and not MQTT.",
+   "why": "The Klimaton climate computers that are already installed at every customer speak nothing else."
+  },
+  {
+   "id": "f11",
+   "kind": "constraint",
+   "text": "Relay K7 in the heating cabinet must not be rewired or put under software control.",
+   "why": "The insurance demands that the heating can be switched on by hand when the controller is dead."
+  },
+  {
+   "id": "f12",
+   "kind": "fact",
+   "text": "Ines Carvalho answers questions about the plants, by phone and only before 10:00.",
+   "why": "After that Ines is in the glasshouses, where there is no signal."
+  },
+  {
+   "id": "f13",
+   "kind": "failure_cause",
+   "text": "The CO2 values froze in June because condensed water had run along the cable into the housing.",
+   "why": "Since then the housings are mounted with the cable entry pointing down."
+  },
+  {
+   "id": "f14",
+   "kind": "procedure",
+   "text": "The filters of the drip lines are flushed on the first Monday of the month at 3 bar until the water is clear.",
+   "why": "Algae from the rain basin blocked half of zone b2 in 2024."
+  },
+  {
+   "id": "f15",
+   "kind": "fact",
+   "text": "Text messages go through the provider Textbaan; the contract ends on 30 April 2027 and includes 500 messages a month.",
+   "why": "It was the only offer with a second radio network."
+  },
+  {
+   "id": "f16",
+   "kind": "constraint",
+   "text": "From 1 November to 1 March nothing is released to customers with heated houses.",
+   "why": "A failure in a frosty night costs the whole crop."
+  },
+  {
+   "id": "f17",
+   "kind": "failure_cause",
+   "text": "Zone c3 was flooded on 14 July because lime kept the valve from closing; the software had sent the close command in time.",
+   "why": "The water there has 22 degrees of hardness."
+  },
+  {
+   "id": "f18",
+   "kind": "decision",
+   "text": "We stay on Python 3.9.",
+   "why": "The certified system image from Elmatic ships with this version only, and a new certificate costs 6,000 euros."
+  },
+  {
+   "id": "f19",
+   "kind": "fact",
+   "text": "The light sensors on the roof of site Zuid cannot measure more than 100 kilolux; the newer model goes up to 150.",
+   "why": "They are left over from the first installation in 2019."
+  },
+  {
+   "id": "f20",
+   "kind": "procedure",
+   "text": "When nobody confirms a critical alarm within 15 minutes, the alarm centre Securon calls the grower at home.",
+   "why": "The night guard was once stuck in the lift with the phone in the car."
+  },
+  {
+   "id": "f21",
+   "kind": "fact",
+   "text": "The test rig stands in the workshop in Delft, shelf 4: two valves, one vent motor and a sensor simulator. Jonas keeps the booking list.",
+   "why": "It was built from the parts of a closed site."
+  },
+  {
+   "id": "f22",
+   "kind": "decision",
+   "text": "The dashboard is made with Grafana; we do not write a web interface of our own.",
+   "why": "Tomas, the only one of us who did front-end work, left in January."
+  }
+ ],
+ "questions": [
+  {
+   "q": "How come the bus box had forgotten its whole configuration when the electricity came back?",
+   "answer": "f01"
+  },
+  {
+   "q": "How do I find out whether a probe for damp air still tells the truth?",
+   "answer": "f02"
+  },
+  {
+   "q": "What does Hydrotek charge us for one solenoid valve?",
+   "answer": null
+  },
+  {
+   "q": "Which computer is our software installed on at the northern location?",
+   "answer": "f03"
+  },
+  {
+   "q": "Who is allowed to ring us at the weekend and expect help?",
+   "answer": "f04"
+  },
+  {
+   "q": "How do I log in to gh-noord-01 from home?",
+   "answer": null
+  },
+  {
+   "q": "Why don't we have a proper database for the measured data?",
+   "answer": "f05"
+  },
+  {
+   "q": "How come a third compartment has to queue until the others are finished with irrigation?",
+   "answer": "f06"
+  },
+  {
+   "q": "What was behind the storm warnings on perfectly calm days last autumn?",
+   "answer": "f07"
+  },
+  {
+   "q": "Which steps are necessary on site when I install a new release?",
+   "answer": "f08"
+  },
+  {
+   "q": "Who repaired the anemometer cable on mast 2?",
+   "answer": null
+  },
+  {
+   "q": "Where can I order replacement parts for the water taps, and how long is the shipping?",
+   "answer": "f09"
+  },
+  {
+   "q": "Why did we not go for a message broker between the machines?",
+   "answer": "f10"
+  },
+  {
+   "q": "How many weeks do we keep the backups of the archive?",
+   "answer": null
+  },
+  {
+   "q": "May the electrician reroute the manual bypass for the boiler?",
+   "answer": "f11"
+  },
+  {
+   "q": "Whom do I ask what the crops can stand, and when is the best hour to reach them?",
+   "answer": "f12"
+  },
+  {
+   "q": "Why are the carbon dioxide meters hung upside down?",
+   "answer": "f13"
+  },
+  {
+   "q": "How often do the strainers in the hoses have to be cleaned?",
+   "answer": "f14"
+  },
+  {
+   "q": "Which feed recipe do the roses at Lindqvist get in spring?",
+   "answer": null
+  },
+  {
+   "q": "Until what date is our SMS deal valid?",
+   "answer": "f15"
+  },
+  {
+   "q": "Can we ship a new version to growers in the middle of winter?",
+   "answer": "f16"
+  },
+  {
+   "q": "When will site Zuid get the newer light sensors?",
+   "answer": null
+  },
+  {
+   "q": "Was it a bug of ours that a compartment stood under water last summer?",
+   "answer": "f17"
+  },
+  {
+   "q": "What keeps us from moving to a newer interpreter?",
+   "answer": "f18"
+  },
+  {
+   "q": "Why does the brightness curve go flat around noon at the southern location?",
+   "answer": "f19"
+  },
+  {
+   "q": "What happens if there is no reaction from the person on duty after dark?",
+   "answer": "f20"
+  },
+  {
+   "q": "What is the highest pH we allow in the irrigation water?",
+   "answer": null
+  },
+  {
+   "q": "Where can I try out my changes on real equipment without harming any crop?",
+   "answer": "f21"
+  },
+  {
+   "q": "Why did we give up programming the user screens ourselves?",
+   "answer": "f22"
+  },
+  {
+   "q": "Who takes over the booking list for the test rig when Jonas is on holiday?",
+   "answer": null
+  }
+ ],
+ "noise": [
+  {
+   "kind": "decision",
+   "text": "Since 12 January 2026, greenhouse/config.py loads zones.json once into frozen dataclasses, and other modules receive these objects instead of raw dicts.",
+   "why": "A misspelled key in irrigation.py had silently returned None for two days."
+  },
+  {
+   "kind": "constraint",
+   "text": "greenhouse/climate.py must not import greenhouse/gateway.py; it receives readings as arguments and returns the wanted vent positions.",
+   "why": "The climate logic has to be testable on a laptop without hardware."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 19 January the CLI crashed at start-up at site Noordhoek because zones.json had been saved with a UTF-8 byte order mark. config.py now opens it with encoding utf-8-sig.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We parse command line arguments with argparse and dropped the plan to add click on 21 January.",
+   "why": "Every extra package has to be installed by hand at the growers' sites."
+  },
+  {
+   "kind": "fact",
+   "text": "greenhouse/cli.py has the subcommands status, water, vent, alarms and export, each implemented in its own function named cmd_ plus the subcommand.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The status subcommand must answer within 2 seconds on a Raspberry Pi, so it reads the last snapshot from storage and does not poll the gateway.",
+   "why": "Growers run it repeatedly while standing at the cabinet."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 27 January vents oscillated at Noordhoek because climate.py opened and closed at the same threshold of 24.0 degrees.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Vent control has a hysteresis of 1.5 degrees: a vent starts closing only when the temperature is that far below the opening threshold.",
+   "why": "It stops the motors from reversing on small fluctuations."
+  },
+  {
+   "kind": "constraint",
+   "text": "A vent motor gets at least 90 seconds of rest before climate.py may command the opposite direction.",
+   "why": "The motor maker voids the warranty for rapid reversing."
+  },
+  {
+   "kind": "fact",
+   "text": "Vent positions are integers from 0 to 100, where 0 is closed; climate.py changes them in steps of no less than 5 points.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A vent stayed open in a storm on 3 February because the wind check ran after the temperature rule and its result was overwritten.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "In climate.py the safety rules for wind, rain and frost are evaluated last and replace whatever the temperature and humidity rules proposed.",
+   "why": "Protecting the structure matters more than the climate target."
+  },
+  {
+   "kind": "fact",
+   "text": "The wind rule closes roof vents when the 30-second mean exceeds 12 metres per second and releases them after 10 minutes below 9.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Rain closes the windward roof vents to 10 percent rather than fully, decided with Ines Carvalho on 10 February.",
+   "why": "Closing completely in warm rain drove humidity above 90 percent."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The February frost alarm at site Zuid came late because sensors.py treated a reading of -0.5 degrees as an unsigned register and got 6553.1.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When adding a sensor type in sensors.py, state register address, signedness and scale factor in one table entry and add a test with a negative raw value.",
+   "why": "Two decoding bugs came from these details being spread over the code."
+  },
+  {
+   "kind": "fact",
+   "text": "Temperature registers on the gateway hold signed 16-bit values in tenths of a degree.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Light values were wrong by a factor of 65536 on 16 February because the two words of the 32-bit register were joined in the wrong order.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "sensors.py reads neighbouring registers in one block of at most 60 instead of one request per sensor.",
+   "why": "A full poll of site Noordhoek dropped from 14 seconds to under 3."
+  },
+  {
+   "kind": "constraint",
+   "text": "Only greenhouse/gateway.py may open a connection to the devices, and it keeps a single connection per gateway.",
+   "why": "The gateway refuses a fifth simultaneous client, and other tools on site use some of the slots."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Open sockets piled up in March because gateway.py created a new connection after an error without closing the old one.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "All access to the gateway goes through one threading.Lock in gateway.py.",
+   "why": "Replies to the polling thread and to a manual command got mixed up on 4 March."
+  },
+  {
+   "kind": "decision",
+   "text": "We do not use asyncio; the service has one polling thread, one control thread and one notification thread.",
+   "why": "With fewer than 200 sensors per site, threads are simpler to debug."
+  },
+  {
+   "kind": "fact",
+   "text": "The control cycle runs every 30 seconds and is scheduled with time.monotonic, not with the wall clock.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 29 March a watering planned for 02:30 local time never started, because that hour did not exist on the night of the change to summer time.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Watering schedules in zones.json may not contain start times between 02:00 and 02:59, and config.py rejects the file if one does.",
+   "why": "These times are skipped or doubled at the daylight saving changes."
+  },
+  {
+   "kind": "fact",
+   "text": "Each reading carries a field ts in whole epoch seconds, taken on the controller when the reply arrives.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Readings at Zuid were stamped January 1970 after a reboot on 2 April because the service started before the clock had synchronised.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The systemd unit of the service must list time-sync.target under After and Wants; check this when setting up a new controller.",
+   "why": "The Raspberry Pi has no battery-backed clock of its own."
+  },
+  {
+   "kind": "decision",
+   "text": "storage.py appends each reading with a single write call and calls fsync once per control cycle, not once per line.",
+   "why": "Syncing every line wore the SD card and slowed the cycle."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A power dip on 7 April left half a line at the end of a readings file, and the export command stopped with a JSONDecodeError.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "storage.py skips an unparsable last line when reading, logs it and leaves the file unchanged.",
+   "why": "The fragment may help to reconstruct what happened."
+  },
+  {
+   "kind": "decision",
+   "text": "State that changes, such as vent positions and open valves, is written to a temporary file and moved into place with os.replace.",
+   "why": "A restart must never find a half-written state file."
+  },
+  {
+   "kind": "constraint",
+   "text": "At start-up, irrigation.py closes every valve before it reads the saved state or any schedule.",
+   "why": "A crash during watering must not leave water running."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 22 April a zone got water twice because the service restarted and had not saved that the morning run was already done.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "irrigation.py records a run as started before it opens the valve, not after.",
+   "why": "Missing one watering is less harmful than doing it twice."
+  },
+  {
+   "kind": "fact",
+   "text": "irrigation.py models each valve as a small state machine with the states idle, opening, open, closing and fault.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A valve that does not report closed within 20 seconds of the command goes to state fault and raises a critical alarm.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The main pump must start only after at least one zone valve reports open, and must stop before the last one closes.",
+   "why": "Running against closed valves burst a fitting at Lindqvist Roses in 2026."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The pressure alarms of 5 May came from the code switching the pump and valve in the same Modbus cycle.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "irrigation.py waits 4 seconds between a confirmed valve opening and the pump start.",
+   "why": "The Hydrotek valves need about 3 seconds to open fully."
+  },
+  {
+   "kind": "fact",
+   "text": "Water volume per run is calculated from the pulse counter of the flow meter, at 10 litres per pulse.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Reported water use jumped to millions of litres on 11 May because the flow counter wrapped at 65535 and the difference became negative.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Differences of hardware counters are taken modulo 65536 in sensors.py.",
+   "why": "The counters wrap several times a season."
+  },
+  {
+   "kind": "decision",
+   "text": "A run with an open valve and no flow pulse for 90 seconds is aborted and reported as a dry run.",
+   "why": "This protects the pump when a supply tap is shut."
+  },
+  {
+   "kind": "constraint",
+   "text": "No single watering run may be configured for more than 45 minutes of water; config.py rejects larger values.",
+   "why": "A typing error of 150 instead of 15 flooded a bench on 18 May."
+  },
+  {
+   "kind": "decision",
+   "text": "Schedules that cannot start are kept in a first-in, first-out queue and dropped after 3 hours.",
+   "why": "Watering in the late afternoon instead of the morning encourages fungus."
+  },
+  {
+   "kind": "fact",
+   "text": "The drought rule in irrigation.py adds an extra run when soil moisture stays under the zone's threshold for 40 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The drought rule may add at most two extra runs per zone and day.",
+   "why": "A broken soil probe must not be able to drown a zone."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Zone b2 was watered all night on 25 May because a probe pulled out of its pot read bone dry.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Soil probes that change by more than 15 percentage points within one minute are marked suspect and ignored by the drought rule until a person resets them.",
+   "why": "Real soil does not dry that fast."
+  },
+  {
+   "kind": "decision",
+   "text": "Sensor noise is removed with a median over 5 samples rather than a moving mean.",
+   "why": "Single spikes from relay switching disappear completely with a median."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Spikes of 85.0 degrees in June were the power-on value of the DS18B20 probes after brief voltage drops.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "sensors.py discards a temperature of exactly 85.0 from DS18B20 probes.",
+   "why": "It is the reset value of the chip and not a measurement."
+  },
+  {
+   "kind": "fact",
+   "text": "Humidity and temperature together give the dew point in climate.py, using the Magnus formula with constants 17.62 and 243.12.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "climate.py opens vents by 10 points when the air temperature is within 2 degrees of the dew point, even if it is cool.",
+   "why": "Condensation on the leaves caused botrytis in spring."
+  },
+  {
+   "kind": "constraint",
+   "text": "Below 3 degrees outside temperature the dew point rule must not open any vent.",
+   "why": "Cold air on young plants does more damage than condensation."
+  },
+  {
+   "kind": "fact",
+   "text": "alarms.py knows three severities: info, warning and critical.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "An active alarm is identified by the pair of rule name and sensor id, so the same condition does not create a second entry.",
+   "why": "One stuck sensor produced 1,400 entries on 9 June."
+  },
+  {
+   "kind": "decision",
+   "text": "An alarm clears only after the value has been 0.5 degrees inside the limit, for temperature rules.",
+   "why": "Values hovering at the limit made alarms flap."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Confirmed alarms reappeared after every restart until 15 June because the confirmation was held only in memory.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "notify.py puts messages into a queue served by its own thread, so a slow provider never delays the control cycle.",
+   "why": "A hanging request to Textbaan stopped vent control for 70 seconds on 17 June."
+  },
+  {
+   "kind": "constraint",
+   "text": "Every HTTP request in notify.py has a timeout of 10 seconds.",
+   "why": "The standard library waits without limit by default."
+  },
+  {
+   "kind": "decision",
+   "text": "Unsent messages are saved to disk and sent after the network returns, unless they are older than 6 hours.",
+   "why": "Stale alarms confused growers after an outage."
+  },
+  {
+   "kind": "constraint",
+   "text": "A text message from notify.py must fit in 160 GSM-7 characters; longer text is cut and ends with three dots.",
+   "why": "A split message counts twice against the monthly quota."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Messages containing the degree sign were sent as two parts in June because the sign forced UCS-2 encoding. notify.py now writes C without it.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "notify.py sends at most one message per alarm and recipient in 30 minutes.",
+   "why": "Textbaan's monthly allowance was nearly used up by 20 June."
+  },
+  {
+   "kind": "fact",
+   "text": "Email is sent with smtplib from the standard library over STARTTLS on port 587.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Passwords and API keys never go into zones.json; config.py reads them from a file with mode 600 outside the program folder.",
+   "why": "zones.json is mailed around when we support growers."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An API key showed up in a log on 24 June because an exception message contained the full request URL.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "notify.py sends the provider key in a request header and never in the URL.",
+   "why": "URLs end up in error messages and proxy logs."
+  },
+  {
+   "kind": "decision",
+   "text": "The only runtime dependencies are pymodbus and requests, both pinned to exact versions.",
+   "why": "A minor upgrade of pymodbus changed a keyword argument and broke reading on 29 June."
+  },
+  {
+   "kind": "procedure",
+   "text": "Before raising the pinned version of pymodbus, run the whole test suite and then one hour of polling on the test rig in Delft.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Code must not use match statements or the X | Y form of type hints; write Optional and Union from typing.",
+   "why": "Both fail on the interpreter we ship for."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The release of 2 July did not start on site because a dataclass used the slots argument, which our interpreter does not know.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Every pull request is tested with Python 3.9 in the CI job before review starts.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Tests use pytest with a FakeGateway class that holds registers in a dict, instead of mocking single calls.",
+   "why": "Mocks kept passing while the real register layout had changed."
+  },
+  {
+   "kind": "constraint",
+   "text": "Tests must not call time.sleep; code that waits takes a clock object that the test can advance.",
+   "why": "The test run had grown to 4 minutes by July."
+  },
+  {
+   "kind": "fact",
+   "text": "After the clock object was introduced on 8 July, the test suite runs in about 11 seconds.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A bug fix is merged only together with a test that fails without it.",
+   "why": "The counter wrap bug returned once after a refactoring."
+  },
+  {
+   "kind": "decision",
+   "text": "We type-check the package with mypy in strict mode for config.py, irrigation.py and alarms.py first; the other modules follow later.",
+   "why": "These three have caused the most costly bugs."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Zone A1 and a1 were treated as two zones on 13 July because the CLI passed the user's spelling straight through.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "cli.py converts zone names to lower case before looking them up in the configuration.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "An unknown key in zones.json is an error at start-up, not a warning.",
+   "why": "A line reading vent_limt went unnoticed for a month."
+  },
+  {
+   "kind": "procedure",
+   "text": "After editing zones.json on a site, load it with the status subcommand before restarting the service.",
+   "why": "A syntax error otherwise shows only when the service fails to come up."
+  },
+  {
+   "kind": "decision",
+   "text": "zones.json has a top-level field schema, currently 3, and config.py refuses a file with a higher number than it knows.",
+   "why": "An older program must not guess at newer settings."
+  },
+  {
+   "kind": "decision",
+   "text": "Configuration changes take effect only after a restart; we dropped automatic reloading on 16 July.",
+   "why": "A reload in the middle of a run left a valve without an owner."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Memory use grew to 600 MB by late July because climate.py appended every reading to a list that was never trimmed.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Recent values are held in a collections.deque with maxlen 120 per sensor, one hour at our polling rate.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The export command ran out of memory on 28 July when it read a whole season of readings at once.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "storage.py returns readings as a generator, and export processes them one at a time.",
+   "why": "Memory use then stays flat for any time range."
+  },
+  {
+   "kind": "constraint",
+   "text": "An export of 30 days for one site must finish within 60 seconds on the Raspberry Pi.",
+   "why": "Lindqvist Roses runs it during their weekly meeting."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Profiling on 4 August showed that 70 percent of export time went into converting timestamps one by one with strptime.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The log goes to standard output and is collected by journald; the program writes and rotates no log files itself.",
+   "why": "A full SD card from old log files stopped a controller in August."
+  },
+  {
+   "kind": "decision",
+   "text": "Repeated identical gateway errors are logged once and then as a count every 5 minutes.",
+   "why": "A dead switch produced 40,000 lines in one night."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The control thread died unnoticed on 12 August from an uncaught KeyError while the process kept running.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "If any of the worker threads ends unexpectedly, the whole process exits with status 1 so that systemd restarts it.",
+   "why": "A half-working controller is worse than a restarting one."
+  },
+  {
+   "kind": "decision",
+   "text": "The control thread reports to the systemd watchdog, which restarts the service after 120 seconds of silence.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "On SIGTERM the service must close all valves and finish within 10 seconds.",
+   "why": "systemd kills it shortly afterwards during updates and reboots."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two copies of the service ran side by side on 19 August after someone started it by hand, and they sent opposing vent commands.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "cli.py takes an exclusive lock with fcntl.flock before starting the service and exits if it is already held.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Manual commands from the CLI reach the running service through a Unix socket instead of talking to the devices themselves.",
+   "why": "Only the service knows which valves and motors are busy."
+  },
+  {
+   "kind": "fact",
+   "text": "A manual vent command overrides the climate rules for 30 minutes, after which automatic control resumes.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "A manual override never suppresses the wind or frost rules.",
+   "why": "A grower's forgotten command must not expose the house to a storm."
+  },
+  {
+   "kind": "decision",
+   "text": "Frost protection starts at 2.0 degrees and keeps all roof vents closed until the air has been above 4.0 degrees for 15 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Vents froze to their seals and a gear broke in November because the code tried to open them at minus 4 degrees.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A full vent stroke takes about 140 seconds, and climate.py estimates the position from the motor run time.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The estimated vent positions drifted by up to 20 points by September because small moves added their rounding errors.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Once a night at 03:30 each vent is driven fully closed to reset the position estimate, unless a safety rule or override is active.",
+   "why": "The motors give no position feedback."
+  },
+  {
+   "kind": "decision",
+   "text": "After a lost gateway connection, the code writes all wanted outputs again instead of assuming the old ones still hold.",
+   "why": "Outputs were found reset after the outage of 8 September."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Sensor ids were swapped at Noordhoek on 14 September because the code numbered sensors by their order in zones.json and someone re-sorted the file.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Every sensor entry in zones.json states its id and register explicitly.",
+   "why": "Order in the file must carry no meaning."
+  },
+  {
+   "kind": "constraint",
+   "text": "Two entries in zones.json may not share a sensor id or an output register; config.py checks both at load.",
+   "why": "A duplicated register opened the wrong valve on the test rig."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 23 September notify.py raised UnicodeEncodeError on the name of a Swedish recipient because the service ran with the C locale.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Open every text file in the package with an explicit encoding argument.",
+   "why": "The locale differs between the growers' controllers."
+  },
+  {
+   "kind": "decision",
+   "text": "Liquid feed pump time is computed from a calibration value in millilitres per second stored per pump in zones.json.",
+   "why": "Two pumps of the same model differed by 8 percent."
+  },
+  {
+   "kind": "procedure",
+   "text": "Recalibrate a feed pump after replacing its hose: run it for 60 seconds into a measuring jug and enter millilitres divided by 60 in zones.json.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The feed pump may run only while water is flowing in the same line.",
+   "why": "Concentrate standing in the pipe damages roots at the next start."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Feed was dosed into a stopped line on 6 October because the dosing timer continued after the run was aborted.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Aborting a run cancels all its pending timers through one shared threading.Event.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We rejected a PID controller for the vents on 13 October and kept fixed steps with a 3-minute settling pause.",
+   "why": "Growers can follow the steps, and tuning a PID per house would need weeks."
+  },
+  {
+   "kind": "fact",
+   "text": "A house reacts to a vent change with a delay of roughly 4 to 6 minutes, measured at Noordhoek in October.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The false wind alarms of October passed the software filter because it only limited the maximum value and not the rate of change.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To reproduce a field bug, replay the site's readings file through FakeGateway on a laptop before trying anything on the rig.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Versions are numbered year.month.patch, such as 2026.11.2, and the status subcommand prints the running one.",
+   "why": "Support calls often began with guessing which version a site had."
+  },
+  {
+   "kind": "procedure",
+   "text": "A release is installed at one site and watched for 48 hours before it goes to the other growers.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Updates must be installable without internet access, so each release ships with all wheels in one archive.",
+   "why": "Some controllers sit on networks without an outside connection."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An update on 3 November failed because the archive held a wheel built for x86 and not for the ARM processor of the Raspberry Pi.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "README.md lists every key of zones.json with unit and default, and a test fails when a key in config.py is missing there.",
+   "why": "The documentation had fallen five keys behind by November."
+  },
+  {
+   "kind": "decision",
+   "text": "We split the 700-line function run_cycle into separate steps for reading, deciding and acting on 18 November.",
+   "why": "Only the deciding step needs extensive tests, and it now has no side effects."
+  },
+  {
+   "kind": "fact",
+   "text": "A complete control cycle at the largest site took 4.2 seconds on 2 December, of which 3.1 were spent waiting for the gateway.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Van Dalen Tomatoes in Naaldwijk signed on 9 June 2026 for four zones in heated houses. Their contact for contracts is Marloes van Dalen.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Bakker Herbs in Boskoop grows in two unheated tunnels and has been a customer since 22 June 2026. Willem Bakker reads e-mail only in the evening.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Peeters Peppers near Mechelen is our first customer in Belgium; the site went live on 18 August 2026 with three zones.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We turned down the request from Moreau Orchids on 2 July 2026 to control their fogging system.",
+   "why": "It would have needed about 15 days of work for a single customer."
+  },
+  {
+   "kind": "fact",
+   "text": "Kwekerij De Linde pays 185 euros a month for support, invoiced quarterly. Their bookkeeper is Anouk Smit.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Visitors at Moreau Orchids must change into the site's own overshoes and disinfect their hands before entering any house.",
+   "why": "The grower lost a batch to a bacterial infection in spring 2026."
+  },
+  {
+   "kind": "procedure",
+   "text": "Before driving to Peeters Peppers, send the visitor's name and number plate to Tom Peeters one working day ahead. The gate does not open for unannounced cars.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The night foreman at Van Dalen Tomatoes is Karim El Idrissi; he works Sunday to Thursday from 22:00 to 6:00.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Femke de Wit became the single contact for customer complaints on 1 July 2026.",
+   "why": "Lindqvist had received two different answers to the same complaint in June."
+  },
+  {
+   "kind": "fact",
+   "text": "Lindqvist Roses renewed its contract on 14 September 2026 for two years at 4,800 euros a year.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Support case 112 (Bakker Herbs, 3 July 2026): the wall panel stayed dark because its 12 V power supply had failed. We swapped it the same day.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "In support case 118 the Noordhoek dashboard showed gaps on 16 July 2026 because the SD card of the controller was 98 percent full of system journal files.",
+   "why": "The journal had no size limit."
+  },
+  {
+   "kind": "decision",
+   "text": "The system journal on every new controller image is capped at 200 MB, decided on 20 July 2026.",
+   "why": "A full SD card caused the gaps at Noordhoek."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The vent motor in zone b1 at Van Dalen stalled on 29 July 2026 because a tie wire had wrapped around the rack.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Peeters lost the gateway connection every afternoon in late August because the network switch sat in direct sun and reached over 60 degrees.",
+   "why": "The switch was mounted behind a south-facing pane."
+  },
+  {
+   "kind": "procedure",
+   "text": "For every support call, open a ticket before hanging up and note the site, zone, time of the call and what the caller saw in their own words.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Between June and November 2026 we logged 74 support tickets, 31 of them from Van Dalen Tomatoes.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Temperature readings at De Linde jumped by 8 degrees on 5 August 2026 because a sensor had been hung directly under a new grow lamp.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The pump at Bakker Herbs tripped its breaker twice on 11 August 2026 because a worn seal let water into the terminal box.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Support visits more than 100 km from Delft are planned in pairs of customers where possible, agreed at the meeting of 24 August 2026.",
+   "why": "Travel had cost 1,340 euros in July alone."
+  },
+  {
+   "kind": "fact",
+   "text": "The team meets every Monday at 9:30 in the Delft office; Sanne Vermeer takes the minutes.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Once a month, on the last Thursday, we go through open support tickets with Ruud Jansen from installation partner Jansen Techniek.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "At the planning meeting of 7 September 2026 we put the mobile app on hold until at least the end of the year.",
+   "why": "Only two of six growers asked for it."
+  },
+  {
+   "kind": "fact",
+   "text": "Jansen Techniek does our cabinet wiring in the Westland area and charges 68 euros an hour plus 0.35 euros per kilometre.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Work inside a mains-voltage cabinet at a customer is done only by a certified electrician from Jansen Techniek or, in Belgium, from Elektro Claes.",
+   "why": "Our own staff are not certified and our insurance would not cover it."
+  },
+  {
+   "kind": "fact",
+   "text": "Elektro Claes in Willebroek became our electrical partner for Belgium on 28 July 2026; the contact is Dries Claes.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Pieter Mulder joined on 3 August 2026 to do installations and first-line support. He works Monday, Tuesday, Thursday and Friday.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Aylin Demir handles purchasing and invoices; orders above 500 euros need her approval before they are sent.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Put planned site visits in the shared calendar with the customer name first and the travelling person's initials last, at least two days ahead.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We stopped visiting customers on Friday afternoons for non-urgent work from 1 September 2026.",
+   "why": "Traffic around the Westland made three visits run past 19:00."
+  },
+  {
+   "kind": "fact",
+   "text": "The Grafana server for all sites is a virtual machine named mon-01, rented from Nordrack in Amsterdam for 24 euros a month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "mon-01 has 4 virtual cores, 8 GB of memory and an 80 GB disk; on 1 December 2026 the disk was 46 percent full.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Install operating system patches on mon-01 on the second Wednesday of the month after 20:00 and check afterwards that every site has sent data within 10 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Grafana was unreachable for three hours on 12 October 2026 because the TLS certificate of mon-01 had expired; the renewal timer had never been enabled.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We monitor mon-01 itself with an external uptime check that mails Sanne, since 14 October 2026.",
+   "why": "We only learned of the certificate outage from a customer."
+  },
+  {
+   "kind": "fact",
+   "text": "The domain used for our servers is registered until 17 December 2027 and was renewed by Aylin on 10 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The controller at site Zuid is an industrial PC in the boiler room, host name gh-zuid-01, installed on 16 June 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "New installations from October 2026 get an industrial PC with an SSD instead of a Raspberry Pi with an SD card.",
+   "why": "Two SD cards failed during the summer."
+  },
+  {
+   "kind": "constraint",
+   "text": "Controller cabinets must not be mounted on the wall shared with a fertiliser store.",
+   "why": "Vapour corroded the terminals at De Linde within eight months."
+  },
+  {
+   "kind": "procedure",
+   "text": "Label every new controller with its host name, the site and our support phone number before it leaves the Delft workshop.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "We keep two pre-imaged spare controllers on shelf 2 in the Delft workshop.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When a spare controller leaves the workshop, note its serial number and destination in the hardware sheet and order a replacement the same week.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Every new installation gets a small UPS rated for at least 20 minutes, decided on 14 September 2026.",
+   "why": "The power cut of 8 September showed that controller and gateway stop at once."
+  },
+  {
+   "kind": "fact",
+   "text": "The UPS units cost 129 euros each; six were ordered on 21 September 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "At each autumn service visit, measure the gateway buffer battery and replace it if it reads below 2.8 V.",
+   "why": "An empty battery is only noticed after a power cut."
+  },
+  {
+   "kind": "fact",
+   "text": "The soil moisture probes come from Agrisense in Wageningen and have a two-year warranty from the delivery date.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Four soil probes delivered in May 2026 failed within ten weeks because the cable gland was not sealed; Agrisense replaced them free of charge.",
+   "why": "A production fault in one batch."
+  },
+  {
+   "kind": "constraint",
+   "text": "Sensor cable runs are limited to 50 m; longer distances need a second junction box with its own converter.",
+   "why": "At 70 m in Peeters' third house the readings dropped out."
+  },
+  {
+   "kind": "procedure",
+   "text": "Mount temperature sensors in their white radiation shield at crop height, never against a gutter post or heating pipe.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A replacement vent motor from Ridder Parts takes about three weeks; we keep one spare in Delft besides the motor on the test rig.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The weather station on mast 1 at Noordhoek was installed on 30 June 2026 and sits 6 m above the ridge.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Clean the rain sensors at all sites during the spring and autumn service visits with water and a soft cloth, without solvents.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The rain sensor at Bakker Herbs reported rain on dry days in September because bird droppings bridged the contacts.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We fit bird spikes next to every rain sensor from 5 October 2026.",
+   "why": "Bird droppings caused false rain at Bakker Herbs."
+  },
+  {
+   "kind": "fact",
+   "text": "The mobile router at Bakker Herbs uses a data SIM with 5 GB a month for 9 euros, because the tunnels have no fixed internet line.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Van Dalen's IT supplier allows our equipment only on its own network segment and needs five working days' notice to open a port.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "IT at Van Dalen is run by Westnet Services; the contact there is Joris Kuiper.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a new installation, ask the grower for a floor plan with zones, valves and the position of the fuse box, and check it on site before drilling.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Installations are not started in weeks when the grower is planting, agreed with sales on 31 August 2026.",
+   "why": "At De Linde the planting crew and our installers blocked each other for a day."
+  },
+  {
+   "kind": "fact",
+   "text": "A standard installation of three zones takes two people two days, plus half a day of instruction for the grower.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "We charge 2,450 euros for installing a three-zone site and 420 euros for each further zone, price list of 1 October 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Quotes are valid for 30 days, down from 60, since 1 October 2026.",
+   "why": "Hardware prices changed twice while quotes were open."
+  },
+  {
+   "kind": "fact",
+   "text": "Hardware for a typical three-zone installation cost us 1,370 euros in the third quarter of 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team's car is a leased electric van at 610 euros a month; the lease started on 1 June 2026.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The van reaches about 230 km in winter, so a round trip to Peeters needs a charging stop.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Hand in travel receipts to Aylin by the fifth day of the following month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The hardware budget for 2026 is 28,000 euros; by 30 November we had spent 23,600.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We do not lend hardware to customers free of charge for more than four weeks; after that it is invoiced.",
+   "why": "Two loaned sensors at Moreau Orchids were forgotten for five months."
+  },
+  {
+   "kind": "fact",
+   "text": "Our liability insurance is with Delta Assurantie and costs 1,150 euros a year; damage claims must be reported within 48 hours.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Van Dalen claimed 900 euros for wilted seedlings in August 2026; the insurer closed the case without payment because the irrigation had been switched off by hand.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Delft office is on the first floor of Rotterdamseweg 183; the workshop is on the ground floor of the same building.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Office rent including energy is 1,480 euros a month from 1 July 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The last person to leave the workshop switches off the soldering station and the test rig's power strip and locks the side door.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "No lithium batteries are charged in the workshop overnight.",
+   "why": "A condition of the landlord's fire insurance."
+  },
+  {
+   "kind": "fact",
+   "text": "The office alarm code is changed by Aylin whenever someone leaves the team; it was last changed on 2 November 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The support phone is a separate mobile that rotates between Pieter, Femke and Sanne, handed over on Mondays after the team meeting.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Whoever carries the support phone at night gets a fixed allowance of 150 euros per week, from 1 October 2026.",
+   "why": "Night calls had been unpaid and nobody volunteered."
+  },
+  {
+   "kind": "procedure",
+   "text": "Hand over the support phone with a short note on every open ticket and any site with work planned that week.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office is closed from 24 December 2026 up to and including 1 January; the support phone stays staffed.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Jonas Brandt is on parental leave on Wednesdays from 7 October 2026 until the end of the year.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Ines Carvalho is a horticultural adviser from outside the company and bills us 95 euros an hour.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "At the user day on 6 October 2026 at Noordhoek, 11 growers attended; the most requested item was a weekly summary by e-mail.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We plan the next user day for June instead of October.",
+   "why": "Several growers said autumn 2026 clashed with their replanting."
+  },
+  {
+   "kind": "fact",
+   "text": "The owner of Noordhoek is Hendrik Noordhoek; his daughter Lotte manages the daily work in the houses.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Noordhoek does not allow any work on the pump room between 5:00 and 8:00.",
+   "why": "That is when their main watering and filling run."
+  },
+  {
+   "kind": "fact",
+   "text": "Site Zuid belongs to the Verhoef family and grows cucumbers in 1.8 hectares under glass.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Zuid reported dead readings on 23 September 2026 because a forklift had torn the sensor cable at the door of the middle house.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "At customer sites, run new cables at least 2.5 m above the floor or inside steel conduit wherever carts and forklifts pass.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "De Linde grows pot plants in Aalsmeer; Gerda van der Linde is the person who may approve extra costs.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Customer instruction is given in Dutch by default, with an English sheet for seasonal staff.",
+   "why": "At Van Dalen the night crew could not follow the Dutch notes."
+  },
+  {
+   "kind": "procedure",
+   "text": "After an installation, have the grower open and close one valve and one vent by hand while we watch, and record the date on the handover form.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The signed handover forms are kept in the green binder in the Delft office and scanned into the customer folder.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Peeters requires all written instructions and invoices in Dutch and a purchase order number on every invoice.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The October 2026 invoice to Peeters went unpaid for seven weeks because the purchase order number was missing.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Moreau Orchids in Honselersdijk has two zones and prefers contact by e-mail; Claire Moreau answers within a day.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We added a yearly service visit to all new contracts from 1 September 2026 at 340 euros.",
+   "why": "Unplanned visits for dirty sensors were eating support hours."
+  },
+  {
+   "kind": "fact",
+   "text": "The autumn service round ran from 12 to 30 October 2026 and covered all seven sites.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The seven sites are Noordhoek, Zuid, Lindqvist, Van Dalen, Bakker, De Linde and Peeters; Moreau is scheduled but its contract covers monitoring only.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Take the spare-parts crate to every service visit and restock it from the workshop on the day you return.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Lindqvist Roses is in De Kwakel; the head grower is Sofia Lindqvist and her deputy is Mark Hoekstra.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Lindqvist called on 15 November 2026 about a vent that stayed shut; a manual switch in the cabinet had been left on HAND by a cleaner.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We stick a warning label beside every HAND/AUTO key switch, decided on 16 November 2026.",
+   "why": "A cleaner at Lindqvist left a vent on manual unnoticed."
+  },
+  {
+   "kind": "fact",
+   "text": "The test sensor simulator was bought on 19 June 2026 for 640 euros.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Report a broken part of the test rig to Jonas the same day and hang a red tag on it.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our hardware sheet listed 38 humidity sensors in service on 1 December 2026, nine of them older than three years.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Humidity sensors older than three years are replaced during the spring service round instead of waiting for failure.",
+   "why": "Older units made up most sensor tickets in 2026."
+  },
+  {
+   "kind": "fact",
+   "text": "Agrisense announced on 4 November 2026 a price rise of 6 percent on all probes from the new year.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We ordered 40 soil probes on 18 November 2026 to build stock.",
+   "why": "Buying before the Agrisense price rise saves about 290 euros."
+  },
+  {
+   "kind": "fact",
+   "text": "The roadmap meeting on 7 December 2026 set three aims for the first quarter: the weekly summary e-mail, onboarding Moreau and a second Belgian customer.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A grower near Sint-Katelijne-Waver, Jef Wouters, asked for a quote for five zones on 27 November 2026; Femke sent it on 3 December.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We do not take customers more than 150 km from Delft unless a local electrical partner is in place.",
+   "why": "Without one a cabinet fault cannot be fixed the same day."
+  },
+  {
+   "kind": "constraint",
+   "text": "Customer site data may be shown to another grower only with written consent, including screenshots at the user day.",
+   "why": "Van Dalen's contract says so and we apply it to everyone."
+  },
+  {
+   "kind": "procedure",
+   "text": "When a customer ends their contract, collect the controller within 30 days, hand over their data files on a USB stick and remove the site from Grafana.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The stationery and coffee supplier delivers to the office every other Thursday; Sanne adds items to the order until Tuesday noon.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "All four field staff renewed their first-aid certificates on 26 November 2026 in Rijswijk.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Nobody works alone on a roof at a customer site; a second person stays on the ground.",
+   "why": "Greenhouse glazing can break under a misplaced step."
+  },
+  {
+   "kind": "procedure",
+   "text": "Before roof work on a weather station, ask the grower to block the roof vents in that bay and confirm it by phone.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team Christmas lunch was held on 18 December 2026 at a restaurant on the Delft market square and cost 385 euros.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Year-end stock counting in the workshop is done on 22 December rather than in January.",
+   "why": "The accountant wants the figures with the 2026 books."
+  }
+ ]
+}

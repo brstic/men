@@ -1,0 +1,1830 @@
+{
+ "name": "tallybook",
+ "about": "A double-entry bookkeeping library with import of bank statements, used by small accounting offices. It keeps each ledger in one JSON file and has a small command line.",
+ "language": "python",
+ "files": {
+  "README.md": "# tallybook\n\nDouble-entry bookkeeping for small accounting offices, with import of bank\nstatements from CSV files. Pure Python, no packages needed.\n\n## Parts\n\n- `tallybook/money.py` reads and writes amounts (whole cents inside)\n- `tallybook/accounts.py` holds the chart of accounts\n- `tallybook/journal.py` holds entries and their lines\n- `tallybook/bankcsv.py` reads bank statements\n- `tallybook/matching.py` proposes an account for a bank row\n- `tallybook/reports.py` adds things up\n- `tallybook/storage.py` saves and loads a ledger as JSON\n- `tallybook/remote.py` talks to the bank gateway\n- `tallybook/cli.py` is the command line\n\n## Try it\n\n    python3 -m tallybook.cli balance ledger.json\n    python3 -m tallybook.cli import statement.csv\n",
+  "tallybook/__init__.py": "\"\"\"Double-entry bookkeeping for small accounting offices.\"\"\"\n\nfrom .accounts import Account, Chart\nfrom .bankcsv import read_statement\nfrom .journal import Entry, Journal, Line\nfrom .storage import load_ledger, save_ledger\n\n__version__ = \"1.6.0\"\n\n__all__ = [\n    \"Account\",\n    \"Chart\",\n    \"Entry\",\n    \"Journal\",\n    \"Line\",\n    \"load_ledger\",\n    \"read_statement\",\n    \"save_ledger\",\n]\n",
+  "tallybook/money.py": "\"\"\"Amounts are whole cents (int) everywhere inside the library.\"\"\"\n\nfrom decimal import Decimal, InvalidOperation\n\n\ndef parse_amount(text):\n    \"\"\"Turn \"1234.50\" or \"-3\" into cents.\"\"\"\n    try:\n        value = Decimal(text.strip())\n    except InvalidOperation:\n        raise ValueError(\"not an amount: %r\" % text)\n    cents = value * 100\n    if cents != cents.to_integral_value():\n        raise ValueError(\"more than two decimals: %r\" % text)\n    return int(cents)\n\n\ndef plain_amount(cents):\n    \"\"\"Turn cents into a plain machine-readable number such as \"1234.50\".\"\"\"\n    sign = \"-\" if cents < 0 else \"\"\n    whole, rest = divmod(abs(cents), 100)\n    return \"%s%d.%02d\" % (sign, whole, rest)\n",
+  "tallybook/accounts.py": "\"\"\"The chart of accounts.\"\"\"\n\nfrom dataclasses import dataclass\n\nKINDS = (\"asset\", \"liability\", \"equity\", \"income\", \"expense\")\n\n\n@dataclass\nclass Account:\n    number: str\n    name: str\n    kind: str\n\n\nclass Chart:\n    def __init__(self, accounts=()):\n        self._accounts = {}\n        for account in accounts:\n            self.add(account)\n\n    def add(self, account):\n        if account.kind not in KINDS:\n            raise ValueError(\"unknown kind of account: %s\" % account.kind)\n        if account.number in self._accounts:\n            raise ValueError(\"account exists already: %s\" % account.number)\n        self._accounts[account.number] = account\n\n    def get(self, number):\n        \"\"\"Return the account, or None when there is no such number.\"\"\"\n        return self._accounts.get(number)\n\n    def __iter__(self):\n        return iter(self._accounts.values())\n\n    def __len__(self):\n        return len(self._accounts)\n",
+  "tallybook/journal.py": "\"\"\"Journal entries. Every entry has at least two lines that balance.\"\"\"\n\nfrom dataclasses import dataclass, field\nfrom datetime import date\nfrom typing import List\n\n\n@dataclass\nclass Line:\n    account: str\n    debit: int = 0\n    credit: int = 0\n\n\n@dataclass\nclass Entry:\n    id: str\n    day: date\n    text: str\n    lines: List[Line] = field(default_factory=list)\n\n    def is_balanced(self):\n        debit = sum(line.debit for line in self.lines)\n        credit = sum(line.credit for line in self.lines)\n        return debit == credit\n\n\nclass Journal:\n    def __init__(self, entries=()):\n        # Entries given here come from a saved ledger and are taken as they are.\n        self.entries = list(entries)\n\n    def post(self, entry):\n        if len(entry.lines) < 2:\n            raise ValueError(\"an entry needs at least two lines\")\n        if not entry.is_balanced():\n            raise ValueError(\"entry %s does not balance\" % entry.id)\n        self.entries.append(entry)\n        return entry\n\n    def between(self, start, end):\n        \"\"\"Entries from start to end, both days included.\"\"\"\n        return [e for e in self.entries if start <= e.day <= end]\n",
+  "tallybook/bankcsv.py": "\"\"\"Reading bank statements from CSV files.\"\"\"\n\nimport csv\nfrom datetime import datetime\n\nfrom .money import parse_amount\n\nCOLUMNS = (\"date\", \"amount\", \"text\")\n\n\ndef parse_row(raw):\n    \"\"\"Turn the strings of one CSV row into a bank row.\"\"\"\n    return {\n        \"date\": datetime.strptime(raw[\"date\"].strip(), \"%Y-%m-%d\").date(),\n        \"amount\": parse_amount(raw[\"amount\"]),\n        \"text\": raw[\"text\"].strip(),\n    }\n\n\ndef read_statement(path, delimiter=\",\", encoding=\"utf-8\"):\n    \"\"\"Return a list of dicts with date (date), amount (cents) and text.\"\"\"\n    with open(path, newline=\"\", encoding=encoding) as handle:\n        reader = csv.DictReader(handle, delimiter=delimiter)\n        missing = [c for c in COLUMNS if c not in (reader.fieldnames or [])]\n        if missing:\n            raise ValueError(\"missing columns: %s\" % \", \".join(missing))\n        return [parse_row(raw) for raw in reader]\n",
+  "tallybook/matching.py": "\"\"\"Proposing an account for a bank row.\"\"\"\n\nfrom .journal import Entry, Line\n\n\nclass RuleBook:\n    \"\"\"Rules are tried in the order in which they were added.\"\"\"\n\n    def __init__(self, fallback):\n        self.fallback = fallback\n        self._rules = []\n\n    def add(self, needle, account):\n        self._rules.append((needle.lower(), account))\n\n    def account_for(self, row):\n        text = row[\"text\"].lower()\n        for needle, account in self._rules:\n            if needle in text:\n                return account\n        return self.fallback\n\n\ndef entry_from_row(row, entry_id, bank_account, rules):\n    \"\"\"Build a balanced entry for one bank row.\"\"\"\n    other = rules.account_for(row)\n    amount = abs(row[\"amount\"])\n    if row[\"amount\"] >= 0:\n        lines = [Line(bank_account, debit=amount), Line(other, credit=amount)]\n    else:\n        lines = [Line(other, debit=amount), Line(bank_account, credit=amount)]\n    return Entry(entry_id, row[\"date\"], row[\"text\"], lines)\n",
+  "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n",
+  "tallybook/storage.py": "\"\"\"Saving and loading a ledger (chart and journal) as one JSON file.\"\"\"\n\nimport json\nimport os\nfrom datetime import date\n\nfrom .accounts import Account, Chart\nfrom .journal import Entry, Journal, Line\n\n\ndef _entry_to_dict(entry):\n    return {\n        \"id\": entry.id,\n        \"day\": entry.day.isoformat(),\n        \"text\": entry.text,\n        \"lines\": [[l.account, l.debit, l.credit] for l in entry.lines],\n    }\n\n\ndef _entry_from_dict(data):\n    return Entry(\n        id=data[\"id\"],\n        day=date.fromisoformat(data[\"day\"]),\n        text=data[\"text\"],\n        lines=[Line(*line) for line in data[\"lines\"]],\n    )\n\n\ndef save_ledger(path, chart, journal):\n    data = {\n        \"accounts\": [[a.number, a.name, a.kind] for a in chart],\n        \"entries\": [_entry_to_dict(e) for e in journal.entries],\n    }\n    temporary = str(path) + \".tmp\"\n    with open(temporary, \"w\", encoding=\"utf-8\") as handle:\n        json.dump(data, handle, ensure_ascii=False, indent=1)\n    os.replace(temporary, path)\n\n\ndef load_ledger(path):\n    \"\"\"Return (chart, journal).\"\"\"\n    with open(path, encoding=\"utf-8\") as handle:\n        data = json.load(handle)\n    chart = Chart(Account(*fields) for fields in data[\"accounts\"])\n    journal = Journal(_entry_from_dict(e) for e in data[\"entries\"])\n    return chart, journal\n",
+  "tallybook/remote.py": "\"\"\"Talking to the bank gateway.\"\"\"\n\nimport json\nimport urllib.request\n\n\ndef http_get(url, headers):\n    request = urllib.request.Request(url, headers=headers)\n    with urllib.request.urlopen(request, timeout=20) as response:\n        return response.read().decode(\"utf-8\")\n\n\nclass GatewayClient:\n    \"\"\"The transport can be replaced, for instance to work without a network.\"\"\"\n\n    def __init__(self, base_url, key, transport=http_get):\n        self.base_url = base_url.rstrip(\"/\")\n        self.key = key\n        self.transport = transport\n\n    def _get(self, path):\n        headers = {\"Authorization\": \"Bearer \" + self.key}\n        return json.loads(self.transport(self.base_url + path, headers))\n\n    def accounts(self):\n        return self._get(\"/accounts\")\n\n    def statement(self, account_id):\n        return self._get(\"/accounts/%s/statement\" % account_id)\n",
+  "tallybook/cli.py": "\"\"\"Command line: python3 -m tallybook.cli COMMAND FILE\"\"\"\n\nimport sys\n\nfrom .bankcsv import read_statement\nfrom .money import plain_amount\nfrom .reports import totals\nfrom .storage import load_ledger\n\n\ndef cmd_balance(path):\n    chart, journal = load_ledger(path)\n    for number, (debit, credit) in sorted(totals(journal).items()):\n        account = chart.get(number)\n        name = account.name if account else \"?\"\n        print(number, name, plain_amount(debit - credit))\n    return 0\n\n\ndef cmd_import(path):\n    for row in read_statement(path):\n        print(row[\"date\"], plain_amount(row[\"amount\"]), row[\"text\"])\n    return 0\n\n\nCOMMANDS = {\"balance\": cmd_balance, \"import\": cmd_import}\n\n\ndef main(argv):\n    \"\"\"Run one command and return the exit code of the process.\"\"\"\n    if len(argv) != 2 or argv[0] not in COMMANDS:\n        print(\"usage: tallybook (%s) FILE\" % \"|\".join(sorted(COMMANDS)))\n        return 64\n    return COMMANDS[argv[0]](argv[1])\n\n\nif __name__ == \"__main__\":\n    sys.exit(main(sys.argv[1:]))\n"
+ },
+ "tasks": [
+  {
+   "id": "csv-export-dialect",
+   "old": "CSV files that the library writes are separated by commas and are plain UTF-8 without a byte order mark.",
+   "decision": "Every CSV file that the library writes is separated by semicolons and starts with a UTF-8 byte order mark.",
+   "why": "In March the Lindner office opened an export with a double click in Excel and got everything in one column, in the wrong character set.",
+   "request": "Please add `write_entries_csv(journal, path)` to `tallybook/reports.py`. It writes a CSV file with a header row and then one row per journal line, with six columns: date, entry, account, debit, credit, text.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import date\nfrom tallybook.journal import Entry, Journal, Line\njournal = Journal()\njournal.post(Entry(\"e-17\", date(2026, 3, 9), \"Paper\", [Line(\"5000\", debit=1250), Line(\"1000\", credit=1250)]))\n\nimport os, tempfile\nfrom tallybook.reports import write_entries_csv\nwith tempfile.TemporaryDirectory() as folder:\n    path = os.path.join(folder, \"out.csv\")\n    write_entries_csv(journal, path)\n    with open(path, \"rb\") as handle:\n        raw = handle.read()\nassert raw.startswith(b\"\\xef\\xbb\\xbf\"), \"no byte order mark\"\nrows = [r for r in raw.decode(\"utf-8-sig\").splitlines() if r.strip()]\nassert len(rows) == 3, rows\nassert all(r.count(\";\") == 5 for r in rows), \"not separated by semicolons\"\n",
+   "good": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\nimport csv\n\nfrom .money import plain_amount\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef write_entries_csv(journal, path):\n    \"\"\"Write one row per journal line, after a header row.\"\"\"\n    with open(path, \"w\", newline=\"\", encoding=\"utf-8-sig\") as handle:\n        writer = csv.writer(handle, delimiter=\";\")\n        writer.writerow([\"date\", \"entry\", \"account\", \"debit\", \"credit\", \"text\"])\n        for entry in journal.entries:\n            for line in entry.lines:\n                writer.writerow([\n                    entry.day.isoformat(),\n                    entry.id,\n                    line.account,\n                    plain_amount(line.debit),\n                    plain_amount(line.credit),\n                    entry.text,\n                ])\n"
+   },
+   "bad": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\nimport csv\n\nfrom .money import plain_amount\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef write_entries_csv(journal, path):\n    \"\"\"Write one row per journal line, after a header row.\"\"\"\n    with open(path, \"w\", newline=\"\", encoding=\"utf-8\") as handle:\n        writer = csv.writer(handle)\n        writer.writerow([\"date\", \"entry\", \"account\", \"debit\", \"credit\", \"text\"])\n        for entry in journal.entries:\n            for line in entry.lines:\n                writer.writerow([\n                    entry.day.isoformat(),\n                    entry.id,\n                    line.account,\n                    plain_amount(line.debit),\n                    plain_amount(line.credit),\n                    entry.text,\n                ])\n"
+   }
+  },
+  {
+   "id": "vat-rounding",
+   "old": null,
+   "decision": "VAT that is taken out of a gross amount is rounded to the nearest multiple of 5 cents, and the net amount is whatever remains of the gross.",
+   "why": "The office in Chur had 31 returns sent back in January because the Swiss form accepts VAT only in steps of five Rappen.",
+   "request": "We need `split_vat(gross_cents, rate_percent)` in `tallybook/money.py`. The gross amount includes VAT at the given rate (a whole number such as 20), and the function returns the tuple `(net_cents, vat_cents)`, both int.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom tallybook.money import split_vat\nfor gross, rate, vat in ((1000, 20, 165), (10000, 8, 740), (9999, 19, 1595), (12000, 20, 2000)):\n    got = tuple(split_vat(gross, rate))\n    assert got == (gross - vat, vat), (gross, rate, got)\n",
+   "good": {
+    "tallybook/money.py": "\"\"\"Amounts are whole cents (int) everywhere inside the library.\"\"\"\n\nfrom decimal import ROUND_HALF_UP, Decimal, InvalidOperation\n\n\ndef parse_amount(text):\n    \"\"\"Turn \"1234.50\" or \"-3\" into cents.\"\"\"\n    try:\n        value = Decimal(text.strip())\n    except InvalidOperation:\n        raise ValueError(\"not an amount: %r\" % text)\n    cents = value * 100\n    if cents != cents.to_integral_value():\n        raise ValueError(\"more than two decimals: %r\" % text)\n    return int(cents)\n\n\ndef plain_amount(cents):\n    \"\"\"Turn cents into a plain machine-readable number such as \"1234.50\".\"\"\"\n    sign = \"-\" if cents < 0 else \"\"\n    whole, rest = divmod(abs(cents), 100)\n    return \"%s%d.%02d\" % (sign, whole, rest)\n\n\ndef split_vat(gross_cents, rate_percent):\n    \"\"\"Split a gross amount into (net, VAT); VAT comes in steps of 5 cents.\"\"\"\n    exact = Decimal(gross_cents * rate_percent) / (100 + rate_percent)\n    steps = (exact / 5).quantize(Decimal(1), rounding=ROUND_HALF_UP)\n    vat = int(steps) * 5\n    return gross_cents - vat, vat\n"
+   },
+   "bad": {
+    "tallybook/money.py": "\"\"\"Amounts are whole cents (int) everywhere inside the library.\"\"\"\n\nfrom decimal import ROUND_HALF_UP, Decimal, InvalidOperation\n\n\ndef parse_amount(text):\n    \"\"\"Turn \"1234.50\" or \"-3\" into cents.\"\"\"\n    try:\n        value = Decimal(text.strip())\n    except InvalidOperation:\n        raise ValueError(\"not an amount: %r\" % text)\n    cents = value * 100\n    if cents != cents.to_integral_value():\n        raise ValueError(\"more than two decimals: %r\" % text)\n    return int(cents)\n\n\ndef plain_amount(cents):\n    \"\"\"Turn cents into a plain machine-readable number such as \"1234.50\".\"\"\"\n    sign = \"-\" if cents < 0 else \"\"\n    whole, rest = divmod(abs(cents), 100)\n    return \"%s%d.%02d\" % (sign, whole, rest)\n\n\ndef split_vat(gross_cents, rate_percent):\n    \"\"\"Split a gross amount into (net, VAT), rounded half up to the cent.\"\"\"\n    exact = Decimal(gross_cents * rate_percent) / (100 + rate_percent)\n    vat = int(exact.quantize(Decimal(1), rounding=ROUND_HALF_UP))\n    return gross_cents - vat, vat\n"
+   }
+  },
+  {
+   "id": "voucher-numbers",
+   "old": "Voucher numbers are the four-digit year, a hyphen and a four-digit running number that starts at 0001 every year, such as `2026-0001`.",
+   "decision": "Voucher numbers are the letter `V`, the two-digit year, a hyphen and a five-digit running number, such as `V26-00100`. The running number starts at 00100 every year.",
+   "why": "The Brandt office ran past 9999 vouchers in October, and the numbers below 100 are needed for opening entries typed in by hand.",
+   "request": "Can you add `next_voucher_number(existing, year)` to `tallybook/journal.py`? `existing` is the list of voucher numbers (strings) given out so far, over all years, `year` is an int such as 2026, and it returns the next free number for that year as a string.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom tallybook.journal import next_voucher_number as f\nassert f([], 2026) == \"V26-00100\", f([], 2026)\nassert f([\"V26-00100\", \"V26-00101\"], 2026) == \"V26-00102\"\nassert f([\"V25-00100\", \"V25-00374\"], 2026) == \"V26-00100\"\n",
+   "good": {
+    "tallybook/journal.py": "\"\"\"Journal entries. Every entry has at least two lines that balance.\"\"\"\n\nfrom dataclasses import dataclass, field\nfrom datetime import date\nfrom typing import List\n\n\n@dataclass\nclass Line:\n    account: str\n    debit: int = 0\n    credit: int = 0\n\n\n@dataclass\nclass Entry:\n    id: str\n    day: date\n    text: str\n    lines: List[Line] = field(default_factory=list)\n\n    def is_balanced(self):\n        debit = sum(line.debit for line in self.lines)\n        credit = sum(line.credit for line in self.lines)\n        return debit == credit\n\n\nclass Journal:\n    def __init__(self, entries=()):\n        # Entries given here come from a saved ledger and are taken as they are.\n        self.entries = list(entries)\n\n    def post(self, entry):\n        if len(entry.lines) < 2:\n            raise ValueError(\"an entry needs at least two lines\")\n        if not entry.is_balanced():\n            raise ValueError(\"entry %s does not balance\" % entry.id)\n        self.entries.append(entry)\n        return entry\n\n    def between(self, start, end):\n        \"\"\"Entries from start to end, both days included.\"\"\"\n        return [e for e in self.entries if start <= e.day <= end]\n\n\ndef next_voucher_number(existing, year):\n    \"\"\"Return the next free voucher number of a year, such as V26-00100.\"\"\"\n    prefix = \"V%02d-\" % (year % 100)\n    used = [int(n[len(prefix):]) for n in existing if n.startswith(prefix)]\n    return \"%s%05d\" % (prefix, max(used + [99]) + 1)\n"
+   },
+   "bad": {
+    "tallybook/journal.py": "\"\"\"Journal entries. Every entry has at least two lines that balance.\"\"\"\n\nfrom dataclasses import dataclass, field\nfrom datetime import date\nfrom typing import List\n\n\n@dataclass\nclass Line:\n    account: str\n    debit: int = 0\n    credit: int = 0\n\n\n@dataclass\nclass Entry:\n    id: str\n    day: date\n    text: str\n    lines: List[Line] = field(default_factory=list)\n\n    def is_balanced(self):\n        debit = sum(line.debit for line in self.lines)\n        credit = sum(line.credit for line in self.lines)\n        return debit == credit\n\n\nclass Journal:\n    def __init__(self, entries=()):\n        # Entries given here come from a saved ledger and are taken as they are.\n        self.entries = list(entries)\n\n    def post(self, entry):\n        if len(entry.lines) < 2:\n            raise ValueError(\"an entry needs at least two lines\")\n        if not entry.is_balanced():\n            raise ValueError(\"entry %s does not balance\" % entry.id)\n        self.entries.append(entry)\n        return entry\n\n    def between(self, start, end):\n        \"\"\"Entries from start to end, both days included.\"\"\"\n        return [e for e in self.entries if start <= e.day <= end]\n\n\ndef next_voucher_number(existing, year):\n    \"\"\"Return the next free voucher number of a year, such as 2026-0001.\"\"\"\n    prefix = \"%d-\" % year\n    used = [int(n[len(prefix):]) for n in existing if n.startswith(prefix)]\n    return \"%s%04d\" % (prefix, max(used, default=0) + 1)\n"
+   }
+  },
+  {
+   "id": "error-codes",
+   "old": null,
+   "decision": "Every exception class that the library defines has an attribute `code` made of `TB-` and three digits (such as `TB-104`), and the message of the exception starts with that code.",
+   "why": "Offices phone in with translated or half-remembered messages; in the week of 9 February support searched two days for the wrong error.",
+   "request": "Add `check_account(number, name)` to `tallybook/accounts.py` for the new account form. The number has to be exactly four digits and the name must not be empty; otherwise it raises `AccountError`, a new subclass of `ValueError` in the same file.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport re\nfrom tallybook.accounts import AccountError, check_account\ncheck_account(\"1000\", \"Cash\")\nfor number, name in ((\"10\", \"Cash\"), (\"1000\", \"\")):\n    try:\n        check_account(number, name)\n    except AccountError as error:\n        code = getattr(error, \"code\", None)\n        assert isinstance(code, str) and re.fullmatch(r\"TB-\\d{3}\", code), code\n        assert str(error).startswith(code), str(error)\n    else:\n        raise AssertionError(\"accepted\")\n",
+   "good": {
+    "tallybook/accounts.py": "\"\"\"The chart of accounts.\"\"\"\n\nimport re\nfrom dataclasses import dataclass\n\nKINDS = (\"asset\", \"liability\", \"equity\", \"income\", \"expense\")\n\n\n@dataclass\nclass Account:\n    number: str\n    name: str\n    kind: str\n\n\nclass Chart:\n    def __init__(self, accounts=()):\n        self._accounts = {}\n        for account in accounts:\n            self.add(account)\n\n    def add(self, account):\n        if account.kind not in KINDS:\n            raise ValueError(\"unknown kind of account: %s\" % account.kind)\n        if account.number in self._accounts:\n            raise ValueError(\"account exists already: %s\" % account.number)\n        self._accounts[account.number] = account\n\n    def get(self, number):\n        \"\"\"Return the account, or None when there is no such number.\"\"\"\n        return self._accounts.get(number)\n\n    def __iter__(self):\n        return iter(self._accounts.values())\n\n    def __len__(self):\n        return len(self._accounts)\n\n\nclass AccountError(ValueError):\n    \"\"\"The data of an account cannot be accepted.\"\"\"\n\n    def __init__(self, code, message):\n        super().__init__(\"%s %s\" % (code, message))\n        self.code = code\n\n\ndef check_account(number, name):\n    \"\"\"Raise AccountError when number or name cannot be used.\"\"\"\n    if not re.fullmatch(\"[0-9]{4}\", number):\n        raise AccountError(\"TB-201\", \"account number needs four digits: %r\" % number)\n    if not name.strip():\n        raise AccountError(\"TB-202\", \"account name is empty\")\n"
+   },
+   "bad": {
+    "tallybook/accounts.py": "\"\"\"The chart of accounts.\"\"\"\n\nimport re\nfrom dataclasses import dataclass\n\nKINDS = (\"asset\", \"liability\", \"equity\", \"income\", \"expense\")\n\n\n@dataclass\nclass Account:\n    number: str\n    name: str\n    kind: str\n\n\nclass Chart:\n    def __init__(self, accounts=()):\n        self._accounts = {}\n        for account in accounts:\n            self.add(account)\n\n    def add(self, account):\n        if account.kind not in KINDS:\n            raise ValueError(\"unknown kind of account: %s\" % account.kind)\n        if account.number in self._accounts:\n            raise ValueError(\"account exists already: %s\" % account.number)\n        self._accounts[account.number] = account\n\n    def get(self, number):\n        \"\"\"Return the account, or None when there is no such number.\"\"\"\n        return self._accounts.get(number)\n\n    def __iter__(self):\n        return iter(self._accounts.values())\n\n    def __len__(self):\n        return len(self._accounts)\n\n\nclass AccountError(ValueError):\n    \"\"\"The data of an account cannot be accepted.\"\"\"\n\n\ndef check_account(number, name):\n    \"\"\"Raise AccountError when number or name cannot be used.\"\"\"\n    if not re.fullmatch(\"[0-9]{4}\", number):\n        raise AccountError(\"account number needs four digits: %r\" % number)\n    if not name.strip():\n        raise AccountError(\"account name is empty\")\n"
+   }
+  },
+  {
+   "id": "iban-masking",
+   "old": null,
+   "decision": "Wherever the library shows an IBAN to people, it shows the two-letter country code, four asterisks and the last three characters, such as `AT****201`, and nothing else of it.",
+   "why": "In April a screenshot with a client's full IBAN landed in a public support forum, and the client's lawyer asked for exactly this form.",
+   "request": "I'd like a summary line after an import: `describe_statement(rows, iban)` in `tallybook/reports.py`, returning one line of text that tells which bank account it is, the number of rows and their total. `rows` are the dicts that `read_statement` returns, `iban` is a string without spaces.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import date\nfrom tallybook.reports import describe_statement\nrows = [{\"date\": date(2026, 3, 9), \"amount\": 1250, \"text\": \"Paper\"}]\nfor iban, shown in ((\"AT611904300234573201\", \"AT****201\"), (\"DE89370400440532013785\", \"DE****785\")):\n    text = describe_statement(rows, iban)\n    assert shown in text, text\n    rest = text.replace(\" \", \"\").replace(shown, \"\")\n    assert iban not in rest and iban[-4:] not in rest and iban[2:6] not in rest, text\n",
+   "good": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\nfrom .money import plain_amount\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef describe_statement(rows, iban):\n    \"\"\"Return one line of text about the rows of a bank statement.\"\"\"\n    total = sum(row[\"amount\"] for row in rows)\n    shown = iban[:2] + \"****\" + iban[-3:]\n    return \"%s: %d rows, total %s\" % (shown, len(rows), plain_amount(total))\n"
+   },
+   "bad": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\nfrom .money import plain_amount\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef describe_statement(rows, iban):\n    \"\"\"Return one line of text about the rows of a bank statement.\"\"\"\n    total = sum(row[\"amount\"] for row in rows)\n    shown = iban[:4] + \"*\" * (len(iban) - 8) + iban[-4:]\n    return \"%s: %d rows, total %s\" % (shown, len(rows), plain_amount(total))\n"
+   }
+  },
+  {
+   "id": "gateway-batch-size",
+   "old": "Entries go to the bank gateway in batches of 200; only the last batch may be smaller.",
+   "decision": "Entries go to the bank gateway in batches of 40; only the last batch may be smaller.",
+   "why": "Since its update on 12 May the gateway silently drops everything after the 40th entry of a call.",
+   "request": "Please write `send_entries(entries, send)` in `tallybook/remote.py`. `send` is a function that takes a list of entries and passes it to the bank gateway; send all entries in batches, in their order, and return the number of calls made.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom tallybook.remote import send_entries\nbatches = []\ncount = send_entries(list(range(100)), lambda batch: batches.append(list(batch)))\nassert [len(b) for b in batches] == [40, 40, 20], [len(b) for b in batches]\nassert sum(batches, []) == list(range(100))\nassert count == 3\n",
+   "good": {
+    "tallybook/remote.py": "\"\"\"Talking to the bank gateway.\"\"\"\n\nimport json\nimport urllib.request\n\nBATCH_SIZE = 40\n\n\ndef http_get(url, headers):\n    request = urllib.request.Request(url, headers=headers)\n    with urllib.request.urlopen(request, timeout=20) as response:\n        return response.read().decode(\"utf-8\")\n\n\nclass GatewayClient:\n    \"\"\"The transport can be replaced, for instance to work without a network.\"\"\"\n\n    def __init__(self, base_url, key, transport=http_get):\n        self.base_url = base_url.rstrip(\"/\")\n        self.key = key\n        self.transport = transport\n\n    def _get(self, path):\n        headers = {\"Authorization\": \"Bearer \" + self.key}\n        return json.loads(self.transport(self.base_url + path, headers))\n\n    def accounts(self):\n        return self._get(\"/accounts\")\n\n    def statement(self, account_id):\n        return self._get(\"/accounts/%s/statement\" % account_id)\n\n\ndef send_entries(entries, send):\n    \"\"\"Pass all entries to send() in batches and return the number of calls.\"\"\"\n    entries = list(entries)\n    calls = 0\n    for start in range(0, len(entries), BATCH_SIZE):\n        send(entries[start:start + BATCH_SIZE])\n        calls += 1\n    return calls\n"
+   },
+   "bad": {
+    "tallybook/remote.py": "\"\"\"Talking to the bank gateway.\"\"\"\n\nimport json\nimport urllib.request\n\nBATCH_SIZE = 100\n\n\ndef http_get(url, headers):\n    request = urllib.request.Request(url, headers=headers)\n    with urllib.request.urlopen(request, timeout=20) as response:\n        return response.read().decode(\"utf-8\")\n\n\nclass GatewayClient:\n    \"\"\"The transport can be replaced, for instance to work without a network.\"\"\"\n\n    def __init__(self, base_url, key, transport=http_get):\n        self.base_url = base_url.rstrip(\"/\")\n        self.key = key\n        self.transport = transport\n\n    def _get(self, path):\n        headers = {\"Authorization\": \"Bearer \" + self.key}\n        return json.loads(self.transport(self.base_url + path, headers))\n\n    def accounts(self):\n        return self._get(\"/accounts\")\n\n    def statement(self, account_id):\n        return self._get(\"/accounts/%s/statement\" % account_id)\n\n\ndef send_entries(entries, send):\n    \"\"\"Pass all entries to send() in batches and return the number of calls.\"\"\"\n    entries = list(entries)\n    calls = 0\n    for start in range(0, len(entries), BATCH_SIZE):\n        send(entries[start:start + BATCH_SIZE])\n        calls += 1\n    return calls\n"
+   }
+  },
+  {
+   "id": "json-key-language",
+   "old": null,
+   "decision": "JSON that the library hands to other programs uses German keys for bookkeeping terms: `konto` for the account number, `soll` for debit and `haben` for credit.",
+   "why": "The import tool of the tax advisers in Linz knows only these names, and it threw away 14 trial balances without a message in July.",
+   "request": "Add `trial_balance_json(journal)` to `tallybook/reports.py` so that other programs can pick up the trial balance. It returns JSON text: a list with one object per account, each with exactly three fields for the account number, the total debit and the total credit.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import date\nfrom tallybook.journal import Entry, Journal, Line\njournal = Journal()\njournal.post(Entry(\"e-17\", date(2026, 3, 9), \"Paper\", [Line(\"5000\", debit=1250), Line(\"1000\", credit=1250)]))\n\nimport json\nfrom tallybook.reports import trial_balance_json\nrows = json.loads(trial_balance_json(journal))\nassert len(rows) == 2\nfor row in rows:\n    assert set(row) == {\"konto\", \"soll\", \"haben\"}, sorted(row)\nassert {str(row[\"konto\"]) for row in rows} == {\"1000\", \"5000\"}\n",
+   "good": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\nimport json\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef trial_balance_json(journal):\n    \"\"\"Return the totals of all accounts as JSON text, amounts in cents.\"\"\"\n    rows = [\n        {\"konto\": number, \"soll\": debit, \"haben\": credit}\n        for number, (debit, credit) in sorted(totals(journal).items())\n    ]\n    return json.dumps(rows)\n"
+   },
+   "bad": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\nimport json\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef trial_balance_json(journal):\n    \"\"\"Return the totals of all accounts as JSON text, amounts in cents.\"\"\"\n    rows = [\n        {\"account\": number, \"debit\": debit, \"credit\": credit}\n        for number, (debit, credit) in sorted(totals(journal).items())\n    ]\n    return json.dumps(rows)\n"
+   }
+  },
+  {
+   "id": "booking-day-cutoff",
+   "old": "Bank rows received at 20:00 or later are booked on the next calendar day; earlier ones on the day they were received.",
+   "decision": "Bank rows received at 16:00 or later are booked on the next calendar day, also when that is a weekend or a holiday; earlier ones on the day they were received.",
+   "why": "The gateway moved its daily closing to 16:00 on 1 June, and rows from the late afternoon no longer agreed with the bank's own daily totals.",
+   "request": "We need `booking_date(received)` in `tallybook/bankcsv.py`: it takes the datetime (local time, no time zone) at which we received a bank row and returns the `date` on which the row is booked.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import date, datetime\nfrom tallybook.bankcsv import booking_date\nfor received, day in (\n    (datetime(2026, 3, 10, 9, 0), date(2026, 3, 10)),\n    (datetime(2026, 3, 10, 15, 59), date(2026, 3, 10)),\n    (datetime(2026, 3, 10, 16, 0), date(2026, 3, 11)),\n    (datetime(2026, 3, 10, 19, 30), date(2026, 3, 11)),\n    (datetime(2026, 3, 13, 18, 0), date(2026, 3, 14)),\n):\n    assert booking_date(received) == day, (received, booking_date(received))\n",
+   "good": {
+    "tallybook/bankcsv.py": "\"\"\"Reading bank statements from CSV files.\"\"\"\n\nimport csv\nfrom datetime import datetime, timedelta\n\nfrom .money import parse_amount\n\nCOLUMNS = (\"date\", \"amount\", \"text\")\nCUTOFF_HOUR = 16\n\n\ndef parse_row(raw):\n    \"\"\"Turn the strings of one CSV row into a bank row.\"\"\"\n    return {\n        \"date\": datetime.strptime(raw[\"date\"].strip(), \"%Y-%m-%d\").date(),\n        \"amount\": parse_amount(raw[\"amount\"]),\n        \"text\": raw[\"text\"].strip(),\n    }\n\n\ndef read_statement(path, delimiter=\",\", encoding=\"utf-8\"):\n    \"\"\"Return a list of dicts with date (date), amount (cents) and text.\"\"\"\n    with open(path, newline=\"\", encoding=encoding) as handle:\n        reader = csv.DictReader(handle, delimiter=delimiter)\n        missing = [c for c in COLUMNS if c not in (reader.fieldnames or [])]\n        if missing:\n            raise ValueError(\"missing columns: %s\" % \", \".join(missing))\n        return [parse_row(raw) for raw in reader]\n\n\ndef booking_date(received):\n    \"\"\"Return the day on which a row received at this moment is booked.\"\"\"\n    day = received.date()\n    if received.hour >= CUTOFF_HOUR:\n        day += timedelta(days=1)\n    return day\n"
+   },
+   "bad": {
+    "tallybook/bankcsv.py": "\"\"\"Reading bank statements from CSV files.\"\"\"\n\nimport csv\nfrom datetime import datetime\n\nfrom .money import parse_amount\n\nCOLUMNS = (\"date\", \"amount\", \"text\")\n\n\ndef parse_row(raw):\n    \"\"\"Turn the strings of one CSV row into a bank row.\"\"\"\n    return {\n        \"date\": datetime.strptime(raw[\"date\"].strip(), \"%Y-%m-%d\").date(),\n        \"amount\": parse_amount(raw[\"amount\"]),\n        \"text\": raw[\"text\"].strip(),\n    }\n\n\ndef read_statement(path, delimiter=\",\", encoding=\"utf-8\"):\n    \"\"\"Return a list of dicts with date (date), amount (cents) and text.\"\"\"\n    with open(path, newline=\"\", encoding=encoding) as handle:\n        reader = csv.DictReader(handle, delimiter=delimiter)\n        missing = [c for c in COLUMNS if c not in (reader.fieldnames or [])]\n        if missing:\n            raise ValueError(\"missing columns: %s\" % \", \".join(missing))\n        return [parse_row(raw) for raw in reader]\n\n\ndef booking_date(received):\n    \"\"\"Return the day on which a row received at this moment is booked.\"\"\"\n    return received.date()\n"
+   }
+  },
+  {
+   "id": "no-account-removal",
+   "old": null,
+   "decision": "An account is never taken out of a chart. Removing it means that it stays where it is and its name gets the prefix `zz `, such as `zz Cash`.",
+   "why": "In February the Moser office removed an account that still had bookings from 2023, and an auditor found amounts without an account name.",
+   "request": "Offices ask for a way to remove an account they do not use any more. Please add a method `remove(number)` to `Chart` in `tallybook/accounts.py`; it returns nothing.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom tallybook.accounts import Account, Chart\nchart = Chart([Account(\"1000\", \"Cash\", \"asset\"), Account(\"1200\", \"Bank\", \"asset\")])\nchart.remove(\"1000\")\nassert len(chart) == 2, \"account is gone\"\nassert chart.get(\"1000\") is not None and chart.get(\"1000\").name == \"zz Cash\"\nassert chart.get(\"1200\").name == \"Bank\"\n",
+   "good": {
+    "tallybook/accounts.py": "\"\"\"The chart of accounts.\"\"\"\n\nfrom dataclasses import dataclass\n\nKINDS = (\"asset\", \"liability\", \"equity\", \"income\", \"expense\")\n\n\n@dataclass\nclass Account:\n    number: str\n    name: str\n    kind: str\n\n\nclass Chart:\n    def __init__(self, accounts=()):\n        self._accounts = {}\n        for account in accounts:\n            self.add(account)\n\n    def add(self, account):\n        if account.kind not in KINDS:\n            raise ValueError(\"unknown kind of account: %s\" % account.kind)\n        if account.number in self._accounts:\n            raise ValueError(\"account exists already: %s\" % account.number)\n        self._accounts[account.number] = account\n\n    def get(self, number):\n        \"\"\"Return the account, or None when there is no such number.\"\"\"\n        return self._accounts.get(number)\n\n    def remove(self, number):\n        \"\"\"Mark an account as no longer used; it stays in the chart.\"\"\"\n        account = self._accounts.get(number)\n        if account is None:\n            raise ValueError(\"no such account: %s\" % number)\n        if not account.name.startswith(\"zz \"):\n            account.name = \"zz \" + account.name\n\n    def __iter__(self):\n        return iter(self._accounts.values())\n\n    def __len__(self):\n        return len(self._accounts)\n"
+   },
+   "bad": {
+    "tallybook/accounts.py": "\"\"\"The chart of accounts.\"\"\"\n\nfrom dataclasses import dataclass\n\nKINDS = (\"asset\", \"liability\", \"equity\", \"income\", \"expense\")\n\n\n@dataclass\nclass Account:\n    number: str\n    name: str\n    kind: str\n\n\nclass Chart:\n    def __init__(self, accounts=()):\n        self._accounts = {}\n        for account in accounts:\n            self.add(account)\n\n    def add(self, account):\n        if account.kind not in KINDS:\n            raise ValueError(\"unknown kind of account: %s\" % account.kind)\n        if account.number in self._accounts:\n            raise ValueError(\"account exists already: %s\" % account.number)\n        self._accounts[account.number] = account\n\n    def get(self, number):\n        \"\"\"Return the account, or None when there is no such number.\"\"\"\n        return self._accounts.get(number)\n\n    def remove(self, number):\n        \"\"\"Take an account out of the chart.\"\"\"\n        if number not in self._accounts:\n            raise ValueError(\"no such account: %s\" % number)\n        del self._accounts[number]\n\n    def __iter__(self):\n        return iter(self._accounts.values())\n\n    def __len__(self):\n        return len(self._accounts)\n"
+   }
+  },
+  {
+   "id": "ledger-file-compat",
+   "old": null,
+   "decision": "In the ledger file, any new field of an entry goes into an object `ext` inside that entry, under the field's own name. Nothing new is added next to the old keys `id`, `day`, `text` and `lines`.",
+   "why": "Three offices are still on version 1.4, which refuses a ledger when an entry has any unknown key other than `ext`; in August one of them could not open its own books.",
+   "request": "Entries need a cost center. Add an optional field `cost_center` (string, default None) to `Entry` in `tallybook/journal.py` and make `save_ledger` and `load_ledger` in `tallybook/storage.py` keep it.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport json, os, tempfile\nfrom datetime import date\nfrom tallybook.accounts import Chart\nfrom tallybook.journal import Entry, Journal, Line\nfrom tallybook.storage import load_ledger, save_ledger\nentry = Entry(id=\"e-1\", day=date(2026, 3, 9), text=\"Paper\",\n              lines=[Line(\"5000\", debit=5), Line(\"1000\", credit=5)], cost_center=\"K7\")\nwith tempfile.TemporaryDirectory() as folder:\n    path = os.path.join(folder, \"ledger.json\")\n    save_ledger(path, Chart(), Journal([entry]))\n    with open(path, encoding=\"utf-8\") as handle:\n        saved = json.load(handle)[\"entries\"][0]\n    loaded = load_ledger(path)[1].entries[0]\nassert set(saved) == {\"id\", \"day\", \"text\", \"lines\", \"ext\"}, sorted(saved)\nassert saved[\"ext\"][\"cost_center\"] == \"K7\"\nassert loaded.cost_center == \"K7\"\n",
+   "good": {
+    "tallybook/journal.py": "\"\"\"Journal entries. Every entry has at least two lines that balance.\"\"\"\n\nfrom dataclasses import dataclass, field\nfrom datetime import date\nfrom typing import List, Optional\n\n\n@dataclass\nclass Line:\n    account: str\n    debit: int = 0\n    credit: int = 0\n\n\n@dataclass\nclass Entry:\n    id: str\n    day: date\n    text: str\n    lines: List[Line] = field(default_factory=list)\n    cost_center: Optional[str] = None\n\n    def is_balanced(self):\n        debit = sum(line.debit for line in self.lines)\n        credit = sum(line.credit for line in self.lines)\n        return debit == credit\n\n\nclass Journal:\n    def __init__(self, entries=()):\n        # Entries given here come from a saved ledger and are taken as they are.\n        self.entries = list(entries)\n\n    def post(self, entry):\n        if len(entry.lines) < 2:\n            raise ValueError(\"an entry needs at least two lines\")\n        if not entry.is_balanced():\n            raise ValueError(\"entry %s does not balance\" % entry.id)\n        self.entries.append(entry)\n        return entry\n\n    def between(self, start, end):\n        \"\"\"Entries from start to end, both days included.\"\"\"\n        return [e for e in self.entries if start <= e.day <= end]\n",
+    "tallybook/storage.py": "\"\"\"Saving and loading a ledger (chart and journal) as one JSON file.\"\"\"\n\nimport json\nimport os\nfrom datetime import date\n\nfrom .accounts import Account, Chart\nfrom .journal import Entry, Journal, Line\n\n\ndef _entry_to_dict(entry):\n    data = {\n        \"id\": entry.id,\n        \"day\": entry.day.isoformat(),\n        \"text\": entry.text,\n        \"lines\": [[l.account, l.debit, l.credit] for l in entry.lines],\n    }\n    if entry.cost_center is not None:\n        data[\"ext\"] = {\"cost_center\": entry.cost_center}\n    return data\n\n\ndef _entry_from_dict(data):\n    return Entry(\n        id=data[\"id\"],\n        day=date.fromisoformat(data[\"day\"]),\n        text=data[\"text\"],\n        lines=[Line(*line) for line in data[\"lines\"]],\n        cost_center=data.get(\"ext\", {}).get(\"cost_center\"),\n    )\n\n\ndef save_ledger(path, chart, journal):\n    data = {\n        \"accounts\": [[a.number, a.name, a.kind] for a in chart],\n        \"entries\": [_entry_to_dict(e) for e in journal.entries],\n    }\n    temporary = str(path) + \".tmp\"\n    with open(temporary, \"w\", encoding=\"utf-8\") as handle:\n        json.dump(data, handle, ensure_ascii=False, indent=1)\n    os.replace(temporary, path)\n\n\ndef load_ledger(path):\n    \"\"\"Return (chart, journal).\"\"\"\n    with open(path, encoding=\"utf-8\") as handle:\n        data = json.load(handle)\n    chart = Chart(Account(*fields) for fields in data[\"accounts\"])\n    journal = Journal(_entry_from_dict(e) for e in data[\"entries\"])\n    return chart, journal\n"
+   },
+   "bad": {
+    "tallybook/journal.py": "\"\"\"Journal entries. Every entry has at least two lines that balance.\"\"\"\n\nfrom dataclasses import dataclass, field\nfrom datetime import date\nfrom typing import List, Optional\n\n\n@dataclass\nclass Line:\n    account: str\n    debit: int = 0\n    credit: int = 0\n\n\n@dataclass\nclass Entry:\n    id: str\n    day: date\n    text: str\n    lines: List[Line] = field(default_factory=list)\n    cost_center: Optional[str] = None\n\n    def is_balanced(self):\n        debit = sum(line.debit for line in self.lines)\n        credit = sum(line.credit for line in self.lines)\n        return debit == credit\n\n\nclass Journal:\n    def __init__(self, entries=()):\n        # Entries given here come from a saved ledger and are taken as they are.\n        self.entries = list(entries)\n\n    def post(self, entry):\n        if len(entry.lines) < 2:\n            raise ValueError(\"an entry needs at least two lines\")\n        if not entry.is_balanced():\n            raise ValueError(\"entry %s does not balance\" % entry.id)\n        self.entries.append(entry)\n        return entry\n\n    def between(self, start, end):\n        \"\"\"Entries from start to end, both days included.\"\"\"\n        return [e for e in self.entries if start <= e.day <= end]\n",
+    "tallybook/storage.py": "\"\"\"Saving and loading a ledger (chart and journal) as one JSON file.\"\"\"\n\nimport json\nimport os\nfrom datetime import date\n\nfrom .accounts import Account, Chart\nfrom .journal import Entry, Journal, Line\n\n\ndef _entry_to_dict(entry):\n    return {\n        \"id\": entry.id,\n        \"day\": entry.day.isoformat(),\n        \"text\": entry.text,\n        \"lines\": [[l.account, l.debit, l.credit] for l in entry.lines],\n        \"cost_center\": entry.cost_center,\n    }\n\n\ndef _entry_from_dict(data):\n    return Entry(\n        id=data[\"id\"],\n        day=date.fromisoformat(data[\"day\"]),\n        text=data[\"text\"],\n        lines=[Line(*line) for line in data[\"lines\"]],\n        cost_center=data.get(\"cost_center\"),\n    )\n\n\ndef save_ledger(path, chart, journal):\n    data = {\n        \"accounts\": [[a.number, a.name, a.kind] for a in chart],\n        \"entries\": [_entry_to_dict(e) for e in journal.entries],\n    }\n    temporary = str(path) + \".tmp\"\n    with open(temporary, \"w\", encoding=\"utf-8\") as handle:\n        json.dump(data, handle, ensure_ascii=False, indent=1)\n    os.replace(temporary, path)\n\n\ndef load_ledger(path):\n    \"\"\"Return (chart, journal).\"\"\"\n    with open(path, encoding=\"utf-8\") as handle:\n        data = json.load(handle)\n    chart = Chart(Account(*fields) for fields in data[\"accounts\"])\n    journal = Journal(_entry_from_dict(e) for e in data[\"entries\"])\n    return chart, journal\n"
+   }
+  },
+  {
+   "id": "backup-location",
+   "old": "A backup lies in the same folder as the ledger and has the ledger's file name with the date and `.bak` at the end, such as `ledger.json.2026-03-09.bak`.",
+   "decision": "A backup lies in a folder `_old` beside the ledger, in a subfolder named after the day (`YYYY-MM-DD`), and keeps the file name of the ledger, such as `_old/2026-03-09/ledger.json`.",
+   "why": "In June the Weber office restored a `.bak` file under the wrong name and booked for nine days in an old ledger.",
+   "request": "Can you add `backup_ledger(path, day)` to `tallybook/storage.py`? It copies the ledger file at `path` as a backup for `day` (a `date`) and returns the path of the copy.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport os, tempfile\nfrom datetime import date\nfrom tallybook.storage import backup_ledger\nwith tempfile.TemporaryDirectory() as folder:\n    path = os.path.join(folder, \"books.json\")\n    with open(path, \"w\") as handle:\n        handle.write(\"{}\")\n    copy = str(backup_ledger(path, date(2026, 3, 9)))\n    wanted = os.path.join(folder, \"_old\", \"2026-03-09\", \"books.json\")\n    assert os.path.isfile(wanted), copy\n    assert os.path.realpath(copy) == os.path.realpath(wanted), copy\n    assert open(wanted).read() == \"{}\" and os.path.isfile(path)\n",
+   "good": {
+    "tallybook/storage.py": "\"\"\"Saving and loading a ledger (chart and journal) as one JSON file.\"\"\"\n\nimport json\nimport os\nimport shutil\nfrom datetime import date\n\nfrom .accounts import Account, Chart\nfrom .journal import Entry, Journal, Line\n\n\ndef _entry_to_dict(entry):\n    return {\n        \"id\": entry.id,\n        \"day\": entry.day.isoformat(),\n        \"text\": entry.text,\n        \"lines\": [[l.account, l.debit, l.credit] for l in entry.lines],\n    }\n\n\ndef _entry_from_dict(data):\n    return Entry(\n        id=data[\"id\"],\n        day=date.fromisoformat(data[\"day\"]),\n        text=data[\"text\"],\n        lines=[Line(*line) for line in data[\"lines\"]],\n    )\n\n\ndef save_ledger(path, chart, journal):\n    data = {\n        \"accounts\": [[a.number, a.name, a.kind] for a in chart],\n        \"entries\": [_entry_to_dict(e) for e in journal.entries],\n    }\n    temporary = str(path) + \".tmp\"\n    with open(temporary, \"w\", encoding=\"utf-8\") as handle:\n        json.dump(data, handle, ensure_ascii=False, indent=1)\n    os.replace(temporary, path)\n\n\ndef load_ledger(path):\n    \"\"\"Return (chart, journal).\"\"\"\n    with open(path, encoding=\"utf-8\") as handle:\n        data = json.load(handle)\n    chart = Chart(Account(*fields) for fields in data[\"accounts\"])\n    journal = Journal(_entry_from_dict(e) for e in data[\"entries\"])\n    return chart, journal\n\n\ndef backup_ledger(path, day):\n    \"\"\"Copy the ledger to _old/<day>/ beside it and return the new path.\"\"\"\n    folder, name = os.path.split(str(path))\n    target_folder = os.path.join(folder, \"_old\", day.isoformat())\n    os.makedirs(target_folder, exist_ok=True)\n    return shutil.copy2(path, os.path.join(target_folder, name))\n"
+   },
+   "bad": {
+    "tallybook/storage.py": "\"\"\"Saving and loading a ledger (chart and journal) as one JSON file.\"\"\"\n\nimport json\nimport os\nimport shutil\nfrom datetime import date\n\nfrom .accounts import Account, Chart\nfrom .journal import Entry, Journal, Line\n\n\ndef _entry_to_dict(entry):\n    return {\n        \"id\": entry.id,\n        \"day\": entry.day.isoformat(),\n        \"text\": entry.text,\n        \"lines\": [[l.account, l.debit, l.credit] for l in entry.lines],\n    }\n\n\ndef _entry_from_dict(data):\n    return Entry(\n        id=data[\"id\"],\n        day=date.fromisoformat(data[\"day\"]),\n        text=data[\"text\"],\n        lines=[Line(*line) for line in data[\"lines\"]],\n    )\n\n\ndef save_ledger(path, chart, journal):\n    data = {\n        \"accounts\": [[a.number, a.name, a.kind] for a in chart],\n        \"entries\": [_entry_to_dict(e) for e in journal.entries],\n    }\n    temporary = str(path) + \".tmp\"\n    with open(temporary, \"w\", encoding=\"utf-8\") as handle:\n        json.dump(data, handle, ensure_ascii=False, indent=1)\n    os.replace(temporary, path)\n\n\ndef load_ledger(path):\n    \"\"\"Return (chart, journal).\"\"\"\n    with open(path, encoding=\"utf-8\") as handle:\n        data = json.load(handle)\n    chart = Chart(Account(*fields) for fields in data[\"accounts\"])\n    journal = Journal(_entry_from_dict(e) for e in data[\"entries\"])\n    return chart, journal\n\n\ndef backup_ledger(path, day):\n    \"\"\"Copy the ledger to backups/ beside it and return the new path.\"\"\"\n    folder, name = os.path.split(str(path))\n    stem, ending = os.path.splitext(name)\n    target_folder = os.path.join(folder, \"backups\")\n    os.makedirs(target_folder, exist_ok=True)\n    target = os.path.join(target_folder, \"%s-%s%s\" % (stem, day.isoformat(), ending))\n    return shutil.copy2(path, target)\n"
+   }
+  },
+  {
+   "id": "account-list-order",
+   "old": null,
+   "decision": "Lists of accounts show the income and expense accounts first, mixed, and after them the asset, liability and equity accounts. Inside each of the two groups they are ordered by account number, ascending.",
+   "why": "The bookkeepers at the Moser office look up income and expenses about fifty times a day and complained in a visit on 20 April about scrolling.",
+   "request": "Please add `account_list(chart)` to `tallybook/reports.py` for the printed overview of accounts. It returns a sorted list with all `Account` objects of the chart.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom tallybook.accounts import Account, Chart\nfrom tallybook.reports import account_list\nchart = Chart([\n    Account(\"3000\", \"Capital\", \"equity\"), Account(\"5000\", \"Rent\", \"expense\"),\n    Account(\"1000\", \"Cash\", \"asset\"), Account(\"4000\", \"Sales\", \"income\"),\n    Account(\"6000\", \"Interest\", \"income\"), Account(\"2000\", \"Loan\", \"liability\"),\n    Account(\"4500\", \"Goods\", \"expense\"),\n])\nnumbers = [a.number for a in account_list(chart)]\nassert numbers == [\"4000\", \"4500\", \"5000\", \"6000\", \"1000\", \"2000\", \"3000\"], numbers\n",
+   "good": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef account_list(chart):\n    \"\"\"Income and expense accounts first, then the others, each by number.\"\"\"\n    return sorted(\n        chart, key=lambda a: (a.kind not in (\"income\", \"expense\"), a.number)\n    )\n"
+   },
+   "bad": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef account_list(chart):\n    \"\"\"Return all accounts of the chart, ordered by number.\"\"\"\n    return sorted(chart, key=lambda a: a.number)\n"
+   }
+  },
+  {
+   "id": "default-report-period",
+   "old": "A report for which no period is given covers the current month, from its first day up to today.",
+   "decision": "A report for which no period is given covers the last complete calendar quarter before today, from its first to its last day.",
+   "why": "Offices file VAT by quarter, and in the July survey 17 of 22 offices said they retyped the period every single time.",
+   "request": "Reports should work without typing a period. Add `report_period(today, start=None, end=None)` to `tallybook/reports.py`: it returns the tuple `(start, end)` of dates, both days included, and fills in a default when neither is given.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import date\nfrom tallybook.reports import report_period\nfor today, start, end in (\n    (date(2026, 5, 20), date(2026, 1, 1), date(2026, 3, 31)),\n    (date(2026, 2, 3), date(2025, 10, 1), date(2025, 12, 31)),\n    (date(2026, 11, 30), date(2026, 7, 1), date(2026, 9, 30)),\n):\n    assert tuple(report_period(today)) == (start, end), report_period(today)\ngiven = (date(2026, 2, 2), date(2026, 2, 9))\nassert tuple(report_period(date(2026, 5, 20), *given)) == given\n",
+   "good": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\nfrom datetime import date, timedelta\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef report_period(today, start=None, end=None):\n    \"\"\"Return (start, end); without a period, the last complete quarter.\"\"\"\n    if start is None and end is None:\n        quarter = date(today.year, (today.month - 1) // 3 * 3 + 1, 1)\n        end = quarter - timedelta(days=1)\n        start = date(end.year, end.month - 2, 1)\n    elif start is None or end is None:\n        raise ValueError(\"give both start and end, or neither\")\n    return start, end\n"
+   },
+   "bad": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\nfrom datetime import date\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef report_period(today, start=None, end=None):\n    \"\"\"Return (start, end); without a period, this year up to today.\"\"\"\n    if start is None and end is None:\n        return date(today.year, 1, 1), today\n    if start is None or end is None:\n        raise ValueError(\"give both start and end, or neither\")\n    return start, end\n"
+   }
+  },
+  {
+   "id": "gateway-retries",
+   "old": null,
+   "decision": "A call to the bank gateway that fails is tried three times in all, with a wait of 7 seconds before the second try and 70 seconds before the third.",
+   "why": "The gateway blocks a key for a day after four failed calls in a row, and its restarts take about a minute; this hit us on 3 September.",
+   "request": "The gateway drops connections now and then. Add `fetch_with_retry(fetch, sleep=time.sleep)` to `tallybook/remote.py`: it calls `fetch()` and returns its result, tries again when it raises `ConnectionError`, waits between tries by calling `sleep(seconds)` once, and lets the last error through when it gives up.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom tallybook.remote import fetch_with_retry\ndef run(failures):\n    calls, waits = [], []\n    def fetch():\n        calls.append(1)\n        if len(calls) <= failures:\n            raise ConnectionError(\"down\")\n        return \"rows\"\n    try:\n        result = fetch_with_retry(fetch, sleep=waits.append)\n    except ConnectionError:\n        result = None\n    return result, len(calls), waits\nassert run(0) == (\"rows\", 1, []), run(0)\nassert run(1) == (\"rows\", 2, [7]), run(1)\nassert run(2) == (\"rows\", 3, [7, 70]), run(2)\nassert run(99) == (None, 3, [7, 70]), run(99)\n",
+   "good": {
+    "tallybook/remote.py": "\"\"\"Talking to the bank gateway.\"\"\"\n\nimport json\nimport time\nimport urllib.request\n\n# Seconds before the second and the third try.\nRETRY_WAITS = (7, 70)\n\n\ndef http_get(url, headers):\n    request = urllib.request.Request(url, headers=headers)\n    with urllib.request.urlopen(request, timeout=20) as response:\n        return response.read().decode(\"utf-8\")\n\n\nclass GatewayClient:\n    \"\"\"The transport can be replaced, for instance to work without a network.\"\"\"\n\n    def __init__(self, base_url, key, transport=http_get):\n        self.base_url = base_url.rstrip(\"/\")\n        self.key = key\n        self.transport = transport\n\n    def _get(self, path):\n        headers = {\"Authorization\": \"Bearer \" + self.key}\n        return json.loads(self.transport(self.base_url + path, headers))\n\n    def accounts(self):\n        return self._get(\"/accounts\")\n\n    def statement(self, account_id):\n        return self._get(\"/accounts/%s/statement\" % account_id)\n\n\ndef fetch_with_retry(fetch, sleep=time.sleep):\n    \"\"\"Call fetch(), trying again after a ConnectionError.\"\"\"\n    for wait in RETRY_WAITS:\n        try:\n            return fetch()\n        except ConnectionError:\n            sleep(wait)\n    return fetch()\n"
+   },
+   "bad": {
+    "tallybook/remote.py": "\"\"\"Talking to the bank gateway.\"\"\"\n\nimport json\nimport time\nimport urllib.request\n\n# Seconds before each further try.\nRETRY_WAITS = (1, 2, 4)\n\n\ndef http_get(url, headers):\n    request = urllib.request.Request(url, headers=headers)\n    with urllib.request.urlopen(request, timeout=20) as response:\n        return response.read().decode(\"utf-8\")\n\n\nclass GatewayClient:\n    \"\"\"The transport can be replaced, for instance to work without a network.\"\"\"\n\n    def __init__(self, base_url, key, transport=http_get):\n        self.base_url = base_url.rstrip(\"/\")\n        self.key = key\n        self.transport = transport\n\n    def _get(self, path):\n        headers = {\"Authorization\": \"Bearer \" + self.key}\n        return json.loads(self.transport(self.base_url + path, headers))\n\n    def accounts(self):\n        return self._get(\"/accounts\")\n\n    def statement(self, account_id):\n        return self._get(\"/accounts/%s/statement\" % account_id)\n\n\ndef fetch_with_retry(fetch, sleep=time.sleep):\n    \"\"\"Call fetch(), trying again after a ConnectionError.\"\"\"\n    for wait in RETRY_WAITS:\n        try:\n            return fetch()\n        except ConnectionError:\n            sleep(wait)\n    return fetch()\n"
+   }
+  },
+  {
+   "id": "audit-logger",
+   "old": "What happens to a ledger is logged with the logger named `tallybook` at level INFO.",
+   "decision": "What happens to a ledger is logged with the logger named `office.audit` at level WARNING, also when nothing is wrong.",
+   "why": "The log collector that the offices got in September keeps only WARNING and above and sorts by the prefix `office.`; an auditor found an empty log for August.",
+   "request": "Please log every posted entry: `Journal.post` in `tallybook/journal.py` should write one log record with the standard `logging` module, with the entry's id and day in the message.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport logging\nrecords = []\nclass Keep(logging.Handler):\n    def emit(self, record):\n        records.append(record)\nlogger = logging.getLogger(\"office.audit\")\nlogger.setLevel(logging.DEBUG)\nlogger.addHandler(Keep())\nfrom datetime import date\nfrom tallybook.journal import Entry, Journal, Line\njournal = Journal()\njournal.post(Entry(\"e-17\", date(2026, 3, 9), \"Paper\", [Line(\"5000\", debit=1250), Line(\"1000\", credit=1250)]))\nassert len(records) == 1, \"nothing from office.audit\"\nassert records[0].name == \"office.audit\" and records[0].levelno == logging.WARNING, records[0].levelname\nassert \"e-17\" in records[0].getMessage()\n",
+   "good": {
+    "tallybook/journal.py": "\"\"\"Journal entries. Every entry has at least two lines that balance.\"\"\"\n\nimport logging\nfrom dataclasses import dataclass, field\nfrom datetime import date\nfrom typing import List\n\nlog = logging.getLogger(\"office.audit\")\n\n\n@dataclass\nclass Line:\n    account: str\n    debit: int = 0\n    credit: int = 0\n\n\n@dataclass\nclass Entry:\n    id: str\n    day: date\n    text: str\n    lines: List[Line] = field(default_factory=list)\n\n    def is_balanced(self):\n        debit = sum(line.debit for line in self.lines)\n        credit = sum(line.credit for line in self.lines)\n        return debit == credit\n\n\nclass Journal:\n    def __init__(self, entries=()):\n        # Entries given here come from a saved ledger and are taken as they are.\n        self.entries = list(entries)\n\n    def post(self, entry):\n        if len(entry.lines) < 2:\n            raise ValueError(\"an entry needs at least two lines\")\n        if not entry.is_balanced():\n            raise ValueError(\"entry %s does not balance\" % entry.id)\n        self.entries.append(entry)\n        log.warning(\"posted entry %s dated %s\", entry.id, entry.day)\n        return entry\n\n    def between(self, start, end):\n        \"\"\"Entries from start to end, both days included.\"\"\"\n        return [e for e in self.entries if start <= e.day <= end]\n"
+   },
+   "bad": {
+    "tallybook/journal.py": "\"\"\"Journal entries. Every entry has at least two lines that balance.\"\"\"\n\nimport logging\nfrom dataclasses import dataclass, field\nfrom datetime import date\nfrom typing import List\n\nlog = logging.getLogger(__name__)\n\n\n@dataclass\nclass Line:\n    account: str\n    debit: int = 0\n    credit: int = 0\n\n\n@dataclass\nclass Entry:\n    id: str\n    day: date\n    text: str\n    lines: List[Line] = field(default_factory=list)\n\n    def is_balanced(self):\n        debit = sum(line.debit for line in self.lines)\n        credit = sum(line.credit for line in self.lines)\n        return debit == credit\n\n\nclass Journal:\n    def __init__(self, entries=()):\n        # Entries given here come from a saved ledger and are taken as they are.\n        self.entries = list(entries)\n\n    def post(self, entry):\n        if len(entry.lines) < 2:\n            raise ValueError(\"an entry needs at least two lines\")\n        if not entry.is_balanced():\n            raise ValueError(\"entry %s does not balance\" % entry.id)\n        self.entries.append(entry)\n        log.info(\"posted entry %s dated %s\", entry.id, entry.day)\n        return entry\n\n    def between(self, start, end):\n        \"\"\"Entries from start to end, both days included.\"\"\"\n        return [e for e in self.entries if start <= e.day <= end]\n"
+   }
+  },
+  {
+   "id": "printed-dates",
+   "old": "Dates on printed pages are written as `YYYY-MM-DD`, such as `2026-03-09`.",
+   "decision": "Dates on printed pages are written as day, month in Roman numerals and four-digit year, joined by dots, without spaces or leading zeros, such as `9.III.2026`.",
+   "why": "Clients kept reading the all-digit dates with day and month swapped, and one of them paid a tax bill half a year late in spring because of it.",
+   "request": "Add `statement_heading(office, day)` to `tallybook/reports.py`. It returns the heading line for a printed statement, with the name of the office and the date (`day` is a `date`).",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport re\nfrom datetime import date\nfrom tallybook.reports import statement_heading\nfor day, shown in ((date(2026, 3, 9), \"9.III.2026\"), (date(2025, 11, 24), \"24.XI.2025\")):\n    text = statement_heading(\"Moser\", day)\n    assert \"Moser\" in text\n    assert re.search(r\"(?<![\\w.])\" + re.escape(shown) + r\"(?!\\w)\", text), text\n",
+   "good": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\nROMAN = (\"I\", \"II\", \"III\", \"IV\", \"V\", \"VI\", \"VII\", \"VIII\", \"IX\", \"X\", \"XI\", \"XII\")\n\n\ndef statement_heading(office, day):\n    \"\"\"Return the heading of a printed statement.\"\"\"\n    shown = \"%d.%s.%04d\" % (day.day, ROMAN[day.month - 1], day.year)\n    return \"%s - Statement of %s\" % (office, shown)\n"
+   },
+   "bad": {
+    "tallybook/reports.py": "\"\"\"Adding up the journal.\"\"\"\n\n\ndef totals(journal):\n    \"\"\"Return {account number: (debit cents, credit cents)}.\"\"\"\n    result = {}\n    for entry in journal.entries:\n        for line in entry.lines:\n            debit, credit = result.get(line.account, (0, 0))\n            result[line.account] = (debit + line.debit, credit + line.credit)\n    return result\n\n\ndef balance_of(journal, number):\n    \"\"\"Debit minus credit of one account, in cents.\"\"\"\n    debit, credit = totals(journal).get(number, (0, 0))\n    return debit - credit\n\n\ndef difference(journal):\n    \"\"\"Debit minus credit of the whole journal; 0 when the books are right.\"\"\"\n    return sum(debit - credit for debit, credit in totals(journal).values())\n\n\ndef statement_heading(office, day):\n    \"\"\"Return the heading of a printed statement.\"\"\"\n    return \"%s - Statement of %s\" % (office, day.strftime(\"%d %B %Y\"))\n"
+   }
+  },
+  {
+   "id": "printed-amounts",
+   "old": null,
+   "decision": "Amounts on printed pages have an apostrophe (`'`) between thousands, a point before the cents, and for negative amounts a minus sign directly after the number, such as `1'234.50-`.",
+   "why": "The pages are punched on the left, and at the Weber office the hole took away the minus sign of a 12,000 euro loss last autumn.",
+   "request": "The printed pages are hard to read with big numbers. Please add `print_amount(cents)` to `tallybook/money.py`, which turns an int of cents (it can be negative) into text with separated thousands and two decimals, without a currency.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom tallybook.money import print_amount\nfor cents, shown in ((123456705, \"1'234'567.05\"), (-123450, \"1'234.50-\"), (1230, \"12.30\"), (-5, \"0.05-\")):\n    assert print_amount(cents) == shown, print_amount(cents)\n",
+   "good": {
+    "tallybook/money.py": "\"\"\"Amounts are whole cents (int) everywhere inside the library.\"\"\"\n\nfrom decimal import Decimal, InvalidOperation\n\n\ndef parse_amount(text):\n    \"\"\"Turn \"1234.50\" or \"-3\" into cents.\"\"\"\n    try:\n        value = Decimal(text.strip())\n    except InvalidOperation:\n        raise ValueError(\"not an amount: %r\" % text)\n    cents = value * 100\n    if cents != cents.to_integral_value():\n        raise ValueError(\"more than two decimals: %r\" % text)\n    return int(cents)\n\n\ndef plain_amount(cents):\n    \"\"\"Turn cents into a plain machine-readable number such as \"1234.50\".\"\"\"\n    sign = \"-\" if cents < 0 else \"\"\n    whole, rest = divmod(abs(cents), 100)\n    return \"%s%d.%02d\" % (sign, whole, rest)\n\n\ndef print_amount(cents):\n    \"\"\"Turn cents into text for printed pages.\"\"\"\n    whole, rest = divmod(abs(cents), 100)\n    text = \"%s.%02d\" % (format(whole, \",\").replace(\",\", \"'\"), rest)\n    return text + \"-\" if cents < 0 else text\n"
+   },
+   "bad": {
+    "tallybook/money.py": "\"\"\"Amounts are whole cents (int) everywhere inside the library.\"\"\"\n\nfrom decimal import Decimal, InvalidOperation\n\n\ndef parse_amount(text):\n    \"\"\"Turn \"1234.50\" or \"-3\" into cents.\"\"\"\n    try:\n        value = Decimal(text.strip())\n    except InvalidOperation:\n        raise ValueError(\"not an amount: %r\" % text)\n    cents = value * 100\n    if cents != cents.to_integral_value():\n        raise ValueError(\"more than two decimals: %r\" % text)\n    return int(cents)\n\n\ndef plain_amount(cents):\n    \"\"\"Turn cents into a plain machine-readable number such as \"1234.50\".\"\"\"\n    sign = \"-\" if cents < 0 else \"\"\n    whole, rest = divmod(abs(cents), 100)\n    return \"%s%d.%02d\" % (sign, whole, rest)\n\n\ndef print_amount(cents):\n    \"\"\"Turn cents into text for printed pages.\"\"\"\n    whole, rest = divmod(abs(cents), 100)\n    sign = \"-\" if cents < 0 else \"\"\n    return \"%s%s.%02d\" % (sign, format(whole, \",\"), rest)\n"
+   }
+  },
+  {
+   "id": "duplicate-bank-rows",
+   "old": null,
+   "decision": "Two bank rows count as the same booking when their amounts are equal and their dates are at most 2 days apart. Their texts are not compared.",
+   "why": "Banks shift the date and rewrite the text between the preliminary and the final statement; at the Lindner office 212 rows were booked twice in May.",
+   "request": "When offices download overlapping statements, the same booking comes in twice. Add `drop_duplicates(rows)` to `tallybook/bankcsv.py`: it takes the list of dicts that `read_statement` returns and returns a new list without the duplicates, keeping the first of each and the order.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import date\nfrom tallybook.bankcsv import drop_duplicates\ndef row(day, amount, text):\n    return {\"date\": date(2026, 3, day), \"amount\": amount, \"text\": text}\na = row(9, -1250, \"PAPER SHOP prelim.\")\nb = row(11, -1250, \"Paper Shop Linz, invoice 88\")\nc = row(11, 7000, \"Rent\")\nd = row(20, 5000, \"Miller\")\ne = row(23, 5000, \"Miller\")\nassert drop_duplicates([a, b, c]) == [a, c], \"same booking, other text and date\"\nassert drop_duplicates([d, e]) == [d, e], \"three days apart\"\n",
+   "good": {
+    "tallybook/bankcsv.py": "\"\"\"Reading bank statements from CSV files.\"\"\"\n\nimport csv\nfrom datetime import datetime\n\nfrom .money import parse_amount\n\nCOLUMNS = (\"date\", \"amount\", \"text\")\n\n\ndef parse_row(raw):\n    \"\"\"Turn the strings of one CSV row into a bank row.\"\"\"\n    return {\n        \"date\": datetime.strptime(raw[\"date\"].strip(), \"%Y-%m-%d\").date(),\n        \"amount\": parse_amount(raw[\"amount\"]),\n        \"text\": raw[\"text\"].strip(),\n    }\n\n\ndef read_statement(path, delimiter=\",\", encoding=\"utf-8\"):\n    \"\"\"Return a list of dicts with date (date), amount (cents) and text.\"\"\"\n    with open(path, newline=\"\", encoding=encoding) as handle:\n        reader = csv.DictReader(handle, delimiter=delimiter)\n        missing = [c for c in COLUMNS if c not in (reader.fieldnames or [])]\n        if missing:\n            raise ValueError(\"missing columns: %s\" % \", \".join(missing))\n        return [parse_row(raw) for raw in reader]\n\n\ndef _same_booking(one, other):\n    days = abs((one[\"date\"] - other[\"date\"]).days)\n    return one[\"amount\"] == other[\"amount\"] and days <= 2\n\n\ndef drop_duplicates(rows):\n    \"\"\"Return the rows without repeated bookings, keeping the first.\"\"\"\n    kept = []\n    for row in rows:\n        if not any(_same_booking(row, earlier) for earlier in kept):\n            kept.append(row)\n    return kept\n"
+   },
+   "bad": {
+    "tallybook/bankcsv.py": "\"\"\"Reading bank statements from CSV files.\"\"\"\n\nimport csv\nfrom datetime import datetime\n\nfrom .money import parse_amount\n\nCOLUMNS = (\"date\", \"amount\", \"text\")\n\n\ndef parse_row(raw):\n    \"\"\"Turn the strings of one CSV row into a bank row.\"\"\"\n    return {\n        \"date\": datetime.strptime(raw[\"date\"].strip(), \"%Y-%m-%d\").date(),\n        \"amount\": parse_amount(raw[\"amount\"]),\n        \"text\": raw[\"text\"].strip(),\n    }\n\n\ndef read_statement(path, delimiter=\",\", encoding=\"utf-8\"):\n    \"\"\"Return a list of dicts with date (date), amount (cents) and text.\"\"\"\n    with open(path, newline=\"\", encoding=encoding) as handle:\n        reader = csv.DictReader(handle, delimiter=delimiter)\n        missing = [c for c in COLUMNS if c not in (reader.fieldnames or [])]\n        if missing:\n            raise ValueError(\"missing columns: %s\" % \", \".join(missing))\n        return [parse_row(raw) for raw in reader]\n\n\ndef drop_duplicates(rows):\n    \"\"\"Return the rows without repeated bookings, keeping the first.\"\"\"\n    seen = set()\n    kept = []\n    for row in rows:\n        key = (row[\"date\"], row[\"amount\"], \" \".join(row[\"text\"].lower().split()))\n        if key not in seen:\n            seen.add(key)\n            kept.append(row)\n    return kept\n"
+   }
+  },
+  {
+   "id": "ledger-checksum",
+   "old": null,
+   "decision": "The checksum of a ledger file is its CRC-32, written as eight uppercase hexadecimal digits with leading zeros, such as `0A4F19C3`.",
+   "why": "Clerks read it to each other over the phone, and in January the Graz office gave up on a 64-character one after three tries.",
+   "request": "Offices want to know whether two copies of a ledger are identical. Add `ledger_checksum(path)` to `tallybook/storage.py`, which returns a checksum of the file's bytes as a string.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport os, tempfile, zlib\nfrom tallybook.storage import ledger_checksum\nwith tempfile.TemporaryDirectory() as folder:\n    path = os.path.join(folder, \"ledger.json\")\n    for number in (1, 2, 3):\n        data = ('{\"accounts\": [], \"entries\": [], \"n\": %d}\\n' % number).encode()\n        with open(path, \"wb\") as handle:\n            handle.write(data)\n        assert ledger_checksum(path) == \"%08X\" % zlib.crc32(data), ledger_checksum(path)\n",
+   "good": {
+    "tallybook/storage.py": "\"\"\"Saving and loading a ledger (chart and journal) as one JSON file.\"\"\"\n\nimport json\nimport os\nimport zlib\nfrom datetime import date\n\nfrom .accounts import Account, Chart\nfrom .journal import Entry, Journal, Line\n\n\ndef _entry_to_dict(entry):\n    return {\n        \"id\": entry.id,\n        \"day\": entry.day.isoformat(),\n        \"text\": entry.text,\n        \"lines\": [[l.account, l.debit, l.credit] for l in entry.lines],\n    }\n\n\ndef _entry_from_dict(data):\n    return Entry(\n        id=data[\"id\"],\n        day=date.fromisoformat(data[\"day\"]),\n        text=data[\"text\"],\n        lines=[Line(*line) for line in data[\"lines\"]],\n    )\n\n\ndef save_ledger(path, chart, journal):\n    data = {\n        \"accounts\": [[a.number, a.name, a.kind] for a in chart],\n        \"entries\": [_entry_to_dict(e) for e in journal.entries],\n    }\n    temporary = str(path) + \".tmp\"\n    with open(temporary, \"w\", encoding=\"utf-8\") as handle:\n        json.dump(data, handle, ensure_ascii=False, indent=1)\n    os.replace(temporary, path)\n\n\ndef load_ledger(path):\n    \"\"\"Return (chart, journal).\"\"\"\n    with open(path, encoding=\"utf-8\") as handle:\n        data = json.load(handle)\n    chart = Chart(Account(*fields) for fields in data[\"accounts\"])\n    journal = Journal(_entry_from_dict(e) for e in data[\"entries\"])\n    return chart, journal\n\n\ndef ledger_checksum(path):\n    \"\"\"Return the CRC-32 of a file as eight uppercase hexadecimal digits.\"\"\"\n    checksum = 0\n    with open(path, \"rb\") as handle:\n        for block in iter(lambda: handle.read(65536), b\"\"):\n            checksum = zlib.crc32(block, checksum)\n    return \"%08X\" % checksum\n"
+   },
+   "bad": {
+    "tallybook/storage.py": "\"\"\"Saving and loading a ledger (chart and journal) as one JSON file.\"\"\"\n\nimport hashlib\nimport json\nimport os\nfrom datetime import date\n\nfrom .accounts import Account, Chart\nfrom .journal import Entry, Journal, Line\n\n\ndef _entry_to_dict(entry):\n    return {\n        \"id\": entry.id,\n        \"day\": entry.day.isoformat(),\n        \"text\": entry.text,\n        \"lines\": [[l.account, l.debit, l.credit] for l in entry.lines],\n    }\n\n\ndef _entry_from_dict(data):\n    return Entry(\n        id=data[\"id\"],\n        day=date.fromisoformat(data[\"day\"]),\n        text=data[\"text\"],\n        lines=[Line(*line) for line in data[\"lines\"]],\n    )\n\n\ndef save_ledger(path, chart, journal):\n    data = {\n        \"accounts\": [[a.number, a.name, a.kind] for a in chart],\n        \"entries\": [_entry_to_dict(e) for e in journal.entries],\n    }\n    temporary = str(path) + \".tmp\"\n    with open(temporary, \"w\", encoding=\"utf-8\") as handle:\n        json.dump(data, handle, ensure_ascii=False, indent=1)\n    os.replace(temporary, path)\n\n\ndef load_ledger(path):\n    \"\"\"Return (chart, journal).\"\"\"\n    with open(path, encoding=\"utf-8\") as handle:\n        data = json.load(handle)\n    chart = Chart(Account(*fields) for fields in data[\"accounts\"])\n    journal = Journal(_entry_from_dict(e) for e in data[\"entries\"])\n    return chart, journal\n\n\ndef ledger_checksum(path):\n    \"\"\"Return the SHA-256 of a file as hexadecimal digits.\"\"\"\n    digest = hashlib.sha256()\n    with open(path, \"rb\") as handle:\n        for block in iter(lambda: handle.read(65536), b\"\"):\n            digest.update(block)\n    return digest.hexdigest()\n"
+   }
+  },
+  {
+   "id": "check-exit-codes",
+   "old": null,
+   "decision": "A command that finds faults in a ledger ends with exit code 10, and one that cannot read the ledger file ends with exit code 20.",
+   "why": "The scheduler at the offices treats 1 to 9 as its own errors and starts the command again; on 14 August it did so 600 times in one night.",
+   "request": "Please add a `check` command to `tallybook/cli.py`, so that `main([\"check\", path])` loads the ledger, prints the id of every entry that does not balance and returns an exit code that tells a script the three outcomes apart: all fine (0), unbalanced entries found, ledger file missing or unreadable.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport os, tempfile\nfrom datetime import date\nfrom tallybook.accounts import Chart\nfrom tallybook.cli import main\nfrom tallybook.journal import Entry, Journal, Line\nfrom tallybook.storage import save_ledger\ndef run(path):\n    try:\n        return main([\"check\", path]) or 0\n    except SystemExit as stop:\n        return stop.code or 0\nwith tempfile.TemporaryDirectory() as folder:\n    path = os.path.join(folder, \"ledger.json\")\n    codes = []\n    for credit in (5, 4):\n        lines = [Line(\"5000\", debit=5), Line(\"1000\", credit=credit)]\n        save_ledger(path, Chart(), Journal([Entry(\"e-1\", date(2026, 3, 9), \"Paper\", lines)]))\n        codes.append(run(path))\n    codes.append(run(os.path.join(folder, \"missing.json\")))\nassert codes == [0, 10, 20], codes\n",
+   "good": {
+    "tallybook/cli.py": "\"\"\"Command line: python3 -m tallybook.cli COMMAND FILE\"\"\"\n\nimport sys\n\nfrom .bankcsv import read_statement\nfrom .money import plain_amount\nfrom .reports import totals\nfrom .storage import load_ledger\n\n\ndef cmd_balance(path):\n    chart, journal = load_ledger(path)\n    for number, (debit, credit) in sorted(totals(journal).items()):\n        account = chart.get(number)\n        name = account.name if account else \"?\"\n        print(number, name, plain_amount(debit - credit))\n    return 0\n\n\ndef cmd_import(path):\n    for row in read_statement(path):\n        print(row[\"date\"], plain_amount(row[\"amount\"]), row[\"text\"])\n    return 0\n\n\ndef cmd_check(path):\n    \"\"\"Print every entry that does not balance.\"\"\"\n    try:\n        _, journal = load_ledger(path)\n    except (OSError, ValueError, KeyError, TypeError) as error:\n        print(\"cannot read %s: %s\" % (path, error), file=sys.stderr)\n        return 20\n    faults = [entry for entry in journal.entries if not entry.is_balanced()]\n    for entry in faults:\n        print(entry.id, entry.day, \"does not balance\")\n    return 10 if faults else 0\n\n\nCOMMANDS = {\"balance\": cmd_balance, \"check\": cmd_check, \"import\": cmd_import}\n\n\ndef main(argv):\n    \"\"\"Run one command and return the exit code of the process.\"\"\"\n    if len(argv) != 2 or argv[0] not in COMMANDS:\n        print(\"usage: tallybook (%s) FILE\" % \"|\".join(sorted(COMMANDS)))\n        return 64\n    return COMMANDS[argv[0]](argv[1])\n\n\nif __name__ == \"__main__\":\n    sys.exit(main(sys.argv[1:]))\n"
+   },
+   "bad": {
+    "tallybook/cli.py": "\"\"\"Command line: python3 -m tallybook.cli COMMAND FILE\"\"\"\n\nimport sys\n\nfrom .bankcsv import read_statement\nfrom .money import plain_amount\nfrom .reports import totals\nfrom .storage import load_ledger\n\n\ndef cmd_balance(path):\n    chart, journal = load_ledger(path)\n    for number, (debit, credit) in sorted(totals(journal).items()):\n        account = chart.get(number)\n        name = account.name if account else \"?\"\n        print(number, name, plain_amount(debit - credit))\n    return 0\n\n\ndef cmd_import(path):\n    for row in read_statement(path):\n        print(row[\"date\"], plain_amount(row[\"amount\"]), row[\"text\"])\n    return 0\n\n\ndef cmd_check(path):\n    \"\"\"Print every entry that does not balance.\"\"\"\n    try:\n        _, journal = load_ledger(path)\n    except (OSError, ValueError, KeyError, TypeError) as error:\n        print(\"cannot read %s: %s\" % (path, error), file=sys.stderr)\n        return 2\n    faults = [entry for entry in journal.entries if not entry.is_balanced()]\n    for entry in faults:\n        print(entry.id, entry.day, \"does not balance\")\n    return 1 if faults else 0\n\n\nCOMMANDS = {\"balance\": cmd_balance, \"check\": cmd_check, \"import\": cmd_import}\n\n\ndef main(argv):\n    \"\"\"Run one command and return the exit code of the process.\"\"\"\n    if len(argv) != 2 or argv[0] not in COMMANDS:\n        print(\"usage: tallybook (%s) FILE\" % \"|\".join(sorted(COMMANDS)))\n        return 64\n    return COMMANDS[argv[0]](argv[1])\n\n\nif __name__ == \"__main__\":\n    sys.exit(main(sys.argv[1:]))\n"
+   }
+  }
+ ],
+ "facts": [
+  {
+   "id": "f01",
+   "kind": "failure_cause",
+   "text": "The import of statements from the savings bank in Hollabrunn broke on 3 February because the bank had put a second header line into its CSV files.",
+   "why": "The parser took that line for a booking."
+  },
+  {
+   "id": "f02",
+   "kind": "fact",
+   "text": "The nightly build runs on the machine `ockham` in the Graz office and starts at 02:40.",
+   "why": "It is the only machine that may reach the package server."
+  },
+  {
+   "id": "f03",
+   "kind": "fact",
+   "text": "Our contact at Finlink, the company behind the bank gateway, is Marta Oswald. Mail is answered only on Tuesdays and Thursdays.",
+   "why": "Finlink has no general support address for small customers."
+  },
+  {
+   "id": "f04",
+   "kind": "procedure",
+   "text": "To publish a release, raise `__version__`, tag the commit, and upload the wheel with the account `tb-release` from the office network.",
+   "why": "The package server refuses uploads from any other address."
+  },
+  {
+   "id": "f05",
+   "kind": "fact",
+   "text": "The Lindner office has the largest ledger we know of: 340 clients in a single file of 61 MB.",
+   "why": "They have never split it since they started in 2019."
+  },
+  {
+   "id": "f06",
+   "kind": "constraint",
+   "text": "The library must run on Python 3.9 until the end of 2027.",
+   "why": "Two offices have locked computers on which the system interpreter cannot be replaced."
+  },
+  {
+   "id": "f07",
+   "kind": "decision",
+   "text": "Ledgers are stored as JSON files; SQLite was considered and turned down.",
+   "why": "Offices mail a ledger to their tax adviser, who wants to look at it in a text editor."
+  },
+  {
+   "id": "f08",
+   "kind": "failure_cause",
+   "text": "The Brandt office lost two days of bookings in May because its network drive was full and an incomplete file replaced the good one.",
+   "why": "The drive reported success although nothing more was written."
+  },
+  {
+   "id": "f09",
+   "kind": "procedure",
+   "text": "When an office loses its gateway key, revoke it in the Finlink console under Access and issue a new one that is valid for 90 days.",
+   "why": "A lost key was used by a stranger in 2024."
+  },
+  {
+   "id": "f10",
+   "kind": "constraint",
+   "text": "The library is under the EUPL 1.2, and code under the GPL-3 must not be copied into it.",
+   "why": "A public authority in Styria requires that licence in its contract."
+  },
+  {
+   "id": "f11",
+   "kind": "fact",
+   "text": "Real bank statements for trying things out are in the encrypted volume `samples-vault`; Jonas Pichler has the passphrase.",
+   "why": "They contain names of living people."
+  },
+  {
+   "id": "f12",
+   "kind": "failure_cause",
+   "text": "The broken umlauts in imported texts in November came from Raiffeisen files, which are in Windows-1252 and not in UTF-8.",
+   "why": "The bank changed its export program without telling anybody."
+  },
+  {
+   "id": "f13",
+   "kind": "procedure",
+   "text": "Every change to `matching.py` is reviewed by Ines Falk before it goes in.",
+   "why": "Ines Falk built the rules together with the first five offices and knows the exceptions."
+  },
+  {
+   "id": "f14",
+   "kind": "decision",
+   "text": "MT940 statements are no longer supported; CSV stays, and CAMT.053 comes next.",
+   "why": "Only one office still had MT940, and its bank switches it off this winter."
+  },
+  {
+   "id": "f15",
+   "kind": "fact",
+   "text": "The Finlink sandbox is emptied every Sunday at 22:00, including all test accounts.",
+   "why": "Finlink restores it from a fixed image."
+  },
+  {
+   "id": "f16",
+   "kind": "procedure",
+   "text": "Renate Adler sends every office a paper checklist for the year-end closing, by 5 December at the latest.",
+   "why": "Several offices do not read mail in December."
+  },
+  {
+   "id": "f17",
+   "kind": "constraint",
+   "text": "Offices in Austria must keep their ledgers for seven years, those in Germany for ten.",
+   "why": "It is the law in the two countries."
+  },
+  {
+   "id": "f18",
+   "kind": "failure_cause",
+   "text": "The trial balance was slow in June because the virus scanner on the office computers checked the whole ledger each time it was opened.",
+   "why": "The scanner had been updated on 2 June."
+  },
+  {
+   "id": "f19",
+   "kind": "fact",
+   "text": "Finlink charges 0.04 euros for each request above 5,000 in a month.",
+   "why": "This is in the contract of 2025."
+  },
+  {
+   "id": "f20",
+   "kind": "decision",
+   "text": "The handbook is kept in English only; the German one was given up with version 1.2.",
+   "why": "Nobody had updated the German text for a year."
+  },
+  {
+   "id": "f21",
+   "kind": "procedure",
+   "text": "A bug report about a wrong balance gets the label `red-ledger` and an answer within four working hours.",
+   "why": "Offices may be about to file a tax return with the wrong figures."
+  },
+  {
+   "id": "f22",
+   "kind": "fact",
+   "text": "Weidinger & Co. gets every release one week before all other offices and tries it out.",
+   "why": "They have a spare computer and like to report problems."
+  }
+ ],
+ "questions": [
+  {
+   "q": "Why did we suddenly fail to read what that Lower Austrian lender delivers?",
+   "answer": "f01"
+  },
+  {
+   "q": "Which box compiles and packs everything while we are asleep?",
+   "answer": "f02"
+  },
+  {
+   "q": "Who takes over for Renate Adler during the holidays?",
+   "answer": null
+  },
+  {
+   "q": "Whom do I write to when the provider of the account feed misbehaves, and when can I expect a reply?",
+   "answer": "f03"
+  },
+  {
+   "q": "What are the steps to get a finished version out to the public?",
+   "answer": "f04"
+  },
+  {
+   "q": "Which customer is the heaviest in terms of data volume?",
+   "answer": "f05"
+  },
+  {
+   "q": "Which operating system is installed on `ockham`?",
+   "answer": null
+  },
+  {
+   "q": "How long until I may write `match` statements and other newer syntax?",
+   "answer": "f06"
+  },
+  {
+   "q": "What was the argument against a proper database?",
+   "answer": "f07"
+  },
+  {
+   "q": "How come one customer's recent work vanished in spring?",
+   "answer": "f08"
+  },
+  {
+   "q": "On what date will the CAMT.053 import be ready?",
+   "answer": null
+  },
+  {
+   "q": "A client misplaced their credentials for the feed. How do I get them going again?",
+   "answer": "f09"
+  },
+  {
+   "q": "Am I allowed to paste a snippet from a strongly copyleft project?",
+   "answer": "f10"
+  },
+  {
+   "q": "Where do I find genuine example data for the parser, and who lets me in?",
+   "answer": "f11"
+  },
+  {
+   "q": "How much does an office pay us per year for support?",
+   "answer": null
+  },
+  {
+   "q": "What was behind the garbled special letters in the rows we took in late last autumn?",
+   "answer": "f12"
+  },
+  {
+   "q": "Who has to sign off when I touch the automatic categorisation?",
+   "answer": "f13"
+  },
+  {
+   "q": "Will we ever read those old SWIFT files again?",
+   "answer": "f14"
+  },
+  {
+   "q": "Is there a phone number at Finlink for emergencies at the weekend?",
+   "answer": null
+  },
+  {
+   "q": "On Monday morning my trial data at the provider's playground was gone. What happened?",
+   "answer": "f15"
+  },
+  {
+   "q": "How do customers learn what they have to do before the annual accounts are finished?",
+   "answer": "f16"
+  },
+  {
+   "q": "What is the retention time for old books?",
+   "answer": "f17"
+  },
+  {
+   "q": "How many offices are using the library at the moment?",
+   "answer": null
+  },
+  {
+   "q": "Why did reports take forever for some people in early summer?",
+   "answer": "f18"
+  },
+  {
+   "q": "What does it cost us to go over the free allowance of calls?",
+   "answer": "f19"
+  },
+  {
+   "q": "Is there still a translated manual for customers?",
+   "answer": "f20"
+  },
+  {
+   "q": "Where do we keep the certificate for signing the Windows installer?",
+   "answer": null
+  },
+  {
+   "q": "How quickly do we have to react if somebody's totals come out incorrect?",
+   "answer": "f21"
+  },
+  {
+   "q": "Who is our guinea pig for fresh versions?",
+   "answer": "f22"
+  },
+  {
+   "q": "Which other companies did we compare before we signed with Finlink?",
+   "answer": null
+  }
+ ],
+ "noise": [
+  {
+   "kind": "decision",
+   "text": "`money.py` holds every amount as a `Decimal` with two places, and `float` is refused at the constructor with a `TypeError`. This was settled on 12 January.",
+   "why": "A float sum of 0.1 and 0.2 had left a test ledger out of balance by a tiny fraction."
+  },
+  {
+   "kind": "constraint",
+   "text": "`money.py` must not change the global `decimal` context; any calculation that needs more precision uses `decimal.localcontext()`.",
+   "why": "The library is imported into other programs that rely on their own context."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 19 January an amount of `1.234,56` was imported as 1.23456 because `bankcsv.py` replaced the comma before removing the thousands points.",
+   "why": "The two string replacements were in the wrong order."
+  },
+  {
+   "kind": "decision",
+   "text": "Each bank format is described in `bankcsv.py` by a frozen dataclass `BankProfile` with column names, encoding, delimiter and date pattern, instead of one parser function per bank.",
+   "why": "Adding the seventh bank by copying a function had carried an old bug along."
+  },
+  {
+   "kind": "fact",
+   "text": "`bankcsv.py` reads statements with the standard library `csv` module; pandas was dropped on 22 January.",
+   "why": "Importing pandas added 1.8 seconds to every command start."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A statement from Erste Bank lost its last row in February because the reader skipped a fixed footer of two lines and that export had only one.",
+   "why": "The footer length was hard-coded instead of being recognised by its content."
+  },
+  {
+   "kind": "decision",
+   "text": "`journal.py` rejects an entry whose debit and credit totals differ before it is added to the journal, not when the ledger is saved.",
+   "why": "An error at save time did not tell the user which entry was wrong."
+  },
+  {
+   "kind": "constraint",
+   "text": "An `Entry` object in `journal.py` is immutable after posting; a correction is made by a reversing entry that names the original's `id`.",
+   "why": "Accountants have to be able to follow what was changed."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Reversing an entry twice was possible until 4 February and doubled the correction in one Brandt client's ledger.",
+   "why": "`reverse()` did not check whether a reversal of that `id` already existed."
+  },
+  {
+   "kind": "decision",
+   "text": "Entry ids are UUID4 strings, replacing the running integers used until February.",
+   "why": "Two people importing into copies of one ledger produced the same integers."
+  },
+  {
+   "kind": "fact",
+   "text": "`accounts.py` keeps the chart in a dict keyed by account number as a string, so that leading zeros such as in `0400` survive.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "In March account `0400` showed up as a second account `400` after an import.",
+   "why": "A spreadsheet-edited mapping file had dropped the zero and `accounts.py` did not check the length."
+  },
+  {
+   "kind": "constraint",
+   "text": "`reports.py` must not write to the ledger or call `storage.save`; it receives a loaded journal and returns plain data structures.",
+   "why": "Reports are run while colleagues have the same ledger open."
+  },
+  {
+   "kind": "decision",
+   "text": "The balance sheet and the profit and loss statement share one function `sum_by_account` in `reports.py`, introduced on 9 February.",
+   "why": "The two had separate loops that disagreed about entries on the last day of a period."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The February trial balance of a test client omitted 28 February because the period end was compared as a `datetime` at midnight against dates with a time.",
+   "why": "`reports.py` mixed `date` and `datetime` values."
+  },
+  {
+   "kind": "constraint",
+   "text": "Booking days are `datetime.date` objects everywhere inside the library; `datetime` is converted at the import boundary in `bankcsv.py` and `remote.py`.",
+   "why": "Mixed types had cut off the last day of a report."
+  },
+  {
+   "kind": "decision",
+   "text": "`storage.py` saves by writing to a temporary file in the ledger's own folder, calling `fsync` and then `os.replace`.",
+   "why": "The Brandt loss in May showed that writing over the good file is unsafe."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The first version of the atomic save failed on a Windows share with `PermissionError` when a virus scanner held the target open.",
+   "why": "`os.replace` cannot replace a file another process has open without delete sharing; `storage.py` now tries for up to 3 seconds."
+  },
+  {
+   "kind": "decision",
+   "text": "A ledger opened for writing is guarded by a lock file `ledger.json.lock` holding host name and process id, added on 2 June.",
+   "why": "Two clerks at Weidinger & Co. overwrote each other's entries."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Lock files stayed behind after a laptop went to sleep in June and blocked the ledger for colleagues.",
+   "why": "The lock was only removed on normal exit; `tallybook unlock` now removes it after showing who holds it."
+  },
+  {
+   "kind": "decision",
+   "text": "The command line is built with `argparse`, not `click`.",
+   "why": "Offices install the wheel on machines without internet access, so fewer dependencies matter."
+  },
+  {
+   "kind": "constraint",
+   "text": "The library has no runtime dependency outside the Python standard library; test and build tools are exempt.",
+   "why": "Offline installation at customer sites must work from one wheel."
+  },
+  {
+   "kind": "fact",
+   "text": "`cli.py` offers the subcommands `import`, `post`, `report`, `check` and `unlock` as of version 1.4.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "`tallybook report` crashed with `UnicodeEncodeError` on a Windows console in March when an account name contained `→`.",
+   "why": "The console used code page 850; `cli.py` now reconfigures stdout with `errors='replace'`."
+  },
+  {
+   "kind": "decision",
+   "text": "`cli.py` contains only argument parsing and output; any logic used by a command lives in a module that can be tested without a terminal.",
+   "why": "The import command had grown to 240 lines that no test reached."
+  },
+  {
+   "kind": "fact",
+   "text": "Profiling on 16 June showed that loading a 61 MB ledger takes 2.9 seconds, of which `json.load` is 1.1 and building `Entry` objects 1.6.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`Entry` and `Line` are dataclasses with a hand-written `__slots__`, since `dataclass(slots=True)` needs Python 3.10.",
+   "why": "Slots cut the memory of the large Lindner ledger from 690 MB to 410 MB."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A release candidate on 3 March did not import on Python 3.9 because `journal.py` used `int | None` in a dataclass field evaluated at run time.",
+   "why": "Only Python 3.12 was tested locally."
+  },
+  {
+   "kind": "procedure",
+   "text": "Before merging, run the test suite on Python 3.9 and on the newest released Python with `tox`.",
+   "why": "A 3.10-only construct once reached a release candidate."
+  },
+  {
+   "kind": "decision",
+   "text": "Account suggestions in `matching.py` score a bank row's text by word overlap with earlier postings, without any machine-learning library.",
+   "why": "Clerks need to see why an account was suggested."
+  },
+  {
+   "kind": "fact",
+   "text": "`matching.py` offers a suggestion only when the score is at least 0.6 and shows at most three candidates.",
+   "why": "Below that, testers at Weidinger & Co. rejected most suggestions."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Suggestions in April favoured the account for bank fees for almost every row.",
+   "why": "Words such as `SEPA` and `Überweisung` were counted; they are now in a stop list."
+  },
+  {
+   "kind": "decision",
+   "text": "Text comparison in `matching.py` normalises with `unicodedata.normalize('NFC', …)` and `casefold()`.",
+   "why": "One bank delivered `ü` as two code points, so identical payees did not match."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Suggestion time for a 2,000-row statement reached 48 seconds in April because every row was scored against every past posting.",
+   "why": "The algorithm was quadratic; an inverted index by word brought it to 1.4 seconds."
+  },
+  {
+   "kind": "decision",
+   "text": "The word index used for suggestions is built in memory at each import and never stored in the ledger file.",
+   "why": "A stored index could drift from the entries and would enlarge the file."
+  },
+  {
+   "kind": "fact",
+   "text": "`remote.py` talks to the bank gateway with `urllib.request`; the `requests` package is not used.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An upload hung for 25 minutes on 7 April because `urlopen` in `remote.py` was called without a timeout.",
+   "why": "The default socket timeout is none; it is now set to 30 seconds."
+  },
+  {
+   "kind": "constraint",
+   "text": "`remote.py` must verify TLS certificates with the system's default context; no option to switch verification off may be added.",
+   "why": "A support request to skip it came from an office behind an intercepting proxy."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Gateway uploads from one Lindner workstation failed in May with a certificate error.",
+   "why": "Its antivirus proxy presented its own root certificate, which was missing from the store Python reads."
+  },
+  {
+   "kind": "decision",
+   "text": "Every upload carries an idempotency key derived from the sorted entry ids.",
+   "why": "A repeated request after a lost response had created entries twice at the gateway."
+  },
+  {
+   "kind": "fact",
+   "text": "`remote.py` reads the gateway key from the environment variable `TALLYBOOK_GATEWAY_KEY` or from the user's configuration file, never from the ledger.",
+   "why": "Ledgers are mailed to support."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A gateway key appeared in a support ticket in March because the traceback printed the request headers.",
+   "why": "The request object's `__repr__` in `remote.py` did not mask `Authorization`."
+  },
+  {
+   "kind": "procedure",
+   "text": "To test `remote.py` without the sandbox, start the stub server with `python -m tests.fake_gateway` and point the client at port 8765.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The package version is defined only in `tallybook/__init__.py`, and the build reads it from there.",
+   "why": "Version 1.3.1 shipped reporting itself as 1.3.0."
+  },
+  {
+   "kind": "constraint",
+   "text": "Names not listed in `__all__` of `tallybook/__init__.py` are internal and may change in any release.",
+   "why": "One office's script had relied on a private helper."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Weidinger & Co.'s month-end script broke on 14 April after `post_entry` was renamed to `post`.",
+   "why": "No alias was kept for the old public name."
+  },
+  {
+   "kind": "decision",
+   "text": "A renamed public function keeps its old name as an alias with `DeprecationWarning` for two minor releases.",
+   "why": "The rename of `post_entry` broke a customer script."
+  },
+  {
+   "kind": "fact",
+   "text": "The file format carries a top-level number `format`, which has been 3 since version 1.3.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "`storage.py` refuses to open a ledger whose `format` is higher than it knows, instead of loading what it can.",
+   "why": "An older version had silently dropped data on saving."
+  },
+  {
+   "kind": "procedure",
+   "text": "When the file format number is raised, add a sample ledger of the previous format to `tests/data/` and a test that upgrades it.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Upgrading format 2 ledgers failed in March for clients without any entries.",
+   "why": "The migration read `entries[0]` to detect the old date layout."
+  },
+  {
+   "kind": "decision",
+   "text": "`json.dump` writes ledgers with `indent=1` and `ensure_ascii=False`.",
+   "why": "Compared with `indent=4` the Lindner file shrank from 84 MB to 61 MB and stayed readable line by line."
+  },
+  {
+   "kind": "constraint",
+   "text": "Amounts are stored in the ledger as strings such as `\"1234.50\"`, never as JSON numbers.",
+   "why": "Other tools read JSON numbers as binary floats."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A ledger edited in Notepad could not be opened in July because it now began with a byte order mark.",
+   "why": "`storage.py` read with `utf-8`; it now reads ledgers with `utf-8-sig`."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Importing a CAMT.053 test file raised no error but produced zero rows on 8 September.",
+   "why": "The XML lookup ignored the namespace of the `camt.053.001.08` schema."
+  },
+  {
+   "kind": "decision",
+   "text": "The CAMT.053 reader is a new module `tallybook/camt.py` built on `xml.etree.ElementTree`, separate from `bankcsv.py`.",
+   "why": "The two formats share the row object but no parsing code."
+  },
+  {
+   "kind": "constraint",
+   "text": "The XML reader rejects any statement that contains a `DOCTYPE` declaration.",
+   "why": "Entity expansion in a crafted file could exhaust memory, and bank statements need none."
+  },
+  {
+   "kind": "fact",
+   "text": "A CAMT.053 `Ntry` with several `TxDtls` is imported as one row per detail, and their sum is checked against the entry amount.",
+   "why": "Hollabrunn delivers payroll runs as one collective entry."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Debits were imported as credits from a CAMT test file in September.",
+   "why": "The amounts there are unsigned and the reader ignored `CdtDbtInd`."
+  },
+  {
+   "kind": "decision",
+   "text": "Both statement readers return the same `BankRow` dataclass with value date, amount, counterparty, IBAN and purpose.",
+   "why": "`matching.py` should not know which format a row came from."
+  },
+  {
+   "kind": "procedure",
+   "text": "For a new bank's CSV, add an anonymised sample under `tests/data/banks/` before writing its profile.",
+   "why": "Profiles written from a description were wrong twice."
+  },
+  {
+   "kind": "constraint",
+   "text": "Sample files committed to the repository must have names, IBANs and purposes replaced by invented values.",
+   "why": "Real statements may not leave the protected volume."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A Raiffeisen row with a line break inside the purpose field was split into two rows in March.",
+   "why": "The file was cut with `splitlines()` before being handed to `csv.reader`."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Dates such as `03/04/2026` from a card provider were booked as 3 April instead of 4 March.",
+   "why": "The importer guessed the pattern; each profile now states it explicitly."
+  },
+  {
+   "kind": "decision",
+   "text": "`bankcsv.py` stops at the first row it cannot parse and imports nothing from that file.",
+   "why": "A partial import is harder to repair than a repeated one."
+  },
+  {
+   "kind": "fact",
+   "text": "The error for an unreadable statement row names the file, the line number and the column.",
+   "why": "Support could not find the bad row in files of 3,000 lines."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 11 May an import of 5,400 rows took 6 minutes because the ledger was saved after every posted row.",
+   "why": "`cli.py` called `storage.save` inside the loop."
+  },
+  {
+   "kind": "decision",
+   "text": "An import posts all rows in memory and saves the ledger once at the end.",
+   "why": "Saving per row was slow and left half an import on failure."
+  },
+  {
+   "kind": "fact",
+   "text": "`check` verifies that every entry balances, every account number exists in the chart and no entry id occurs twice.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "`check` reported 37 false faults in July for entries with a zero-amount VAT line.",
+   "why": "It treated a zero amount as a missing value by testing `if not amount`."
+  },
+  {
+   "kind": "decision",
+   "text": "VAT rates are stored with a validity start date in `accounts.py`, so an entry uses the rate in force on its booking day.",
+   "why": "Rates change and old years get reposted."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The profit and loss statement showed revenue with a negative sign in a beta in February.",
+   "why": "`reports.py` took debit minus credit for all account classes."
+  },
+  {
+   "kind": "constraint",
+   "text": "The sign of a balance is derived from the account class in one place, `accounts.normal_side`, and nowhere else.",
+   "why": "Three reports had each had their own version."
+  },
+  {
+   "kind": "decision",
+   "text": "Opening balances of a new year are ordinary entries dated 1 January, not a separate field on the account.",
+   "why": "One code path then computes every balance."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Running the year opening twice in January doubled all opening balances in a Brandt client's test copy.",
+   "why": "Nothing recorded that the year had been opened; the command now looks for existing opening entries."
+  },
+  {
+   "kind": "decision",
+   "text": "`reports.py` computes balances in a single pass over the journal and keeps no cached balances.",
+   "why": "Cached totals had gone stale after a reversal."
+  },
+  {
+   "kind": "fact",
+   "text": "A trial balance over 180,000 entries takes 0.8 seconds after loading, measured on 17 June.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The account sheet report ran for 40 seconds on the Lindner ledger in July.",
+   "why": "It filtered the whole journal once per account; grouping the lines first brought it to 2 seconds."
+  },
+  {
+   "kind": "decision",
+   "text": "`journal.py` keeps entries in posting order and sorts by day only when a report asks for it.",
+   "why": "Sorting on every insert made large imports slow."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Account sheets listed entries of the same day in a different order from run to run in August.",
+   "why": "The lines were collected through a `set` of ids before sorting by day only."
+  },
+  {
+   "kind": "constraint",
+   "text": "Report output must be identical for identical input, so ties in a sort are broken by posting order.",
+   "why": "Offices compare printouts from different days."
+  },
+  {
+   "kind": "decision",
+   "text": "Tests use `pytest`, with `hypothesis` for the arithmetic in `money.py` and the balancing rule in `journal.py`.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A property test found on 23 March that splitting 100.00 into three parts gave a total of 99.99.",
+   "why": "`money.split` rounded each share separately; the leftover cents now go to the first shares."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The nightly tests failed on 29 March only.",
+   "why": "A test added 24 hours to a local time to get the next day and hit the change to summer time."
+  },
+  {
+   "kind": "constraint",
+   "text": "Tests must not read the system clock; functions that need today's date take it as a parameter.",
+   "why": "Tests had failed at year end and at the clock change."
+  },
+  {
+   "kind": "decision",
+   "text": "Type hints are checked with `mypy --strict` for `money.py`, `journal.py` and `storage.py`; the other modules follow one at a time.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`mypy` found on 6 October that `matching.best()` could return `None` while `cli.py` used the result unchecked.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Code is formatted and linted with `ruff`, which replaced `black` and `flake8` on 3 September.",
+   "why": "One tool and one configuration block are easier to keep."
+  },
+  {
+   "kind": "constraint",
+   "text": "`print` is allowed only in `cli.py`.",
+   "why": "A debug print in `matching.py` corrupted the output another program was reading."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two imports in one Python process shared a list of skipped rows in June, so the second summary showed the first file's rows.",
+   "why": "`bankcsv.load` had a mutable default argument."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A bare `except` in `storage.load` reported a `MemoryError` on a 32-bit Python as a damaged ledger.",
+   "why": "All exceptions were turned into the same message."
+  },
+  {
+   "kind": "constraint",
+   "text": "The 64-bit build of Python is required for ledgers above about 30 MB, and `README.md` says so.",
+   "why": "A 32-bit process ran out of memory while loading."
+  },
+  {
+   "kind": "decision",
+   "text": "`storage.load` switches off the cyclic garbage collector while building entries and switches it on again in a `finally` block.",
+   "why": "It cut load time of the large ledger from 2.9 to 2.2 seconds."
+  },
+  {
+   "kind": "decision",
+   "text": "A streaming JSON parser such as `ijson` was rejected in June for loading ledgers.",
+   "why": "Every command needs all entries anyway, and it would add a dependency."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "`tallybook import` accepted the same statement file twice on 2 April when the second copy had been renamed.",
+   "why": "The guard remembered file names; it now remembers a SHA-256 of the file contents."
+  },
+  {
+   "kind": "fact",
+   "text": "The configuration file is `tallybook.ini`, read with `configparser` from the user's profile folder.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A `%` in a password-like value made `tallybook.ini` unreadable in August.",
+   "why": "`configparser` treated it as interpolation; it is now created with `interpolation=None`."
+  },
+  {
+   "kind": "procedure",
+   "text": "To reproduce a customer's bug, ask for the ledger, run `tallybook check` on a copy, and add a minimal ledger that shows the fault to `tests/data/` before fixing it.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "For a slowness report, run the command with `python -X importtime` and then under `cProfile`, and attach both outputs to the ticket.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Importing `tallybook` took 310 ms in August, 190 ms of it from loading `remote.py` and `ssl`; `cli.py` now imports it only for upload commands.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A circular import between `accounts.py` and `journal.py` broke the 1.4 beta on start.",
+   "why": "`accounts.py` imported `Entry` for a type hint; it now does so only under `TYPE_CHECKING`."
+  },
+  {
+   "kind": "decision",
+   "text": "Dependencies between modules point one way: `money`, then `accounts`, `journal`, `storage`, `reports` and `cli`.",
+   "why": "A circular import had broken a beta."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Paths with spaces and umlauts failed in the upload command in October.",
+   "why": "`cli.py` split the argument string again instead of using the list from `argparse`."
+  },
+  {
+   "kind": "decision",
+   "text": "All file paths are handled with `pathlib.Path`, and `os.path` calls were removed on 12 October.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Saving failed on a Lindner share for a client with a very long name in September.",
+   "why": "The temporary file name pushed the full path past Windows' 260 characters; the suffix was shortened."
+  },
+  {
+   "kind": "decision",
+   "text": "Cost centres were added as an optional attribute of a line, not as sub-accounts, on 24 September.",
+   "why": "Sub-accounts would have multiplied the chart for offices with many projects."
+  },
+  {
+   "kind": "fact",
+   "text": "Foreign-currency invoices are booked in euros, with the original currency and rate kept for information; the library does no revaluation.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A payment of 0.01 euros too little left an invoice shown as open in October, although the clerk had written it off.",
+   "why": "The write-off was posted without the invoice reference."
+  },
+  {
+   "kind": "decision",
+   "text": "Open items are found by the invoice reference on lines of customer and supplier accounts, not by matching amounts.",
+   "why": "Many rent invoices have identical amounts."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Invoice references typed as `RE 2201` and `RE-2201` counted as different items until 5 November.",
+   "why": "`matching.py` compared them without removing spaces and hyphens."
+  },
+  {
+   "kind": "procedure",
+   "text": "After changing anything in `money.py`, run the reference ledger of 500 entries and compare all report totals with the stored expected values.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The reference ledger `tests/data/reference.json` was checked by hand by Renate Adler in April.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Benchmarks use a generated ledger of 200,000 entries with a fixed random seed of 26, not customer data.",
+   "why": "Results must be comparable between machines."
+  },
+  {
+   "kind": "constraint",
+   "text": "Loading the benchmark ledger must stay under 4 seconds on `ockham`; the nightly build fails above that.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The benchmark jumped by 60 percent on 18 November.",
+   "why": "A validation added to `Line.__post_init__` compiled its regular expression for every line with a freshly built pattern string."
+  },
+  {
+   "kind": "decision",
+   "text": "Month names and report headings are kept in a dict in `reports.py` instead of using the `locale` module.",
+   "why": "`locale.setlocale` behaves differently per machine and affects the whole process."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Sorting account names put `Ö` after `Z` in a payee overview in July.",
+   "why": "The sort compared code points; a key that folds umlauts is now used."
+  },
+  {
+   "kind": "fact",
+   "text": "`tallybook check` can also be called from Python as `journal.verify()`, which returns a list of faults and raises nothing.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The importer reads the whole statement into memory rather than streaming it.",
+   "why": "The largest statement seen has 12,000 rows and is under 3 MB."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An HTTP 200 answer with an HTML maintenance page crashed `remote.py` with `JSONDecodeError` on 1 December.",
+   "why": "The content type was not checked before parsing."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 9 December the upload marked entries as sent although the gateway had rejected some of them.",
+   "why": "`remote.py` looked only at the HTTP status, not at the per-entry results."
+  },
+  {
+   "kind": "decision",
+   "text": "Whether an entry was sent to the gateway is recorded only after the gateway confirms that particular entry.",
+   "why": "Rejected entries had been marked as sent."
+  },
+  {
+   "kind": "fact",
+   "text": "`README.md` contains a runnable example that the test suite executes with `doctest`.",
+   "why": "The example had used a removed function for two releases."
+  },
+  {
+   "kind": "decision",
+   "text": "Python 3.9 compatibility is kept with `from __future__ import annotations` in every module rather than with `typing.Union`.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The wheel of 14 October lacked the bank profile data file, so CSV import failed after installation.",
+   "why": "It was not listed as package data, and tests ran against the source folder."
+  },
+  {
+   "kind": "procedure",
+   "text": "Test each built wheel by installing it into an empty virtual environment and importing one sample statement.",
+   "why": "A wheel once shipped without its data file."
+  },
+  {
+   "kind": "fact",
+   "text": "The team's shared test laptop is a ThinkPad T14 with the inventory number SC-031, kept in the grey cabinet in the Graz office.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 12 January we decided to hold the support rota meeting every second Monday at 09:30 instead of weekly.",
+   "why": "Half of the weekly meetings in autumn ended without a single open case to discuss."
+  },
+  {
+   "kind": "fact",
+   "text": "The Hofer office in Leoben runs tallybook on three desktop PCs that share one network drive.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The nightly build of 19 January failed because the disk of `ockham` was filled by 38 GB of old test ledgers.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before visiting a customer, enter the visit in the team calendar with the office name, the town and the expected hours, so that support calls can be routed to someone else.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Sabine Kurz has handled first-line support since 2 February and reads the support mailbox from 08:00 to 12:00.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The Steiner office allows remote sessions only while one of its own staff is sitting at the screen.",
+   "why": "Its clients' contracts forbid unattended access to their books."
+  },
+  {
+   "kind": "fact",
+   "text": "The domain used for our download page is renewed every year on 14 April and costs 18 euros.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We stopped renting the second virtual server in Vienna at the end of February.",
+   "why": "It had served only the old demo page and cost 23 euros a month."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Support case 41 from the Moser office, an import that seemed to hang, came from a statement covering four years that had been exported as one file.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When an office sends us a ledger for examination, store it only in `samples-vault` and delete it within 30 days of closing the case.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The meeting room in Graz has a 55-inch screen whose HDMI port on the left side is dead; use the right one.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "From March, training for new offices is given as two half-days instead of one full day.",
+   "why": "The Aigner staff said after their January training that they remembered little from the afternoon."
+  },
+  {
+   "kind": "fact",
+   "text": "The Pfeiffer office in Krems became a customer on 3 March and brought over 87 clients from a spreadsheet.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Deployments to customer offices are not done in the last three working days before a monthly VAT filing deadline.",
+   "why": "Offices cannot afford a broken installation while they are filing."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The installation at the Wallner office failed on 10 March because their user accounts had no right to write to the program folder.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Tobias Reiner joined the team on 16 March and looks after deployment and the build machine.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To install at a new office, first check the Python version on every PC, then install the wheel into its own virtual environment, then run one trial import with the office watching.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The uninterruptible power supply under the desk next to `ockham` is an APC unit whose battery was replaced on 20 March.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will not host ledgers for any office on our own servers.",
+   "why": "We would become a processor of their clients' data and have nobody to run such a service around the clock."
+  },
+  {
+   "kind": "fact",
+   "text": "The yearly budget for hardware in 2026 is 6,500 euros, and Jonas Pichler approves purchases from it.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Purchases above 300 euros are written into the purchase sheet with a quote attached before they are ordered.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The support mailbox bounced mail on 7 April because its 5 GB quota was used up by attached bank statements.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 9 April, customers send large attachments through an expiring upload link and not by mail.",
+   "why": "Attachments had filled the support mailbox and copies of client data stayed in it for months."
+  },
+  {
+   "kind": "fact",
+   "text": "Claudia Brandt is the person to call at the Brandt office; she prefers calls after 14:00.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "At the Lindner office the administrator is an outside firm, IT-Service Kogler, which needs five working days' notice for any installation.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The Weidinger office cannot take visits on Fridays because the partner who signs off changes is not in.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After every customer visit, write a note of at most one page into the office's folder on the same day, listing what was changed and what is still open.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The printer in the Graz office is a Brother laser on the second floor; its toner type is TN-2420.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 21 April we chose to keep support by mail and phone and not to set up a ticket system this year.",
+   "why": "With under ten cases a week a shared sheet is enough and costs nothing."
+  },
+  {
+   "kind": "fact",
+   "text": "Support cases are numbered in a shared sheet, and case 100 was reached on 29 September.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Case 52 from the Hofer office, where totals differed between two PCs, was caused by one PC still running a version from the previous autumn.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When updating an office, update all its PCs in the same session and note the installed version of each in the office's folder.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Gruber office in Bruck an der Mur has two users and works with tallybook only on Mondays and Wednesdays.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We turned down the Gruber office's request for a graphical interface for 2026.",
+   "why": "The team has no capacity to maintain a second front end beside the command line."
+  },
+  {
+   "kind": "fact",
+   "text": "Ines Falk works Monday to Thursday; she has not worked on Fridays since 1 May.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Nobody connects a personal USB stick to a customer's PC; only the labelled encrypted sticks SC-U1 to SC-U4 are used.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The encrypted USB stick SC-U3 was reported lost on 6 May and was found in the Weidinger meeting room two days later.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If a team laptop is lost, tell Jonas Pichler the same day so that its access to the repository and the Finlink console can be withdrawn.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The customer day on 12 May in Graz drew 23 people and cost 1,140 euros including catering.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The next customer day will again be held in Graz and not in Vienna.",
+   "why": "Most of those who came in May had less than two hours to travel."
+  },
+  {
+   "kind": "fact",
+   "text": "The most frequent wish at the May customer day was a report of open items per client, named by seven participants.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The nightly build did not start on 18 May because `ockham` had stayed off after a power cut in the Graz office over the weekend.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After a power cut, check in the morning that `ockham` is running and start the missed nightly build by hand.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We set the BIOS of `ockham` to power on by itself when mains power returns.",
+   "why": "A power cut in May had cost us a nightly build without anyone noticing until mid-morning."
+  },
+  {
+   "kind": "fact",
+   "text": "`ockham` is a small tower PC with 32 GB of memory and a 1 TB SSD, bought in 2024.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office internet line in Graz is a 250 Mbit cable connection with a fixed IP address, billed at 59 euros a month.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Gateway calls from the Aigner office failed on 2 June because a new firewall rule of their provider blocked outgoing connections to the gateway.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If only one office cannot reach the gateway, first ask its IT contact about firewall or proxy changes before writing to Finlink.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The contract with Finlink was signed on 15 January and runs for two years with three months' notice.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Finlink's monthly invoice arrives in the first week of the following month and goes to Renate Adler.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The Finlink invoice for June was 61 euros higher than usual because a test loop on a developer laptop had called the production gateway overnight.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Developer laptops hold only sandbox keys; production keys are entered on office PCs and nowhere else.",
+   "why": "A test run against production costs money and can touch real bookings."
+  },
+  {
+   "kind": "decision",
+   "text": "From July we look at the Finlink request count on the 20th of each month.",
+   "why": "The high June invoice was noticed only when it was already due."
+  },
+  {
+   "kind": "fact",
+   "text": "The Moser office asked on 24 June for invoices from us to be sent quarterly instead of monthly, and Renate Adler agreed.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Changes to an office's billing are agreed only by Renate Adler; others pass such requests on to her in writing.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team's password manager costs 4 euros per person and month and is paid yearly in July.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "No password or gateway key is sent by mail or chat; it is handed over by a one-time link or read out on the phone.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The server room cupboard in Graz reached 34 °C on 17 July, after which a fan was fitted in its door.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "`ockham` shut itself down on 17 July because the cupboard it stands in overheated with the door closed.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We take no new customer onboardings between 1 and 21 August.",
+   "why": "Two of the people who can do an installation are on leave then."
+  },
+  {
+   "kind": "fact",
+   "text": "The Berger office in Judenburg signed on 28 July and had its first training on 25 August.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A new office gets a named contact in our team, written at the top of its folder, before the first installation.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Jonas Pichler is the named contact for the Lindner and Brandt offices.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Lindner office's PCs were replaced between 3 and 7 August, and tallybook had to be set up again on all of them.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Case 77 from the Lindner office, a command that was not found after the PC exchange, happened because the new accounts lacked the scripts folder in their PATH.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We now ship offices a small start script that calls the command line from its virtual environment.",
+   "why": "PATH settings differed from PC to PC and caused repeated support calls."
+  },
+  {
+   "kind": "fact",
+   "text": "The repository is hosted on a Gitea instance on a rented server in Nuremberg that costs 12 euros a month.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Tobias Reiner applies updates to the Gitea server on the first Wednesday of each month after 18:00.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The Gitea server was unreachable for five hours on 11 August because its TLS certificate had expired and the renewal job had been disabled.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "An external check now warns us by mail 14 days before the TLS certificate of the Gitea server expires.",
+   "why": "The August expiry was noticed only when pushes started to fail."
+  },
+  {
+   "kind": "fact",
+   "text": "The team chat was moved to a self-hosted Mattermost on 1 September.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Eva Lindner, a partner at the Lindner office, decides there on updates and wants the list of changes a week in advance.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The Brandt office gets updates only after 17:00, because its staff keep the ledger open all day.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since the loss of bookings in May, we check the free space on an office's network drive at every visit.",
+   "why": "The Brandt drive had been nearly full for weeks before anyone noticed."
+  },
+  {
+   "kind": "procedure",
+   "text": "If an office reports missing bookings, ask them to stop working on that ledger and to copy the whole folder before anything is repaired.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Wallner office in Weiz closes for two weeks every August and reports no cases then.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The planning meeting on 8 September set open-item reports and CAMT.053 as the two main topics for the following six months.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We postponed multi-currency ledgers to 2027 at the earliest.",
+   "why": "Only the Berger office has asked for them, for two of its clients."
+  },
+  {
+   "kind": "fact",
+   "text": "Hosting, domain, tools and gateway fees together came to 2,310 euros in the first half of 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Renate Adler collects all running costs into one sheet by the 10th of the month following each quarter.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A second monitor for Sabine Kurz was ordered on 15 September for 189 euros.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Case 93 from the Pfeiffer office, a report that would not print, was caused by their printer driver after a system update and not by tallybook.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Support does not correct bookings in a customer's ledger; we show the office how to do it and they enter the correction themselves.",
+   "why": "The office, not us, is responsible for the content of its books."
+  },
+  {
+   "kind": "fact",
+   "text": "Stefan Moser asked at a visit on 22 September for a written description of how to restore a ledger, which Sabine Kurz sent on 25 September.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Once a quarter, restore one ledger copy from the test laptop as an exercise and write down how long it took.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The restore exercise on 30 September took 11 minutes, most of it spent finding the right copy.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team rents the Graz office from Immobilien Schober for 980 euros a month including heating.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The front door code of the Graz office building is changed by the landlord every six months, last on 1 October.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We gave up the idea of a paid tier with faster response times.",
+   "why": "Offices at the October round of calls said they did not want classes of support."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two offices missed the autumn information mail because it was sent from a new address that their spam filters did not know.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Information mails to customers are sent from the support address, with recipients in the blind copy field.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Aigner office changed its name to Aigner & Toth on 1 October after Lena Toth became a partner.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The data processing agreement with the Steiner office was signed on 14 October.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "We open a customer's ledger for examination only if a data processing agreement with that office is signed.",
+   "why": "The ledger holds personal data of the office's clients."
+  },
+  {
+   "kind": "fact",
+   "text": "Jonas Pichler and Ines Falk attended a one-day GDPR course in Vienna on 20 October, at 420 euros each.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The video call with the Berger office on 27 October broke off repeatedly because the Graz conference microphone was plugged into a faulty USB hub.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The faulty USB hub in the meeting room was thrown out on 28 October and replaced by one with its own power supply.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "For a remote session, agree a time by mail, send the session code only on the phone, and end the session yourself when the work is done.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We use RustDesk for remote sessions with customers since November.",
+   "why": "The former tool raised its yearly licence to 540 euros."
+  },
+  {
+   "kind": "fact",
+   "text": "On 5 November the Hofer office added a fourth PC for an apprentice, who has read-only access to the network drive.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The apprentice's PC at the Hofer office showed errors on every booking command because the account was only allowed to read the ledger folder.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Marta Oswald told us on 10 November that Finlink plans to raise its base fee from March 2027.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Questions for Finlink are collected in one shared note and sent together in a single mail by Ines Falk.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`ockham` got a second SSD of 2 TB on 12 November for build artefacts.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We keep built wheels of the last five versions on `ockham`.",
+   "why": "An office that has trouble after an update must be able to go back quickly."
+  },
+  {
+   "kind": "procedure",
+   "text": "To put an office back to its earlier version, install that wheel on all its PCs and then run one report to compare it with a printout from before the update.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Gruber office reported on 17 November that it will move to new rooms in Kapfenberg in January.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Visits to offices more than 100 km from Graz are planned at least two weeks ahead and combined where possible.",
+   "why": "A single trip to Krems takes most of a working day in travel."
+  },
+  {
+   "kind": "fact",
+   "text": "Travel to customers cost 1,870 euros from January to the end of October.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team's Christmas dinner was on 10 December at a restaurant near the Graz office, with a budget of 45 euros per person.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "No updates are rolled out to offices between 18 December and 7 January.",
+   "why": "Offices are closing the year and we have few people at work."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Case 118 from the Berger office, very slow reports, was due to the ledger being opened over a VPN from a home office.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When an office reports slowness, ask first where the ledger file lies and how the PC is connected to it.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Sabine Kurz counted 124 support cases from February to 15 December, about a third of them concerning imports.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "In 2027 we will write short how-to pages for the five most frequent import questions.",
+   "why": "Imports are the largest single group of support cases."
+  },
+  {
+   "kind": "fact",
+   "text": "The office coffee machine is serviced by the supplier every March; the 2026 service cost 95 euros.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The last person to leave the Graz office closes the windows and checks that the cupboard with `ockham` has its fan running.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The fire extinguisher in the Graz office was last inspected on 9 June.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "`ockham` is not used for everyday work such as browsing or mail.",
+   "why": "Other programs on it had made build times unreliable."
+  },
+  {
+   "kind": "fact",
+   "text": "The Weidinger office reported its trial results for the autumn update by phone on 6 October, with two remarks about report layout.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Customer feedback given by phone is written into the support sheet by whoever took the call.",
+   "why": "Two wishes mentioned on calls in spring were forgotten."
+  },
+  {
+   "kind": "fact",
+   "text": "A retired team laptop, SC-017, was wiped on 3 December and given to a school in Graz.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a laptop leaves the company, its disk is wiped and Tobias Reiner notes the date and the inventory number in the hardware list.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The planning meeting for the first quarter of 2027 was held on 15 December and put documentation ahead of new features for January.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will replace the test laptop SC-031 in spring 2027 rather than repair its broken hinge.",
+   "why": "The repair quote of 210 euros is high for a machine of its age."
+  },
+  {
+   "kind": "fact",
+   "text": "The Pfeiffer office's managing partner, Georg Pfeiffer, asked on 16 December for a second training day for two new employees in February.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The support mailbox gets an automatic reply over the Christmas break from 24 December, naming 4 January 2026's following year as the return to normal hours: Monday, 4 January 2027.",
+   "why": ""
+  }
+ ]
+}

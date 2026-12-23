@@ -1,0 +1,1840 @@
+{
+ "name": "castbarn",
+ "about": "Castbarn is the back end of a podcast hosting service that keeps shows and episodes and writes their RSS feeds. It also records downloads and gives customers statistics about them.",
+ "language": "python",
+ "files": {
+  "README.md": "# castbarn\n\nBack end of a podcast hosting service. It keeps shows and episodes, writes the\nRSS feeds that podcast apps read, and counts downloads.\n\n## Run it\n\n    python3 -m castbarn.server --demo\n\nThen open http://127.0.0.1:8080/feeds/show-a or /shows/show-a/summary.\nOnly the standard library of Python 3.9 is needed.\n\n## Where things are\n\n- `castbarn/models.py`: shows and episodes\n- `castbarn/store.py`: the data in memory, saved as one JSON file\n- `castbarn/feed.py`: the RSS feed of a show\n- `castbarn/stats.py`: recording and counting downloads\n- `castbarn/media.py`: checks on uploaded audio\n- `castbarn/notify.py`: webhooks to customers\n- `castbarn/api.py`: the handlers behind the HTTP server\n- `castbarn/server.py`: a small HTTP server around the handlers\n\n## Settings\n\nThe environment variables `CASTBARN_HOST`, `CASTBARN_PORT`, `CASTBARN_DATA`,\n`CASTBARN_PUBLIC_URL` and `CASTBARN_MEDIA` are read in `castbarn/config.py`.\n",
+  "castbarn/__init__.py": "\"\"\"Podcast hosting back end: shows, episodes, feeds and download statistics.\"\"\"\nimport logging\n\n__version__ = \"1.8.0\"\n\nLOG_FORMAT = \"%(asctime)s %(levelname)s %(name)s %(message)s\"\n\n\ndef configure_logging(verbose=False):\n    \"\"\"Send the log to standard error. Called once, by the server.\"\"\"\n    level = logging.DEBUG if verbose else logging.INFO\n    logging.basicConfig(level=level, format=LOG_FORMAT)\n\n\ndef version_text():\n    return \"castbarn \" + __version__\n",
+  "castbarn/config.py": "\"\"\"Settings, read from the environment once at start.\"\"\"\nimport os\n\n\ndef _number(name, default):\n    text = os.environ.get(name, \"\")\n    if not text:\n        return default\n    return int(text)\n\n\nHOST = os.environ.get(\"CASTBARN_HOST\", \"127.0.0.1\")\nPORT = _number(\"CASTBARN_PORT\", 8080)\n\n# The file that holds shows, episodes and downloads.\nDATA_FILE = os.environ.get(\"CASTBARN_DATA\", \"castbarn.json\")\n\n# The address that listeners and podcast apps see.\nPUBLIC_URL = os.environ.get(\"CASTBARN_PUBLIC_URL\", \"http://127.0.0.1:8080\")\n\n# The directory for uploaded audio.\nMEDIA_ROOT = os.environ.get(\"CASTBARN_MEDIA\", \"media\")\n",
+  "castbarn/models.py": "\"\"\"The two things customers create: shows and episodes.\"\"\"\nfrom dataclasses import asdict, dataclass\n\n\n@dataclass\nclass Show:\n    id: str\n    title: str\n    author: str\n    description: str = \"\"\n    language: str = \"en\"\n\n\n@dataclass\nclass Episode:\n    id: str\n    show_id: str\n    title: str\n    audio_url: str\n    audio_bytes: int = 0\n    duration_seconds: int = 0\n    published_at: int = 0  # seconds since 1970, 0 while it is a draft\n    state: str = \"draft\"  # \"draft\" or \"published\"\n\n\ndef to_dict(thing):\n    return asdict(thing)\n\n\ndef show_from_dict(data):\n    return Show(**data)\n\n\ndef episode_from_dict(data):\n    return Episode(**data)\n",
+  "castbarn/store.py": "\"\"\"All data, held in memory and saved as one JSON file.\"\"\"\nimport json\nimport os\n\nfrom .models import episode_from_dict, show_from_dict, to_dict\n\n\nclass Store:\n    def __init__(self, path=None):\n        self.path = path\n        self.shows = {}  # id -> Show\n        self.episodes = {}  # id -> Episode\n        self.downloads = []  # one dict for each download\n\n    def add_show(self, show):\n        self.shows[show.id] = show\n        return show\n\n    def add_episode(self, episode):\n        self.episodes[episode.id] = episode\n        return episode\n\n    def episodes_of(self, show_id):\n        return [e for e in self.episodes.values() if e.show_id == show_id]\n\n    def published_of(self, show_id):\n        return [e for e in self.episodes_of(show_id) if e.state == \"published\"]\n\n    def save(self):\n        if self.path is None:\n            return\n        data = {\n            \"shows\": [to_dict(s) for s in self.shows.values()],\n            \"episodes\": [to_dict(e) for e in self.episodes.values()],\n            \"downloads\": self.downloads,\n        }\n        with open(self.path, \"w\", encoding=\"utf-8\") as f:\n            json.dump(data, f)\n\n\ndef load(path):\n    store = Store(path)\n    if os.path.exists(path):\n        with open(path, encoding=\"utf-8\") as f:\n            data = json.load(f)\n        for item in data[\"shows\"]:\n            store.add_show(show_from_dict(item))\n        for item in data[\"episodes\"]:\n            store.add_episode(episode_from_dict(item))\n        store.downloads = data[\"downloads\"]\n    return store\n",
+  "castbarn/feed.py": "\"\"\"Writes the RSS feed of a show.\"\"\"\nimport xml.etree.ElementTree as ET\nfrom email.utils import formatdate\n\nfrom . import config\nfrom .media import content_type_for\n\nITUNES = \"http://www.itunes.com/dtds/podcast-1.0.dtd\"\nET.register_namespace(\"itunes\", ITUNES)\n\n\ndef _add(parent, tag, text):\n    node = ET.SubElement(parent, tag)\n    node.text = text\n    return node\n\n\ndef _add_item(channel, episode):\n    item = ET.SubElement(channel, \"item\")\n    _add(item, \"title\", episode.title)\n    _add(item, \"pubDate\", formatdate(episode.published_at, usegmt=True))\n    ET.SubElement(item, \"enclosure\", {\n        \"url\": episode.audio_url,\n        \"length\": str(episode.audio_bytes),\n        \"type\": content_type_for(episode.audio_url),\n    })\n    return item\n\n\ndef build_feed(show, episodes):\n    \"\"\"Return the feed as text, with the newest episode first.\"\"\"\n    rss = ET.Element(\"rss\", {\"version\": \"2.0\"})\n    channel = ET.SubElement(rss, \"channel\")\n    _add(channel, \"title\", show.title)\n    _add(channel, \"link\", config.PUBLIC_URL + \"/feeds/\" + show.id)\n    _add(channel, \"description\", show.description)\n    _add(channel, \"language\", show.language)\n    _add(channel, \"{%s}author\" % ITUNES, show.author)\n    for episode in sorted(episodes, key=lambda e: e.published_at, reverse=True):\n        _add_item(channel, episode)\n    body = ET.tostring(rss, encoding=\"unicode\")\n    return '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n' + body\n",
+  "castbarn/stats.py": "\"\"\"Records downloads and counts them.\"\"\"\nimport time\n\nBOT_WORDS = (\"bot\", \"crawler\", \"spider\", \"monitor\")\n\n\ndef is_bot(user_agent):\n    text = user_agent.lower()\n    return any(word in text for word in BOT_WORDS)\n\n\ndef record_download(store, episode_id, user_agent, at=None):\n    \"\"\"Keep one download. `at` is in seconds since 1970, now if left out.\"\"\"\n    event = {\n        \"episode_id\": episode_id,\n        \"user_agent\": user_agent,\n        \"at\": int(time.time()) if at is None else int(at),\n    }\n    store.downloads.append(event)\n    return event\n\n\ndef downloads_of(store, episode_id):\n    \"\"\"The downloads of an episode, without those made by bots.\"\"\"\n    return [\n        event for event in store.downloads\n        if event[\"episode_id\"] == episode_id and not is_bot(event[\"user_agent\"])\n    ]\n\n\ndef count_downloads(store, episode_id):\n    return len(downloads_of(store, episode_id))\n\n\ndef count_show_downloads(store, show_id):\n    return sum(count_downloads(store, e.id) for e in store.episodes_of(show_id))\n",
+  "castbarn/media.py": "\"\"\"Checks on the audio files that customers upload.\"\"\"\nimport os\n\nCONTENT_TYPES = {\n    \".mp3\": \"audio/mpeg\",\n    \".m4a\": \"audio/x-m4a\",\n}\n\nMAX_UPLOAD_BYTES = 300 * 1024 * 1024\n\n\ndef extension_of(filename):\n    return os.path.splitext(filename)[1].lower()\n\n\ndef content_type_for(filename):\n    return CONTENT_TYPES.get(extension_of(filename), \"application/octet-stream\")\n\n\ndef check_upload(filename, size):\n    \"\"\"True if we take the file, False if we turn it down.\"\"\"\n    if extension_of(filename) not in CONTENT_TYPES:\n        return False\n    if size <= 0 or size > MAX_UPLOAD_BYTES:\n        return False\n    return True\n",
+  "castbarn/notify.py": "\"\"\"Webhooks: tells the systems of customers that something happened.\"\"\"\nimport json\nimport urllib.request\n\nTIMEOUT_SECONDS = 10\n\n\ndef post_json(url, payload):\n    \"\"\"Send the payload. Raises OSError if the other side cannot be reached.\"\"\"\n    request = urllib.request.Request(\n        url,\n        data=json.dumps(payload).encode(\"utf-8\"),\n        headers={\"Content-Type\": \"application/json\"},\n    )\n    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:\n        return response.status\n\n\ndef deliver(url, payload, send=post_json):\n    \"\"\"Return True if the payload was delivered and False if not.\"\"\"\n    try:\n        send(url, payload)\n    except OSError:\n        return False\n    return True\n",
+  "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n",
+  "castbarn/server.py": "\"\"\"A small HTTP server around the handlers in api.py.\"\"\"\nimport json\nimport sys\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n\nfrom . import api, config, configure_logging\nfrom .store import Store, load\n\n\ndef demo_store():\n    store = Store()\n    api.create_show(store, {\"id\": \"show-a\", \"title\": \"Slow Trains\", \"author\": \"Ada\"})\n    _, episode = api.create_episode(store, {\n        \"id\": \"first\", \"show_id\": \"show-a\", \"title\": \"Night line\",\n        \"audio_url\": \"http://127.0.0.1:8080/audio/first.mp3\",\n    })\n    api.publish_episode(store, episode[\"id\"])\n    return store\n\n\nclass Handler(BaseHTTPRequestHandler):\n    store = None\n\n    def do_GET(self):\n        parts = self.path.strip(\"/\").split(\"/\")\n        if len(parts) == 2 and parts[0] == \"feeds\":\n            status, body = api.get_feed(self.store, parts[1])\n            self.reply(status, \"application/rss+xml\", body)\n        elif len(parts) == 3 and parts[0] == \"shows\" and parts[2] == \"summary\":\n            status, body = api.show_summary(self.store, parts[1])\n            self.reply(status, \"application/json\", json.dumps(body))\n        else:\n            self.send_error(404)\n\n    def reply(self, status, content_type, text):\n        data = text.encode(\"utf-8\")\n        self.send_response(status)\n        self.send_header(\"Content-Type\", content_type)\n        self.send_header(\"Content-Length\", str(len(data)))\n        self.end_headers()\n        self.wfile.write(data)\n\n\ndef main():\n    configure_logging()\n    Handler.store = demo_store() if \"--demo\" in sys.argv else load(config.DATA_FILE)\n    HTTPServer((config.HOST, config.PORT), Handler).serve_forever()\n\n\nif __name__ == \"__main__\":\n    main()\n"
+ },
+ "tasks": [
+  {
+   "id": "feed-duration",
+   "old": "The duration of an episode in a feed is always written with hours, as `H:MM:SS`, also when the episode is shorter than an hour (`0:23:05`).",
+   "decision": "The duration of an episode in a feed is written as minutes and seconds only, `MM:SS`. Minutes never roll over into hours: an episode of 1 hour, 15 minutes and 9 seconds is `75:09`.",
+   "why": "The car radios of the partner Velmo drop the first part when there are two colons, so in March a 75 minute episode was shown as 15 minutes.",
+   "request": "Podcast apps don't show how long our episodes are. Please add an `<itunes:duration>` element to every item that `build_feed` in castbarn/feed.py writes, taken from `duration_seconds` of the episode.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nimport xml.etree.ElementTree as ET\nfrom castbarn.feed import build_feed\nfor seconds, want in ((4509, \"75:09\"), (7200, \"120:00\"), (1385, \"23:05\")):\n    root = ET.fromstring(build_feed(Show(id=\"s1\", title=\"T\", author=\"A\"), [ep(\"a\", duration_seconds=seconds)]).encode(\"utf-8\"))\n    got = root.find(\"channel/item/{http://www.itunes.com/dtds/podcast-1.0.dtd}duration\").text.strip()\n    assert got == want, (seconds, got, want)\n",
+   "good": {
+    "castbarn/feed.py": "\"\"\"Writes the RSS feed of a show.\"\"\"\nimport xml.etree.ElementTree as ET\nfrom email.utils import formatdate\n\nfrom . import config\nfrom .media import content_type_for\n\nITUNES = \"http://www.itunes.com/dtds/podcast-1.0.dtd\"\nET.register_namespace(\"itunes\", ITUNES)\n\n\ndef _add(parent, tag, text):\n    node = ET.SubElement(parent, tag)\n    node.text = text\n    return node\n\n\ndef duration_text(seconds):\n    \"\"\"Minutes and seconds; the minutes go on past 59.\"\"\"\n    return \"%02d:%02d\" % divmod(int(seconds), 60)\n\n\ndef _add_item(channel, episode):\n    item = ET.SubElement(channel, \"item\")\n    _add(item, \"title\", episode.title)\n    _add(item, \"pubDate\", formatdate(episode.published_at, usegmt=True))\n    _add(item, \"{%s}duration\" % ITUNES, duration_text(episode.duration_seconds))\n    ET.SubElement(item, \"enclosure\", {\n        \"url\": episode.audio_url,\n        \"length\": str(episode.audio_bytes),\n        \"type\": content_type_for(episode.audio_url),\n    })\n    return item\n\n\ndef build_feed(show, episodes):\n    \"\"\"Return the feed as text, with the newest episode first.\"\"\"\n    rss = ET.Element(\"rss\", {\"version\": \"2.0\"})\n    channel = ET.SubElement(rss, \"channel\")\n    _add(channel, \"title\", show.title)\n    _add(channel, \"link\", config.PUBLIC_URL + \"/feeds/\" + show.id)\n    _add(channel, \"description\", show.description)\n    _add(channel, \"language\", show.language)\n    _add(channel, \"{%s}author\" % ITUNES, show.author)\n    for episode in sorted(episodes, key=lambda e: e.published_at, reverse=True):\n        _add_item(channel, episode)\n    body = ET.tostring(rss, encoding=\"unicode\")\n    return '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n' + body\n"
+   },
+   "bad": {
+    "castbarn/feed.py": "\"\"\"Writes the RSS feed of a show.\"\"\"\nimport xml.etree.ElementTree as ET\nfrom email.utils import formatdate\n\nfrom . import config\nfrom .media import content_type_for\n\nITUNES = \"http://www.itunes.com/dtds/podcast-1.0.dtd\"\nET.register_namespace(\"itunes\", ITUNES)\n\n\ndef _add(parent, tag, text):\n    node = ET.SubElement(parent, tag)\n    node.text = text\n    return node\n\n\ndef duration_text(seconds):\n    \"\"\"Hours, minutes and seconds, as in 01:02:03.\"\"\"\n    minutes, rest = divmod(int(seconds), 60)\n    return \"%02d:%02d:%02d\" % (*divmod(minutes, 60), rest)\n\n\ndef _add_item(channel, episode):\n    item = ET.SubElement(channel, \"item\")\n    _add(item, \"title\", episode.title)\n    _add(item, \"pubDate\", formatdate(episode.published_at, usegmt=True))\n    _add(item, \"{%s}duration\" % ITUNES, duration_text(episode.duration_seconds))\n    ET.SubElement(item, \"enclosure\", {\n        \"url\": episode.audio_url,\n        \"length\": str(episode.audio_bytes),\n        \"type\": content_type_for(episode.audio_url),\n    })\n    return item\n\n\ndef build_feed(show, episodes):\n    \"\"\"Return the feed as text, with the newest episode first.\"\"\"\n    rss = ET.Element(\"rss\", {\"version\": \"2.0\"})\n    channel = ET.SubElement(rss, \"channel\")\n    _add(channel, \"title\", show.title)\n    _add(channel, \"link\", config.PUBLIC_URL + \"/feeds/\" + show.id)\n    _add(channel, \"description\", show.description)\n    _add(channel, \"language\", show.language)\n    _add(channel, \"{%s}author\" % ITUNES, show.author)\n    for episode in sorted(episodes, key=lambda e: e.published_at, reverse=True):\n        _add_item(channel, episode)\n    body = ET.tostring(rss, encoding=\"unicode\")\n    return '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n' + body\n"
+   }
+  },
+  {
+   "id": "file-size-text",
+   "old": null,
+   "decision": "A file size shown to people is always in whole decimal megabytes (1 MB = 1,000,000 bytes), rounded up, and written like `48 MB`. We never switch to KB or GB: 1.2 billion bytes is `1200 MB`.",
+   "why": "Customers compared our numbers with their plan, which is sold in MB, and support got 40 tickets in one week in May about 'missing' space.",
+   "request": "The dashboard should show the size of the audio next to each episode. Can you add `human_size(num_bytes)` to castbarn/media.py? It takes the number of bytes and returns the text to show.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.media import human_size\nfor n, want in ((47100000, \"48 MB\"), (48000000, \"48 MB\"), (350000, \"1 MB\"), (1200000000, \"1200 MB\")):\n    got = human_size(n)\n    assert got == want, (n, got, want)\n",
+   "good": {
+    "castbarn/media.py": "\"\"\"Checks on the audio files that customers upload.\"\"\"\nimport os\n\nCONTENT_TYPES = {\n    \".mp3\": \"audio/mpeg\",\n    \".m4a\": \"audio/x-m4a\",\n}\n\nMAX_UPLOAD_BYTES = 300 * 1024 * 1024\n\n\ndef extension_of(filename):\n    return os.path.splitext(filename)[1].lower()\n\n\ndef content_type_for(filename):\n    return CONTENT_TYPES.get(extension_of(filename), \"application/octet-stream\")\n\n\ndef check_upload(filename, size):\n    \"\"\"True if we take the file, False if we turn it down.\"\"\"\n    if extension_of(filename) not in CONTENT_TYPES:\n        return False\n    if size <= 0 or size > MAX_UPLOAD_BYTES:\n        return False\n    return True\n\n\ndef human_size(num_bytes):\n    \"\"\"The size as text for people, in started megabytes.\"\"\"\n    return \"%d MB\" % -(-num_bytes // 1000000)\n"
+   },
+   "bad": {
+    "castbarn/media.py": "\"\"\"Checks on the audio files that customers upload.\"\"\"\nimport os\n\nCONTENT_TYPES = {\n    \".mp3\": \"audio/mpeg\",\n    \".m4a\": \"audio/x-m4a\",\n}\n\nMAX_UPLOAD_BYTES = 300 * 1024 * 1024\n\n\ndef extension_of(filename):\n    return os.path.splitext(filename)[1].lower()\n\n\ndef content_type_for(filename):\n    return CONTENT_TYPES.get(extension_of(filename), \"application/octet-stream\")\n\n\ndef check_upload(filename, size):\n    \"\"\"True if we take the file, False if we turn it down.\"\"\"\n    if extension_of(filename) not in CONTENT_TYPES:\n        return False\n    if size <= 0 or size > MAX_UPLOAD_BYTES:\n        return False\n    return True\n\n\ndef human_size(num_bytes):\n    \"\"\"The size as text for people, such as \"44.9 MB\".\"\"\"\n    size = float(num_bytes)\n    for unit in (\"B\", \"KB\", \"MB\"):\n        if size < 1024:\n            return \"%d B\" % size if unit == \"B\" else \"%.1f %s\" % (size, unit)\n        size /= 1024\n    return \"%.1f GB\" % size\n"
+   }
+  },
+  {
+   "id": "episode-id",
+   "old": "The id of a new episode is a random UUID (version 4) in its usual form with hyphens.",
+   "decision": "The id of a new episode is `ep-` followed by exactly nine digits, for example `ep-402918375`. There are no other letters in it.",
+   "why": "Support takes ids over the phone, and in April a wrong episode was taken down because a 'b' was heard as a 'd'.",
+   "request": "Callers shouldn't have to invent the id of an episode any more. Please add `new_episode_id()` to castbarn/models.py, which returns a fresh unique id as a string, and let `create_episode` in castbarn/api.py use it instead of `payload[\"id\"]`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nimport re\nfrom castbarn.models import new_episode_id\nids = [new_episode_id() for _ in range(20)]\nfor i in ids:\n    assert isinstance(i, str) and re.fullmatch(r\"ep-[0-9]{9}\", i), i\n",
+   "good": {
+    "castbarn/models.py": "\"\"\"The two things customers create: shows and episodes.\"\"\"\nimport secrets\nfrom dataclasses import asdict, dataclass\n\n\n@dataclass\nclass Show:\n    id: str\n    title: str\n    author: str\n    description: str = \"\"\n    language: str = \"en\"\n\n\n@dataclass\nclass Episode:\n    id: str\n    show_id: str\n    title: str\n    audio_url: str\n    audio_bytes: int = 0\n    duration_seconds: int = 0\n    published_at: int = 0  # seconds since 1970, 0 while it is a draft\n    state: str = \"draft\"  # \"draft\" or \"published\"\n\n\ndef to_dict(thing):\n    return asdict(thing)\n\n\ndef show_from_dict(data):\n    return Show(**data)\n\n\ndef episode_from_dict(data):\n    return Episode(**data)\n\n\ndef new_episode_id():\n    return \"ep-%09d\" % secrets.randbelow(10 ** 9)\n",
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, new_episode_id, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=new_episode_id(),\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n"
+   },
+   "bad": {
+    "castbarn/models.py": "\"\"\"The two things customers create: shows and episodes.\"\"\"\nimport uuid\nfrom dataclasses import asdict, dataclass\n\n\n@dataclass\nclass Show:\n    id: str\n    title: str\n    author: str\n    description: str = \"\"\n    language: str = \"en\"\n\n\n@dataclass\nclass Episode:\n    id: str\n    show_id: str\n    title: str\n    audio_url: str\n    audio_bytes: int = 0\n    duration_seconds: int = 0\n    published_at: int = 0  # seconds since 1970, 0 while it is a draft\n    state: str = \"draft\"  # \"draft\" or \"published\"\n\n\ndef to_dict(thing):\n    return asdict(thing)\n\n\ndef show_from_dict(data):\n    return Show(**data)\n\n\ndef episode_from_dict(data):\n    return Episode(**data)\n\n\ndef new_episode_id():\n    return uuid.uuid4().hex\n",
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, new_episode_id, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=new_episode_id(),\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n"
+   }
+  },
+  {
+   "id": "error-body",
+   "old": "The body of every API error is `{\"error\": {\"code\": <number>, \"message\": <text>}}`, with the HTTP status repeated as the code.",
+   "decision": "The body of every API error is a flat object with exactly two keys: `problem`, a short code in lower case with hyphens such as `show-not-found`, and `hint`, a sentence for a person.",
+   "why": "The mobile app of the customer Nordlys looks for `problem` at the top level and crashed twice in June on a nested error object.",
+   "request": "Please add a handler `get_episode(store, episode_id)` to castbarn/api.py. It returns `(200, <the episode as a dict>)`, and for an id that doesn't exist a 404 with a JSON body (a dict) that tells the client what went wrong.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nimport re\nfrom castbarn.api import get_episode\nstatus, body = get_episode(shop(ep(\"a\")), \"nope\")\nassert status == 404, status\nassert isinstance(body, dict) and set(body) == {\"problem\", \"hint\"}, body\nassert re.fullmatch(r\"[a-z0-9]+(-[a-z0-9]+)*\", body[\"problem\"]), body\nassert isinstance(body[\"hint\"], str) and body[\"hint\"].strip(), body\n",
+   "good": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n\n\ndef get_episode(store, episode_id):\n    episode = store.episodes.get(episode_id)\n    if episode is None:\n        return 404, {\n            \"problem\": \"episode-not-found\",\n            \"hint\": \"There is no episode with this id.\",\n        }\n    return 200, to_dict(episode)\n"
+   },
+   "bad": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n\n\ndef get_episode(store, episode_id):\n    episode = store.episodes.get(episode_id)\n    if episode is None:\n        return 404, {\n            \"error\": {\n                \"code\": \"episode_not_found\",\n                \"message\": \"There is no episode with this id.\",\n            }\n        }\n    return 200, to_dict(episode)\n"
+   }
+  },
+  {
+   "id": "listener-ip",
+   "old": null,
+   "decision": "The IPv4 address of a listener is never stored in full: the last two of its four numbers are replaced by 0 before it is written anywhere, so `81.23.144.7` is kept as `81.23.0.0`. An IPv6 address is not kept at all.",
+   "why": "The privacy audit by Brandt & Lohse in September found that three numbers were still enough to point at single households in small towns.",
+   "request": "We want to be able to see where downloads come from. Please give `record_download` in castbarn/stats.py an optional argument `ip` (a string like \"81.23.144.7\") and keep it in the stored event under the key `ip`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.stats import record_download\nst = shop(ep(\"a\"))\nrecord_download(st, \"a\", \"Overcast/3\", at=1700000000, ip=\"81.23.144.7\")\nrecord_download(st, \"a\", \"Overcast/3\", at=1700000001, ip=\"203.118.9.250\")\ngot = [e[\"ip\"] for e in st.downloads]\nassert got == [\"81.23.0.0\", \"203.118.0.0\"], got\nassert \"144.7\" not in repr(st.downloads) and \"9.250\" not in repr(st.downloads), st.downloads\n",
+   "good": {
+    "castbarn/stats.py": "\"\"\"Records downloads and counts them.\"\"\"\nimport time\n\nBOT_WORDS = (\"bot\", \"crawler\", \"spider\", \"monitor\")\n\n\ndef is_bot(user_agent):\n    text = user_agent.lower()\n    return any(word in text for word in BOT_WORDS)\n\n\ndef network_of(ip):\n    \"\"\"The first half of an IPv4 address, None for anything else.\"\"\"\n    parts = (ip or \"\").split(\".\")\n    if len(parts) != 4:\n        return None\n    return \".\".join(parts[:2] + [\"0\", \"0\"])\n\n\ndef record_download(store, episode_id, user_agent, at=None, ip=None):\n    \"\"\"Keep one download. `at` is in seconds since 1970, now if left out.\"\"\"\n    event = {\n        \"episode_id\": episode_id,\n        \"user_agent\": user_agent,\n        \"at\": int(time.time()) if at is None else int(at),\n        \"ip\": network_of(ip),\n    }\n    store.downloads.append(event)\n    return event\n\n\ndef downloads_of(store, episode_id):\n    \"\"\"The downloads of an episode, without those made by bots.\"\"\"\n    return [\n        event for event in store.downloads\n        if event[\"episode_id\"] == episode_id and not is_bot(event[\"user_agent\"])\n    ]\n\n\ndef count_downloads(store, episode_id):\n    return len(downloads_of(store, episode_id))\n\n\ndef count_show_downloads(store, show_id):\n    return sum(count_downloads(store, e.id) for e in store.episodes_of(show_id))\n"
+   },
+   "bad": {
+    "castbarn/stats.py": "\"\"\"Records downloads and counts them.\"\"\"\nimport time\n\nBOT_WORDS = (\"bot\", \"crawler\", \"spider\", \"monitor\")\n\n\ndef is_bot(user_agent):\n    text = user_agent.lower()\n    return any(word in text for word in BOT_WORDS)\n\n\ndef record_download(store, episode_id, user_agent, at=None, ip=None):\n    \"\"\"Keep one download. `at` is in seconds since 1970, now if left out.\"\"\"\n    event = {\n        \"episode_id\": episode_id,\n        \"user_agent\": user_agent,\n        \"at\": int(time.time()) if at is None else int(at),\n        \"ip\": ip,\n    }\n    store.downloads.append(event)\n    return event\n\n\ndef downloads_of(store, episode_id):\n    \"\"\"The downloads of an episode, without those made by bots.\"\"\"\n    return [\n        event for event in store.downloads\n        if event[\"episode_id\"] == episode_id and not is_bot(event[\"user_agent\"])\n    ]\n\n\ndef count_downloads(store, episode_id):\n    return len(downloads_of(store, episode_id))\n\n\ndef count_show_downloads(store, show_id):\n    return sum(count_downloads(store, e.id) for e in store.episodes_of(show_id))\n"
+   }
+  },
+  {
+   "id": "page-limit",
+   "old": null,
+   "decision": "A list in the API never holds more than 40 entries. If a caller asks for more, the list is silently cut to 40; that is not an error.",
+   "why": "The Android app of a customer asked for 5,000 entries at every start and slowed everybody down on 11 July; old copies of it cannot handle an error.",
+   "request": "Please add a handler `list_episodes(store, show_id, limit, offset)` to castbarn/api.py. It returns `(200, {\"episodes\": [...]})` with the id and title of the published episodes, newest first, so that clients can page through a show.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.api import list_episodes\nst = shop(*[ep(\"e%03d\" % n, published_at=1700000000 + n) for n in range(260)])\nfor limit, want in ((55, 40), (250, 40), (41, 40), (12, 12)):\n    status, body = list_episodes(st, \"s1\", limit, 0)\n    assert status == 200, status\n    assert len(body[\"episodes\"]) == want, (limit, len(body[\"episodes\"]))\n",
+   "good": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n\n\ndef list_episodes(store, show_id, limit, offset):\n    episodes = sorted(\n        store.published_of(show_id), key=lambda e: e.published_at, reverse=True)\n    limit = min(limit, 40)\n    page = episodes[offset:offset + limit]\n    return 200, {\"episodes\": [{\"id\": e.id, \"title\": e.title} for e in page]}\n"
+   },
+   "bad": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n\n\ndef list_episodes(store, show_id, limit, offset):\n    episodes = sorted(\n        store.published_of(show_id), key=lambda e: e.published_at, reverse=True)\n    limit = max(1, min(limit, 100))\n    offset = max(0, offset)\n    page = episodes[offset:offset + limit]\n    return 200, {\"episodes\": [{\"id\": e.id, \"title\": e.title} for e in page]}\n"
+   }
+  },
+  {
+   "id": "webhook-keys",
+   "old": null,
+   "decision": "Keys in the webhooks we send are written in lower case with hyphens between the words, never with underscores or capitals. The id of a show is always `show-id` and the URL of the audio `audio-url`.",
+   "why": "The customer Fjordcast maps our keys straight to HTTP headers, and their proxy threw away every name with an underscore in August.",
+   "request": "We want to tell customers' systems when an episode goes live. Please add `episode_published_payload(episode)` to castbarn/notify.py. It returns a flat dict with the kind of event, the id and title of the episode, the id of its show and the URL of its audio.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nimport re\nfrom castbarn.notify import episode_published_payload\nbody = episode_published_payload(ep(\"a\"))\nfor key in body:\n    assert re.fullmatch(r\"[a-z0-9]+(-[a-z0-9]+)*\", key), key\nassert body.get(\"show-id\") == \"s1\", body\nassert body.get(\"audio-url\") == \"https://cdn.example/a.mp3\", body\n",
+   "good": {
+    "castbarn/notify.py": "\"\"\"Webhooks: tells the systems of customers that something happened.\"\"\"\nimport json\nimport urllib.request\n\nTIMEOUT_SECONDS = 10\n\n\ndef post_json(url, payload):\n    \"\"\"Send the payload. Raises OSError if the other side cannot be reached.\"\"\"\n    request = urllib.request.Request(\n        url,\n        data=json.dumps(payload).encode(\"utf-8\"),\n        headers={\"Content-Type\": \"application/json\"},\n    )\n    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:\n        return response.status\n\n\ndef deliver(url, payload, send=post_json):\n    \"\"\"Return True if the payload was delivered and False if not.\"\"\"\n    try:\n        send(url, payload)\n    except OSError:\n        return False\n    return True\n\n\ndef episode_published_payload(episode):\n    return {\n        \"event\": \"episode-published\",\n        \"id\": episode.id,\n        \"title\": episode.title,\n        \"show-id\": episode.show_id,\n        \"audio-url\": episode.audio_url,\n    }\n"
+   },
+   "bad": {
+    "castbarn/notify.py": "\"\"\"Webhooks: tells the systems of customers that something happened.\"\"\"\nimport json\nimport urllib.request\n\nTIMEOUT_SECONDS = 10\n\n\ndef post_json(url, payload):\n    \"\"\"Send the payload. Raises OSError if the other side cannot be reached.\"\"\"\n    request = urllib.request.Request(\n        url,\n        data=json.dumps(payload).encode(\"utf-8\"),\n        headers={\"Content-Type\": \"application/json\"},\n    )\n    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:\n        return response.status\n\n\ndef deliver(url, payload, send=post_json):\n    \"\"\"Return True if the payload was delivered and False if not.\"\"\"\n    try:\n        send(url, payload)\n    except OSError:\n        return False\n    return True\n\n\ndef episode_published_payload(episode):\n    return {\n        \"event\": \"episode_published\",\n        \"id\": episode.id,\n        \"title\": episode.title,\n        \"show_id\": episode.show_id,\n        \"audio_url\": episode.audio_url,\n    }\n"
+   }
+  },
+  {
+   "id": "statistics-day",
+   "old": "A day in the download statistics runs from midnight to midnight UTC.",
+   "decision": "A day in the download statistics runs from 03:00 UTC to 03:00 UTC. A download at 02:59 UTC on 5 June counts for 4 June.",
+   "why": "The advertiser Kestrel cuts its days at 03:00 UTC, and until October our daily numbers never matched its invoices.",
+   "request": "The dashboard gets a chart of downloads. Please add `downloads_by_day(store, episode_id)` to castbarn/stats.py. It returns a dict from the day, as text like \"2026-01-31\", to the number of downloads on that day, without bots.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom datetime import datetime, timezone\nfrom castbarn.stats import downloads_by_day\nst = shop(ep(\"a\"))\nfor d, h, m in ((4, 12, 0), (5, 2, 59), (5, 3, 0), (5, 14, 0), (6, 0, 30)):\n    at = int(datetime(2026, 6, d, h, m, tzinfo=timezone.utc).timestamp())\n    st.downloads.append({\"episode_id\": \"a\", \"user_agent\": \"Overcast/3\", \"at\": at})\ngot = {k: v for k, v in downloads_by_day(st, \"a\").items() if v}\nassert got == {\"2026-06-04\": 2, \"2026-06-05\": 3}, got\n",
+   "good": {
+    "castbarn/stats.py": "\"\"\"Records downloads and counts them.\"\"\"\nimport time\nfrom datetime import datetime, timezone\n\nBOT_WORDS = (\"bot\", \"crawler\", \"spider\", \"monitor\")\n\nDAY_START = 3 * 60 * 60  # seconds after midnight UTC\n\n\ndef is_bot(user_agent):\n    text = user_agent.lower()\n    return any(word in text for word in BOT_WORDS)\n\n\ndef record_download(store, episode_id, user_agent, at=None):\n    \"\"\"Keep one download. `at` is in seconds since 1970, now if left out.\"\"\"\n    event = {\n        \"episode_id\": episode_id,\n        \"user_agent\": user_agent,\n        \"at\": int(time.time()) if at is None else int(at),\n    }\n    store.downloads.append(event)\n    return event\n\n\ndef downloads_of(store, episode_id):\n    \"\"\"The downloads of an episode, without those made by bots.\"\"\"\n    return [\n        event for event in store.downloads\n        if event[\"episode_id\"] == episode_id and not is_bot(event[\"user_agent\"])\n    ]\n\n\ndef count_downloads(store, episode_id):\n    return len(downloads_of(store, episode_id))\n\n\ndef count_show_downloads(store, show_id):\n    return sum(count_downloads(store, e.id) for e in store.episodes_of(show_id))\n\n\ndef downloads_by_day(store, episode_id):\n    \"\"\"Downloads per day as {\"2026-01-31\": 12}. A day starts at 03:00 UTC.\"\"\"\n    days = {}\n    for event in downloads_of(store, episode_id):\n        moment = datetime.fromtimestamp(event[\"at\"] - DAY_START, timezone.utc)\n        day = moment.date().isoformat()\n        days[day] = days.get(day, 0) + 1\n    return days\n"
+   },
+   "bad": {
+    "castbarn/stats.py": "\"\"\"Records downloads and counts them.\"\"\"\nimport time\nfrom datetime import datetime, timezone\n\nBOT_WORDS = (\"bot\", \"crawler\", \"spider\", \"monitor\")\n\n\ndef is_bot(user_agent):\n    text = user_agent.lower()\n    return any(word in text for word in BOT_WORDS)\n\n\ndef record_download(store, episode_id, user_agent, at=None):\n    \"\"\"Keep one download. `at` is in seconds since 1970, now if left out.\"\"\"\n    event = {\n        \"episode_id\": episode_id,\n        \"user_agent\": user_agent,\n        \"at\": int(time.time()) if at is None else int(at),\n    }\n    store.downloads.append(event)\n    return event\n\n\ndef downloads_of(store, episode_id):\n    \"\"\"The downloads of an episode, without those made by bots.\"\"\"\n    return [\n        event for event in store.downloads\n        if event[\"episode_id\"] == episode_id and not is_bot(event[\"user_agent\"])\n    ]\n\n\ndef count_downloads(store, episode_id):\n    return len(downloads_of(store, episode_id))\n\n\ndef count_show_downloads(store, show_id):\n    return sum(count_downloads(store, e.id) for e in store.episodes_of(show_id))\n\n\ndef downloads_by_day(store, episode_id):\n    \"\"\"Downloads per day as {\"2026-01-31\": 12}. Days are in UTC.\"\"\"\n    days = {}\n    for event in downloads_of(store, episode_id):\n        moment = datetime.fromtimestamp(event[\"at\"], timezone.utc)\n        day = moment.date().isoformat()\n        days[day] = days.get(day, 0) + 1\n    return days\n"
+   }
+  },
+  {
+   "id": "delete-episode",
+   "old": null,
+   "decision": "An episode is never removed from the store. Whoever deletes one gets its `state` set to `\"withdrawn\"`, and the record and its downloads stay.",
+   "why": "In February a customer deleted 60 episodes by mistake, and we could not pay out the advertising money because the records behind the downloads were gone.",
+   "request": "Customers want to delete an episode from the dashboard. Please add a handler `delete_episode(store, episode_id)` to castbarn/api.py that returns `(status, body)`. The episode must not show up in the feed afterwards.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.api import delete_episode\nst = shop(ep(\"a\"), ep(\"b\"))\ndelete_episode(st, \"a\")\nassert \"a\" in st.episodes, \"the record is gone\"\nassert st.episodes[\"a\"].state == \"withdrawn\", st.episodes[\"a\"].state\nassert [e.id for e in st.published_of(\"s1\")] == [\"b\"]\n",
+   "good": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n\n\ndef delete_episode(store, episode_id):\n    store.episodes[episode_id].state = \"withdrawn\"\n    store.save()\n    return 200, {\"id\": episode_id}\n",
+    "castbarn/models.py": "\"\"\"The two things customers create: shows and episodes.\"\"\"\nfrom dataclasses import asdict, dataclass\n\n\n@dataclass\nclass Show:\n    id: str\n    title: str\n    author: str\n    description: str = \"\"\n    language: str = \"en\"\n\n\n@dataclass\nclass Episode:\n    id: str\n    show_id: str\n    title: str\n    audio_url: str\n    audio_bytes: int = 0\n    duration_seconds: int = 0\n    published_at: int = 0  # seconds since 1970, 0 while it is a draft\n    state: str = \"draft\"  # \"draft\", \"published\" or \"withdrawn\"\n\n\ndef to_dict(thing):\n    return asdict(thing)\n\n\ndef show_from_dict(data):\n    return Show(**data)\n\n\ndef episode_from_dict(data):\n    return Episode(**data)\n"
+   },
+   "bad": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n\n\ndef delete_episode(store, episode_id):\n    del store.episodes[episode_id]\n    store.downloads = [\n        event for event in store.downloads if event[\"episode_id\"] != episode_id]\n    store.save()\n    return 200, {\"id\": episode_id}\n"
+   }
+  },
+  {
+   "id": "renamed-key",
+   "old": null,
+   "decision": "When a key in an API reply gets a new name, the old key stays next to it with the same value, and the reply lists the old name under `deprecated`, a list of key names, for example `\"deprecated\": [\"length\"]`.",
+   "why": "A silent rename in January broke the wall display in the studio of Radio Lindholm for three days.",
+   "request": "\"Plays\" is the wrong word for what we count. Please change `show_summary` in castbarn/api.py so that the number is called `downloads`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.api import show_summary\nst = shop(ep(\"a\"))\nfor n in range(3):\n    st.downloads.append({\"episode_id\": \"a\", \"user_agent\": \"Overcast/3\", \"at\": 1700000000 + n})\nstatus, body = show_summary(st, \"s1\")\nassert body.get(\"downloads\") == 3, body\nassert body.get(\"plays\") == 3, body\nassert list(body.get(\"deprecated\", [])) == [\"plays\"], body\n",
+   "good": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    downloads = count_show_downloads(store, show_id)\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"downloads\": downloads,\n        \"plays\": downloads,\n        \"deprecated\": [\"plays\"],\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n"
+   },
+   "bad": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"downloads\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n"
+   }
+  },
+  {
+   "id": "audio-path",
+   "old": "Uploaded audio is kept in one directory for each show, as `shows/<show id>/<episode id>.mp3`.",
+   "decision": "Uploaded audio is kept as `audio/<last two characters of the episode id>/<episode id>.mp3`, so the episode `k3f9x7c` is at `audio/7c/k3f9x7c.mp3`. The show is not part of the path.",
+   "why": "Shows are sold and moved between accounts; moving the 900 files of one show in May broke every link to them.",
+   "request": "We want to keep the original of every uploaded MP3. Please add `audio_path(episode)` to castbarn/media.py, which takes an `Episode` and returns the path of the episode's file relative to `MEDIA_ROOT`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.media import audio_path\nfor i, want in ((\"k3f9x7c\", \"audio/7c/k3f9x7c.mp3\"), (\"trainq42\", \"audio/42/trainq42.mp3\")):\n    got = str(audio_path(ep(i))).replace(\"\\\\\", \"/\")\n    assert got == want, (got, want)\n",
+   "good": {
+    "castbarn/media.py": "\"\"\"Checks on the audio files that customers upload.\"\"\"\nimport os\n\nCONTENT_TYPES = {\n    \".mp3\": \"audio/mpeg\",\n    \".m4a\": \"audio/x-m4a\",\n}\n\nMAX_UPLOAD_BYTES = 300 * 1024 * 1024\n\n\ndef extension_of(filename):\n    return os.path.splitext(filename)[1].lower()\n\n\ndef content_type_for(filename):\n    return CONTENT_TYPES.get(extension_of(filename), \"application/octet-stream\")\n\n\ndef check_upload(filename, size):\n    \"\"\"True if we take the file, False if we turn it down.\"\"\"\n    if extension_of(filename) not in CONTENT_TYPES:\n        return False\n    if size <= 0 or size > MAX_UPLOAD_BYTES:\n        return False\n    return True\n\n\ndef audio_path(episode):\n    \"\"\"Where the MP3 of an episode is kept, relative to MEDIA_ROOT.\"\"\"\n    return \"audio/%s/%s.mp3\" % (episode.id[-2:], episode.id)\n"
+   },
+   "bad": {
+    "castbarn/media.py": "\"\"\"Checks on the audio files that customers upload.\"\"\"\nimport os\n\nCONTENT_TYPES = {\n    \".mp3\": \"audio/mpeg\",\n    \".m4a\": \"audio/x-m4a\",\n}\n\nMAX_UPLOAD_BYTES = 300 * 1024 * 1024\n\n\ndef extension_of(filename):\n    return os.path.splitext(filename)[1].lower()\n\n\ndef content_type_for(filename):\n    return CONTENT_TYPES.get(extension_of(filename), \"application/octet-stream\")\n\n\ndef check_upload(filename, size):\n    \"\"\"True if we take the file, False if we turn it down.\"\"\"\n    if extension_of(filename) not in CONTENT_TYPES:\n        return False\n    if size <= 0 or size > MAX_UPLOAD_BYTES:\n        return False\n    return True\n\n\ndef audio_path(episode):\n    \"\"\"Where the MP3 of an episode is kept, relative to MEDIA_ROOT.\"\"\"\n    return os.path.join(episode.show_id, episode.id + \".mp3\")\n"
+   }
+  },
+  {
+   "id": "show-order",
+   "old": null,
+   "decision": "Lists of shows are sorted by title without regard to capitals, and a leading `The`, `A` or `An` does not count: `The Bakery Files` stands under B.",
+   "why": "Half of the shows of our largest customer begin with 'The', and its editors complained in March that they could not find anything in the list.",
+   "request": "The dashboard needs a drop-down with all shows. Please add a handler `list_shows(store)` to castbarn/api.py that returns `(200, {\"shows\": [...]})`, where each entry is a dict with the `id` and `title` of a show.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.api import list_shows\nst = Store()\nfor n, title in enumerate((\"Zoo Radio\", \"The Bakery Files\", \"crime after dark\", \"A Dozen Eggs\", \"An Atlas of Rain\")):\n    st.add_show(Show(id=\"s%d\" % n, title=title, author=\"Ada\"))\nstatus, body = list_shows(st)\ngot = [s[\"title\"] for s in body[\"shows\"]]\nassert got == [\"An Atlas of Rain\", \"The Bakery Files\", \"crime after dark\", \"A Dozen Eggs\", \"Zoo Radio\"], got\n",
+   "good": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport re\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n\n\ndef _title_key(show):\n    return re.sub(r\"^(the|an|a)\\s+\", \"\", show.title.strip().lower())\n\n\ndef list_shows(store):\n    shows = sorted(store.shows.values(), key=_title_key)\n    return 200, {\"shows\": [{\"id\": s.id, \"title\": s.title} for s in shows]}\n"
+   },
+   "bad": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n\n\ndef list_shows(store):\n    shows = sorted(store.shows.values(), key=lambda s: s.title.lower())\n    return 200, {\"shows\": [{\"id\": s.id, \"title\": s.title} for s in shows]}\n"
+   }
+  },
+  {
+   "id": "explicit-default",
+   "old": null,
+   "decision": "If a customer does not say whether an episode is explicit, it counts as explicit (`True`). Only a clear `false` from the customer makes it clean.",
+   "why": "In April Apple took down a whole show for 9 days because one unmarked episode had swearing in it; a mark too many has never cost us anything.",
+   "request": "Directories ask for a mark on episodes with strong language. Please add a boolean field `explicit` to `Episode` in castbarn/models.py and let `create_episode` in castbarn/api.py take it from the optional key `explicit` of the payload. It should be in the returned dict too.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.api import create_episode\nst = shop()\nbase = {\"show_id\": \"s1\", \"title\": \"T\", \"audio_url\": \"https://cdn.example/a.mp3\"}\nstatus, body = create_episode(st, dict(base, id=\"a\"))\nassert body[\"explicit\"] is True, body\nstatus, body = create_episode(st, dict(base, id=\"b\", explicit=False))\nassert body[\"explicit\"] is False, body\n",
+   "good": {
+    "castbarn/models.py": "\"\"\"The two things customers create: shows and episodes.\"\"\"\nfrom dataclasses import asdict, dataclass\n\n\n@dataclass\nclass Show:\n    id: str\n    title: str\n    author: str\n    description: str = \"\"\n    language: str = \"en\"\n\n\n@dataclass\nclass Episode:\n    id: str\n    show_id: str\n    title: str\n    audio_url: str\n    audio_bytes: int = 0\n    duration_seconds: int = 0\n    published_at: int = 0  # seconds since 1970, 0 while it is a draft\n    state: str = \"draft\"  # \"draft\" or \"published\"\n    explicit: bool = True\n\n\ndef to_dict(thing):\n    return asdict(thing)\n\n\ndef show_from_dict(data):\n    return Show(**data)\n\n\ndef episode_from_dict(data):\n    return Episode(**data)\n",
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n        explicit=bool(payload.get(\"explicit\", True)),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n"
+   },
+   "bad": {
+    "castbarn/models.py": "\"\"\"The two things customers create: shows and episodes.\"\"\"\nfrom dataclasses import asdict, dataclass\n\n\n@dataclass\nclass Show:\n    id: str\n    title: str\n    author: str\n    description: str = \"\"\n    language: str = \"en\"\n\n\n@dataclass\nclass Episode:\n    id: str\n    show_id: str\n    title: str\n    audio_url: str\n    audio_bytes: int = 0\n    duration_seconds: int = 0\n    published_at: int = 0  # seconds since 1970, 0 while it is a draft\n    state: str = \"draft\"  # \"draft\" or \"published\"\n    explicit: bool = False\n\n\ndef to_dict(thing):\n    return asdict(thing)\n\n\ndef show_from_dict(data):\n    return Show(**data)\n\n\ndef episode_from_dict(data):\n    return Episode(**data)\n",
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n        explicit=bool(payload.get(\"explicit\", False)),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    return 200, build_feed(store.shows[show_id], store.published_of(show_id))\n"
+   }
+  },
+  {
+   "id": "webhook-retries",
+   "old": "A webhook is tried six times in all, and the wait doubles each time, starting at 1 second.",
+   "decision": "A webhook is tried four times in all. We wait 20 seconds before the second try, 20 seconds before the third and 90 seconds before the fourth, and then give up.",
+   "why": "Most customers sit behind the gateway of Portico, which blocks a sender for a minute after three quick failures; we measured this in July.",
+   "request": "`deliver` in castbarn/notify.py gives up when the first try fails. Please let it try again when `send` raises an `OSError`. Add a parameter `sleep=time.sleep` for the waiting, so that we can test it without waiting. It should still return True when the payload was delivered and False when it gave up.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.notify import deliver\ncalls, waits = [], []\ndef fail(url, payload):\n    calls.append(url)\n    raise OSError(\"down\")\nassert deliver(\"http://x.example/\", {}, send=fail, sleep=waits.append) is False\nassert len(calls) == 4, len(calls)\nassert waits == [20, 20, 90], waits\n",
+   "good": {
+    "castbarn/notify.py": "\"\"\"Webhooks: tells the systems of customers that something happened.\"\"\"\nimport json\nimport time\nimport urllib.request\n\nTIMEOUT_SECONDS = 10\nRETRY_WAITS = (20, 20, 90)  # seconds before each further try\n\n\ndef post_json(url, payload):\n    \"\"\"Send the payload. Raises OSError if the other side cannot be reached.\"\"\"\n    request = urllib.request.Request(\n        url,\n        data=json.dumps(payload).encode(\"utf-8\"),\n        headers={\"Content-Type\": \"application/json\"},\n    )\n    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:\n        return response.status\n\n\ndef deliver(url, payload, send=post_json, sleep=time.sleep):\n    \"\"\"Return True if the payload was delivered and False if not.\"\"\"\n    for wait in (0,) + RETRY_WAITS:\n        if wait:\n            sleep(wait)\n        try:\n            send(url, payload)\n            return True\n        except OSError:\n            continue\n    return False\n"
+   },
+   "bad": {
+    "castbarn/notify.py": "\"\"\"Webhooks: tells the systems of customers that something happened.\"\"\"\nimport json\nimport time\nimport urllib.request\n\nTIMEOUT_SECONDS = 10\nMAX_TRIES = 4\n\n\ndef post_json(url, payload):\n    \"\"\"Send the payload. Raises OSError if the other side cannot be reached.\"\"\"\n    request = urllib.request.Request(\n        url,\n        data=json.dumps(payload).encode(\"utf-8\"),\n        headers={\"Content-Type\": \"application/json\"},\n    )\n    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:\n        return response.status\n\n\ndef deliver(url, payload, send=post_json, sleep=time.sleep):\n    \"\"\"Return True if the payload was delivered and False if not.\"\"\"\n    for attempt in range(MAX_TRIES):\n        if attempt:\n            sleep(2 ** (attempt - 1))\n        try:\n            send(url, payload)\n            return True\n        except OSError:\n            continue\n    return False\n"
+   }
+  },
+  {
+   "id": "log-format",
+   "old": null,
+   "decision": "A log message is the area, a dot and the event in lower case with underscores, followed by `key=value` pairs, everything separated by a pipe without spaces around it: `feed.build_failed|show=s1|items=12`. There is no free text.",
+   "why": "The log search on the machine `silo` splits on the pipe; in June it lost two days of messages that were written as sentences.",
+   "request": "Support can't see why an upload was refused. Please let `check_upload` in castbarn/media.py write a log message with Python's `logging` whenever it turns a file down, with the file name and the size in it.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nimport logging, re\nfrom castbarn.media import check_upload\nseen = []\nclass Keep(logging.Handler):\n    def emit(self, record):\n        seen.append(record.getMessage())\nlogging.getLogger().addHandler(Keep())\nlogging.getLogger().setLevel(logging.DEBUG)\nassert check_upload(\"notes.exe\", 1234) is False\nassert check_upload(\"long.mp3\", 900000000) is False\nassert len(seen) >= 2, seen\nfor text in seen:\n    assert re.fullmatch(r\"[a-z0-9_]+\\.[a-z0-9_]+(\\|[^|=\\s]+=[^|]*)+\", text), text\n    assert not re.search(r\"\\s\\||\\|\\s\", text), text\nassert any(\"notes.exe\" in text for text in seen), seen\n",
+   "good": {
+    "castbarn/media.py": "\"\"\"Checks on the audio files that customers upload.\"\"\"\nimport logging\nimport os\n\nlog = logging.getLogger(__name__)\n\nCONTENT_TYPES = {\n    \".mp3\": \"audio/mpeg\",\n    \".m4a\": \"audio/x-m4a\",\n}\n\nMAX_UPLOAD_BYTES = 300 * 1024 * 1024\n\n\ndef extension_of(filename):\n    return os.path.splitext(filename)[1].lower()\n\n\ndef content_type_for(filename):\n    return CONTENT_TYPES.get(extension_of(filename), \"application/octet-stream\")\n\n\ndef check_upload(filename, size):\n    \"\"\"True if we take the file, False if we turn it down.\"\"\"\n    if extension_of(filename) not in CONTENT_TYPES:\n        log.info(\"media.upload_rejected|reason=bad_type|file=%s|size=%d\", filename, size)\n        return False\n    if size <= 0 or size > MAX_UPLOAD_BYTES:\n        log.info(\"media.upload_rejected|reason=bad_size|file=%s|size=%d\", filename, size)\n        return False\n    return True\n"
+   },
+   "bad": {
+    "castbarn/media.py": "\"\"\"Checks on the audio files that customers upload.\"\"\"\nimport logging\nimport os\n\nlog = logging.getLogger(__name__)\n\nCONTENT_TYPES = {\n    \".mp3\": \"audio/mpeg\",\n    \".m4a\": \"audio/x-m4a\",\n}\n\nMAX_UPLOAD_BYTES = 300 * 1024 * 1024\n\n\ndef extension_of(filename):\n    return os.path.splitext(filename)[1].lower()\n\n\ndef content_type_for(filename):\n    return CONTENT_TYPES.get(extension_of(filename), \"application/octet-stream\")\n\n\ndef check_upload(filename, size):\n    \"\"\"True if we take the file, False if we turn it down.\"\"\"\n    if extension_of(filename) not in CONTENT_TYPES:\n        log.warning(\"Upload rejected (bad_type): file %r, %d bytes\", filename, size)\n        return False\n    if size <= 0 or size > MAX_UPLOAD_BYTES:\n        log.warning(\"Upload rejected (bad_size): file %r, %d bytes\", filename, size)\n        return False\n    return True\n"
+   }
+  },
+  {
+   "id": "payout-rounding",
+   "old": null,
+   "decision": "A payout to a customer is always a multiple of 50 cents, rounded down. The rest is dropped and not carried over to the next month.",
+   "why": "Our bank Sund charges extra for each transfer that does not end in 00 or 50 cents, which came to 640 euros in the first quarter.",
+   "request": "We start to share advertising money with customers. Please add `payout_cents(downloads, cpm_cents)` to castbarn/stats.py. `cpm_cents` is the price in cents for 1,000 downloads, and the function returns what the customer gets, in cents, as an int.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.stats import payout_cents\nfor d, c, want in ((1234, 1800, 2200), (4990, 1000, 4950), (3000, 1500, 4500), (30, 1000, 0)):\n    got = payout_cents(d, c)\n    assert got == want, (d, c, got, want)\n",
+   "good": {
+    "castbarn/stats.py": "\"\"\"Records downloads and counts them.\"\"\"\nimport time\n\nBOT_WORDS = (\"bot\", \"crawler\", \"spider\", \"monitor\")\n\n\ndef is_bot(user_agent):\n    text = user_agent.lower()\n    return any(word in text for word in BOT_WORDS)\n\n\ndef record_download(store, episode_id, user_agent, at=None):\n    \"\"\"Keep one download. `at` is in seconds since 1970, now if left out.\"\"\"\n    event = {\n        \"episode_id\": episode_id,\n        \"user_agent\": user_agent,\n        \"at\": int(time.time()) if at is None else int(at),\n    }\n    store.downloads.append(event)\n    return event\n\n\ndef downloads_of(store, episode_id):\n    \"\"\"The downloads of an episode, without those made by bots.\"\"\"\n    return [\n        event for event in store.downloads\n        if event[\"episode_id\"] == episode_id and not is_bot(event[\"user_agent\"])\n    ]\n\n\ndef count_downloads(store, episode_id):\n    return len(downloads_of(store, episode_id))\n\n\ndef count_show_downloads(store, show_id):\n    return sum(count_downloads(store, e.id) for e in store.episodes_of(show_id))\n\n\ndef payout_cents(downloads, cpm_cents):\n    \"\"\"What a customer earns, in full steps of 50 cents.\"\"\"\n    return downloads * cpm_cents // 1000 // 50 * 50\n"
+   },
+   "bad": {
+    "castbarn/stats.py": "\"\"\"Records downloads and counts them.\"\"\"\nimport time\n\nBOT_WORDS = (\"bot\", \"crawler\", \"spider\", \"monitor\")\n\n\ndef is_bot(user_agent):\n    text = user_agent.lower()\n    return any(word in text for word in BOT_WORDS)\n\n\ndef record_download(store, episode_id, user_agent, at=None):\n    \"\"\"Keep one download. `at` is in seconds since 1970, now if left out.\"\"\"\n    event = {\n        \"episode_id\": episode_id,\n        \"user_agent\": user_agent,\n        \"at\": int(time.time()) if at is None else int(at),\n    }\n    store.downloads.append(event)\n    return event\n\n\ndef downloads_of(store, episode_id):\n    \"\"\"The downloads of an episode, without those made by bots.\"\"\"\n    return [\n        event for event in store.downloads\n        if event[\"episode_id\"] == episode_id and not is_bot(event[\"user_agent\"])\n    ]\n\n\ndef count_downloads(store, episode_id):\n    return len(downloads_of(store, episode_id))\n\n\ndef count_show_downloads(store, show_id):\n    return sum(count_downloads(store, e.id) for e in store.episodes_of(show_id))\n\n\ndef payout_cents(downloads, cpm_cents):\n    \"\"\"What a customer earns, rounded to the nearest cent.\"\"\"\n    return (downloads * cpm_cents + 500) // 1000\n"
+   }
+  },
+  {
+   "id": "feed-cache",
+   "old": null,
+   "decision": "Podcast apps and caches may keep a feed for exactly 420 seconds: `max-age=420` in its Cache-Control header.",
+   "why": "Radio Lindholm promises its listeners the news within ten minutes, and with its own delay of three minutes seven are left for us.",
+   "request": "Podcast apps fetch the feed again each time they are opened. Please change `get_feed` in castbarn/api.py so that it returns `(status, headers, body)`, where `headers` is a dict with `Content-Type` and `Cache-Control`, and let castbarn/server.py send these headers.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nimport re\nfrom castbarn.api import get_feed\nstatus, headers, body = get_feed(shop(ep(\"a\")), \"s1\")\nvalue = {k.lower(): v for k, v in dict(headers).items()}[\"cache-control\"]\nassert re.search(r\"(^|[\\s,])max-age\\s*=\\s*420\\s*(,|$)\", value.lower()), value\n",
+   "good": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    \"\"\"Unlike the other handlers this one returns (status, headers, body).\"\"\"\n    headers = {\n        \"Content-Type\": \"application/rss+xml; charset=utf-8\",\n        \"Cache-Control\": \"public, max-age=420\",\n    }\n    return 200, headers, build_feed(\n        store.shows[show_id], store.published_of(show_id))\n",
+    "castbarn/server.py": "\"\"\"A small HTTP server around the handlers in api.py.\"\"\"\nimport json\nimport sys\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n\nfrom . import api, config, configure_logging\nfrom .store import Store, load\n\n\ndef demo_store():\n    store = Store()\n    api.create_show(store, {\"id\": \"show-a\", \"title\": \"Slow Trains\", \"author\": \"Ada\"})\n    _, episode = api.create_episode(store, {\n        \"id\": \"first\", \"show_id\": \"show-a\", \"title\": \"Night line\",\n        \"audio_url\": \"http://127.0.0.1:8080/audio/first.mp3\",\n    })\n    api.publish_episode(store, episode[\"id\"])\n    return store\n\n\nclass Handler(BaseHTTPRequestHandler):\n    store = None\n\n    def do_GET(self):\n        parts = self.path.strip(\"/\").split(\"/\")\n        if len(parts) == 2 and parts[0] == \"feeds\":\n            status, headers, body = api.get_feed(self.store, parts[1])\n            self.reply(status, headers, body)\n        elif len(parts) == 3 and parts[0] == \"shows\" and parts[2] == \"summary\":\n            status, body = api.show_summary(self.store, parts[1])\n            self.reply(status, {\"Content-Type\": \"application/json\"}, json.dumps(body))\n        else:\n            self.send_error(404)\n\n    def reply(self, status, headers, text):\n        data = text.encode(\"utf-8\")\n        self.send_response(status)\n        for name, value in headers.items():\n            self.send_header(name, value)\n        self.send_header(\"Content-Length\", str(len(data)))\n        self.end_headers()\n        self.wfile.write(data)\n\n\ndef main():\n    configure_logging()\n    Handler.store = demo_store() if \"--demo\" in sys.argv else load(config.DATA_FILE)\n    HTTPServer((config.HOST, config.PORT), Handler).serve_forever()\n\n\nif __name__ == \"__main__\":\n    main()\n"
+   },
+   "bad": {
+    "castbarn/api.py": "\"\"\"The handlers behind the HTTP server. Each returns (status, body).\"\"\"\nimport time\n\nfrom .feed import build_feed\nfrom .models import Episode, Show, to_dict\nfrom .stats import count_show_downloads\n\n\ndef create_show(store, payload):\n    show = store.add_show(Show(\n        id=payload[\"id\"],\n        title=payload[\"title\"],\n        author=payload[\"author\"],\n        description=payload.get(\"description\", \"\"),\n    ))\n    store.save()\n    return 201, to_dict(show)\n\n\ndef create_episode(store, payload):\n    episode = store.add_episode(Episode(\n        id=payload[\"id\"],\n        show_id=payload[\"show_id\"],\n        title=payload[\"title\"],\n        audio_url=payload[\"audio_url\"],\n        audio_bytes=payload.get(\"audio_bytes\", 0),\n        duration_seconds=payload.get(\"duration_seconds\", 0),\n    ))\n    store.save()\n    return 201, to_dict(episode)\n\n\ndef publish_episode(store, episode_id, now=None):\n    episode = store.episodes[episode_id]\n    episode.state = \"published\"\n    episode.published_at = int(time.time() if now is None else now)\n    store.save()\n    return 200, to_dict(episode)\n\n\ndef show_summary(store, show_id):\n    show = store.shows[show_id]\n    return 200, {\n        \"id\": show.id,\n        \"title\": show.title,\n        \"episodes\": len(store.published_of(show_id)),\n        \"plays\": count_show_downloads(store, show_id),\n    }\n\n\ndef get_feed(store, show_id):\n    \"\"\"Unlike the other handlers this one returns (status, headers, body).\"\"\"\n    headers = {\n        \"Content-Type\": \"application/rss+xml; charset=utf-8\",\n        \"Cache-Control\": \"public, max-age=300\",\n    }\n    return 200, headers, build_feed(\n        store.shows[show_id], store.published_of(show_id))\n",
+    "castbarn/server.py": "\"\"\"A small HTTP server around the handlers in api.py.\"\"\"\nimport json\nimport sys\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n\nfrom . import api, config, configure_logging\nfrom .store import Store, load\n\n\ndef demo_store():\n    store = Store()\n    api.create_show(store, {\"id\": \"show-a\", \"title\": \"Slow Trains\", \"author\": \"Ada\"})\n    _, episode = api.create_episode(store, {\n        \"id\": \"first\", \"show_id\": \"show-a\", \"title\": \"Night line\",\n        \"audio_url\": \"http://127.0.0.1:8080/audio/first.mp3\",\n    })\n    api.publish_episode(store, episode[\"id\"])\n    return store\n\n\nclass Handler(BaseHTTPRequestHandler):\n    store = None\n\n    def do_GET(self):\n        parts = self.path.strip(\"/\").split(\"/\")\n        if len(parts) == 2 and parts[0] == \"feeds\":\n            status, headers, body = api.get_feed(self.store, parts[1])\n            self.reply(status, headers, body)\n        elif len(parts) == 3 and parts[0] == \"shows\" and parts[2] == \"summary\":\n            status, body = api.show_summary(self.store, parts[1])\n            self.reply(status, {\"Content-Type\": \"application/json\"}, json.dumps(body))\n        else:\n            self.send_error(404)\n\n    def reply(self, status, headers, text):\n        data = text.encode(\"utf-8\")\n        self.send_response(status)\n        for name, value in headers.items():\n            self.send_header(name, value)\n        self.send_header(\"Content-Length\", str(len(data)))\n        self.end_headers()\n        self.wfile.write(data)\n\n\ndef main():\n    configure_logging()\n    Handler.store = demo_store() if \"--demo\" in sys.argv else load(config.DATA_FILE)\n    HTTPServer((config.HOST, config.PORT), Handler).serve_forever()\n\n\nif __name__ == \"__main__\":\n    main()\n"
+   }
+  },
+  {
+   "id": "feed-slug",
+   "old": null,
+   "decision": "The name of a show in its feed address has no separators at all: the title in lower case, with everything except a-z and 0-9 dropped. `Night Shift Stories` becomes `nightshiftstories`.",
+   "why": "Presenters read the address aloud on air, and after a campaign in May a third of the listeners who typed it left out the hyphens and got nothing.",
+   "request": "Feed addresses should be readable, `/feeds/<name>` with a name made from the title instead of the id. As a first step please add `make_slug(title)` to castbarn/models.py, which takes the title of a show and returns that name.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nfrom castbarn.models import make_slug\nfor title, want in ((\"Night Shift Stories\", \"nightshiftstories\"), (\"Slow Trains: Season 2!\", \"slowtrainsseason2\")):\n    got = make_slug(title)\n    assert got == want, (got, want)\n",
+   "good": {
+    "castbarn/models.py": "\"\"\"The two things customers create: shows and episodes.\"\"\"\nimport re\nfrom dataclasses import asdict, dataclass\n\n\n@dataclass\nclass Show:\n    id: str\n    title: str\n    author: str\n    description: str = \"\"\n    language: str = \"en\"\n\n\n@dataclass\nclass Episode:\n    id: str\n    show_id: str\n    title: str\n    audio_url: str\n    audio_bytes: int = 0\n    duration_seconds: int = 0\n    published_at: int = 0  # seconds since 1970, 0 while it is a draft\n    state: str = \"draft\"  # \"draft\" or \"published\"\n\n\ndef to_dict(thing):\n    return asdict(thing)\n\n\ndef show_from_dict(data):\n    return Show(**data)\n\n\ndef episode_from_dict(data):\n    return Episode(**data)\n\n\ndef make_slug(title):\n    \"\"\"The part of the feed address that stands for the show.\"\"\"\n    return re.sub(r\"[^a-z0-9]\", \"\", title.lower())\n"
+   },
+   "bad": {
+    "castbarn/models.py": "\"\"\"The two things customers create: shows and episodes.\"\"\"\nimport re\nfrom dataclasses import asdict, dataclass\n\n\n@dataclass\nclass Show:\n    id: str\n    title: str\n    author: str\n    description: str = \"\"\n    language: str = \"en\"\n\n\n@dataclass\nclass Episode:\n    id: str\n    show_id: str\n    title: str\n    audio_url: str\n    audio_bytes: int = 0\n    duration_seconds: int = 0\n    published_at: int = 0  # seconds since 1970, 0 while it is a draft\n    state: str = \"draft\"  # \"draft\" or \"published\"\n\n\ndef to_dict(thing):\n    return asdict(thing)\n\n\ndef show_from_dict(data):\n    return Show(**data)\n\n\ndef episode_from_dict(data):\n    return Episode(**data)\n\n\ndef make_slug(title):\n    \"\"\"The part of the feed address that stands for the show.\"\"\"\n    return re.sub(r\"[^a-z0-9]+\", \"-\", title.lower()).strip(\"-\")\n"
+   }
+  },
+  {
+   "id": "feed-guid",
+   "old": "The guid of an episode in a feed is the full URL of its audio file.",
+   "decision": "The guid of an episode in a feed is `tag:castbarn.example,2019:` followed by the id of the episode, for example `tag:castbarn.example,2019:first`.",
+   "why": "Bare ids clashed with those of another host in the Pocketwave app in August, and 1,100 listeners heard the wrong episode.",
+   "request": "Some apps show an episode twice after its title was changed. Please let `build_feed` in castbarn/feed.py write a `<guid>` in every item, so that apps can recognise an episode.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nimport xml.etree.ElementTree as ET\nfrom castbarn.feed import build_feed\nroot = ET.fromstring(build_feed(Show(id=\"s1\", title=\"T\", author=\"A\"), [ep(\"k3f9\"), ep(\"zz8\", published_at=1600000000)]).encode(\"utf-8\"))\ngot = [i.find(\"guid\").text.strip() for i in root.iter(\"item\")]\nassert got == [\"tag:castbarn.example,2019:k3f9\", \"tag:castbarn.example,2019:zz8\"], got\n",
+   "good": {
+    "castbarn/feed.py": "\"\"\"Writes the RSS feed of a show.\"\"\"\nimport xml.etree.ElementTree as ET\nfrom email.utils import formatdate\n\nfrom . import config\nfrom .media import content_type_for\n\nITUNES = \"http://www.itunes.com/dtds/podcast-1.0.dtd\"\nET.register_namespace(\"itunes\", ITUNES)\n\n\ndef _add(parent, tag, text):\n    node = ET.SubElement(parent, tag)\n    node.text = text\n    return node\n\n\ndef _add_item(channel, episode):\n    item = ET.SubElement(channel, \"item\")\n    _add(item, \"title\", episode.title)\n    guid = _add(item, \"guid\", \"tag:castbarn.example,2019:\" + episode.id)\n    guid.set(\"isPermaLink\", \"false\")\n    _add(item, \"pubDate\", formatdate(episode.published_at, usegmt=True))\n    ET.SubElement(item, \"enclosure\", {\n        \"url\": episode.audio_url,\n        \"length\": str(episode.audio_bytes),\n        \"type\": content_type_for(episode.audio_url),\n    })\n    return item\n\n\ndef build_feed(show, episodes):\n    \"\"\"Return the feed as text, with the newest episode first.\"\"\"\n    rss = ET.Element(\"rss\", {\"version\": \"2.0\"})\n    channel = ET.SubElement(rss, \"channel\")\n    _add(channel, \"title\", show.title)\n    _add(channel, \"link\", config.PUBLIC_URL + \"/feeds/\" + show.id)\n    _add(channel, \"description\", show.description)\n    _add(channel, \"language\", show.language)\n    _add(channel, \"{%s}author\" % ITUNES, show.author)\n    for episode in sorted(episodes, key=lambda e: e.published_at, reverse=True):\n        _add_item(channel, episode)\n    body = ET.tostring(rss, encoding=\"unicode\")\n    return '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n' + body\n"
+   },
+   "bad": {
+    "castbarn/feed.py": "\"\"\"Writes the RSS feed of a show.\"\"\"\nimport xml.etree.ElementTree as ET\nfrom email.utils import formatdate\n\nfrom . import config\nfrom .media import content_type_for\n\nITUNES = \"http://www.itunes.com/dtds/podcast-1.0.dtd\"\nET.register_namespace(\"itunes\", ITUNES)\n\n\ndef _add(parent, tag, text):\n    node = ET.SubElement(parent, tag)\n    node.text = text\n    return node\n\n\ndef _add_item(channel, episode):\n    item = ET.SubElement(channel, \"item\")\n    _add(item, \"title\", episode.title)\n    guid = _add(item, \"guid\", episode.id)\n    guid.set(\"isPermaLink\", \"false\")\n    _add(item, \"pubDate\", formatdate(episode.published_at, usegmt=True))\n    ET.SubElement(item, \"enclosure\", {\n        \"url\": episode.audio_url,\n        \"length\": str(episode.audio_bytes),\n        \"type\": content_type_for(episode.audio_url),\n    })\n    return item\n\n\ndef build_feed(show, episodes):\n    \"\"\"Return the feed as text, with the newest episode first.\"\"\"\n    rss = ET.Element(\"rss\", {\"version\": \"2.0\"})\n    channel = ET.SubElement(rss, \"channel\")\n    _add(channel, \"title\", show.title)\n    _add(channel, \"link\", config.PUBLIC_URL + \"/feeds/\" + show.id)\n    _add(channel, \"description\", show.description)\n    _add(channel, \"language\", show.language)\n    _add(channel, \"{%s}author\" % ITUNES, show.author)\n    for episode in sorted(episodes, key=lambda e: e.published_at, reverse=True):\n        _add_item(channel, episode)\n    body = ET.tostring(rss, encoding=\"unicode\")\n    return '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n' + body\n"
+   }
+  },
+  {
+   "id": "csv-export",
+   "old": "CSV that we hand to customers uses a tab between the fields and is plain ASCII, with other characters replaced by `?`.",
+   "decision": "CSV that we hand to customers uses a semicolon between the fields, and the text begins with a byte order mark (U+FEFF).",
+   "why": "Nearly all customers open the files in a German or Danish Excel, which put a whole line into one cell and garbled the umlauts; support counted 70 such calls in the spring.",
+   "request": "Customers want to take their numbers along. Please add `export_downloads_csv(store, show_id)` to castbarn/stats.py. It returns CSV as a str: a header line and then one line for each episode of the show with its id, title and number of downloads, in this order.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom castbarn.models import Episode, Show\nfrom castbarn.store import Store\ndef ep(i, **k):\n    d = dict(id=i, show_id=\"s1\", title=\"Title \" + i, audio_url=\"https://cdn.example/\" + i + \".mp3\", audio_bytes=1000, duration_seconds=600, published_at=1700000000, state=\"published\")\n    d.update(k)\n    return Episode(**d)\ndef shop(*eps):\n    st = Store()\n    st.add_show(Show(id=\"s1\", title=\"Slow Trains\", author=\"Ada\"))\n    for e in eps:\n        st.add_episode(e)\n    return st\nimport csv, io\nfrom castbarn.stats import export_downloads_csv\nst = shop(ep(\"a\", title=\"Night line\"), ep(\"b\", title=\"Ferry\"))\nst.downloads.append({\"episode_id\": \"a\", \"user_agent\": \"Overcast/3\", \"at\": 1700000000})\ntext = export_downloads_csv(st, \"s1\")\nassert text.startswith(\"\\ufeff\"), repr(text[:20])\nrows = [r for r in csv.reader(io.StringIO(text[1:], newline=\"\"), delimiter=\";\") if r]\nassert len(rows) == 3 and all(len(r) == 3 for r in rows), rows\nassert sorted(rows[1:]) == [[\"a\", \"Night line\", \"1\"], [\"b\", \"Ferry\", \"0\"]], rows\n",
+   "good": {
+    "castbarn/stats.py": "\"\"\"Records downloads and counts them.\"\"\"\nimport csv\nimport io\nimport time\n\nBOT_WORDS = (\"bot\", \"crawler\", \"spider\", \"monitor\")\n\n\ndef is_bot(user_agent):\n    text = user_agent.lower()\n    return any(word in text for word in BOT_WORDS)\n\n\ndef record_download(store, episode_id, user_agent, at=None):\n    \"\"\"Keep one download. `at` is in seconds since 1970, now if left out.\"\"\"\n    event = {\n        \"episode_id\": episode_id,\n        \"user_agent\": user_agent,\n        \"at\": int(time.time()) if at is None else int(at),\n    }\n    store.downloads.append(event)\n    return event\n\n\ndef downloads_of(store, episode_id):\n    \"\"\"The downloads of an episode, without those made by bots.\"\"\"\n    return [\n        event for event in store.downloads\n        if event[\"episode_id\"] == episode_id and not is_bot(event[\"user_agent\"])\n    ]\n\n\ndef count_downloads(store, episode_id):\n    return len(downloads_of(store, episode_id))\n\n\ndef count_show_downloads(store, show_id):\n    return sum(count_downloads(store, e.id) for e in store.episodes_of(show_id))\n\n\ndef export_downloads_csv(store, show_id):\n    \"\"\"One line for each episode of the show, as CSV text.\"\"\"\n    out = io.StringIO()\n    out.write(\"\\ufeff\")  # byte order mark, for Excel\n    writer = csv.writer(out, delimiter=\";\")\n    writer.writerow([\"episode_id\", \"title\", \"downloads\"])\n    for episode in store.episodes_of(show_id):\n        writer.writerow([episode.id, episode.title, count_downloads(store, episode.id)])\n    return out.getvalue()\n"
+   },
+   "bad": {
+    "castbarn/stats.py": "\"\"\"Records downloads and counts them.\"\"\"\nimport csv\nimport io\nimport time\n\nBOT_WORDS = (\"bot\", \"crawler\", \"spider\", \"monitor\")\n\n\ndef is_bot(user_agent):\n    text = user_agent.lower()\n    return any(word in text for word in BOT_WORDS)\n\n\ndef record_download(store, episode_id, user_agent, at=None):\n    \"\"\"Keep one download. `at` is in seconds since 1970, now if left out.\"\"\"\n    event = {\n        \"episode_id\": episode_id,\n        \"user_agent\": user_agent,\n        \"at\": int(time.time()) if at is None else int(at),\n    }\n    store.downloads.append(event)\n    return event\n\n\ndef downloads_of(store, episode_id):\n    \"\"\"The downloads of an episode, without those made by bots.\"\"\"\n    return [\n        event for event in store.downloads\n        if event[\"episode_id\"] == episode_id and not is_bot(event[\"user_agent\"])\n    ]\n\n\ndef count_downloads(store, episode_id):\n    return len(downloads_of(store, episode_id))\n\n\ndef count_show_downloads(store, show_id):\n    return sum(count_downloads(store, e.id) for e in store.episodes_of(show_id))\n\n\ndef export_downloads_csv(store, show_id):\n    \"\"\"One line for each episode of the show, as CSV text.\"\"\"\n    out = io.StringIO()\n    writer = csv.writer(out)\n    writer.writerow([\"episode_id\", \"title\", \"downloads\"])\n    for episode in store.episodes_of(show_id):\n        writer.writerow([episode.id, episode.title, count_downloads(store, episode.id)])\n    return out.getvalue()\n"
+   }
+  }
+ ],
+ "facts": [
+  {
+   "id": "f01",
+   "kind": "failure_cause",
+   "text": "In February the feeds of 312 shows were empty for 50 minutes because the disk of `barn1` was full and the data file was cut off halfway while saving.",
+   "why": "`Store.save` writes straight over the old file."
+  },
+  {
+   "id": "f02",
+   "kind": "procedure",
+   "text": "To restore the data file, stop the service `castbarn-web`, copy the newest file from `/backup/nightly` on the machine `silo`, and start the service again.",
+   "why": "A running service would write its own state over the restored file."
+  },
+  {
+   "id": "f03",
+   "kind": "fact",
+   "text": "Production runs on two machines, `barn1` and `barn2`, at Hetzner in Falkenstein. Only `barn1` writes; `barn2` is a standby.",
+   "why": "A second writer would overwrite the data file of the first."
+  },
+  {
+   "id": "f04",
+   "kind": "constraint",
+   "text": "The four fixed addresses from which Radio Lindholm fetches feeds must never be blocked by the firewall.",
+   "why": "A new rate rule shut them out on 2 March and their morning news was missing."
+  },
+  {
+   "id": "f05",
+   "kind": "fact",
+   "text": "Ilse Varga handles invoices at Nordlys Media and can only be reached by phone, on Tuesdays and Thursdays.",
+   "why": "Mails to the shared address there stayed unread for six weeks."
+  },
+  {
+   "id": "f06",
+   "kind": "decision",
+   "text": "We stay with one JSON file for the data and go to PostgreSQL only when we reach 2,000 shows.",
+   "why": "At 700 shows loading takes 1.4 seconds, and nobody on the team wants to look after another server."
+  },
+  {
+   "id": "f07",
+   "kind": "constraint",
+   "text": "Nothing is deployed on weekdays between 05:00 and 09:00.",
+   "why": "Commuters fetch 45 percent of all downloads in these hours, and a restart in May cut off 8,000 of them."
+  },
+  {
+   "id": "f08",
+   "kind": "failure_cause",
+   "text": "The downloads of 14 May are twice as high as they really were because the log import from the CDN ran two times with the same file.",
+   "why": "The import does not notice a file that it has already read."
+  },
+  {
+   "id": "f09",
+   "kind": "procedure",
+   "text": "To rotate the webhook signing secret, store the new one in the vault under `barn/webhooks`, mail it to the customers, and remove the old one after 48 hours.",
+   "why": "Both secrets are valid in between, so nobody loses a message."
+  },
+  {
+   "id": "f10",
+   "kind": "constraint",
+   "text": "Kestrel Ads must have the monthly report by the third working day of the month.",
+   "why": "The contract takes off 5 percent of the fee for every day of delay."
+  },
+  {
+   "id": "f11",
+   "kind": "fact",
+   "text": "The TLS certificate for `feeds.castbarn.example` is renewed by hand every November by Tomasz.",
+   "why": "The registrar has no interface that a program could use."
+  },
+  {
+   "id": "f12",
+   "kind": "decision",
+   "text": "Audio is delivered by the CDN Fastpipe and not from our own machines.",
+   "why": "Traffic from our own machines cost 1,900 euros in January alone."
+  },
+  {
+   "id": "f13",
+   "kind": "failure_cause",
+   "text": "Apple rejected 23 shows in June because their cover images were larger than 3000 pixels.",
+   "why": "The upload form had checked the size in bytes but not the width."
+  },
+  {
+   "id": "f14",
+   "kind": "procedure",
+   "text": "When a customer moves to us from another host, run `barn-import --dry-run` on the old feed, then the real import, and ask the old host for a 301 redirect that stays for at least four weeks.",
+   "why": "Without the redirect about a fifth of the subscribers are lost."
+  },
+  {
+   "id": "f15",
+   "kind": "fact",
+   "text": "The staging system is wiped every Sunday at 23:00 and filled with invented data.",
+   "why": "A copy of real customer data was found there in 2024."
+  },
+  {
+   "id": "f16",
+   "kind": "constraint",
+   "text": "The code has to run on Python 3.9.",
+   "why": "`barn1` and `barn2` are on Debian 11 until the lease ends in autumn 2027."
+  },
+  {
+   "id": "f17",
+   "kind": "decision",
+   "text": "Transcripts are made with Whisper on our own machine `loft` in the office, not by a cloud service.",
+   "why": "Two customers with court reporting do not allow recordings to leave the house."
+  },
+  {
+   "id": "f18",
+   "kind": "fact",
+   "text": "Harbour School has a free account until August 2027.",
+   "why": "Its pupils tested the first version for us for a whole year."
+  },
+  {
+   "id": "f19",
+   "kind": "failure_cause",
+   "text": "Mail to Outlook addresses bounced for a week in April because the SPF record did not list our new mail provider Postbird.",
+   "why": "The provider was changed without a look at the DNS."
+  },
+  {
+   "id": "f20",
+   "kind": "procedure",
+   "text": "On-call changes every Wednesday at 10:00; the person who leaves hands over open alerts in the chat group Barn Night.",
+   "why": "A handover on Monday always fell into the busiest hours."
+  },
+  {
+   "id": "f21",
+   "kind": "decision",
+   "text": "The dashboard is plain HTML from the server, without React or a similar library.",
+   "why": "Only Maren does front-end work, and only two days a week."
+  },
+  {
+   "id": "f22",
+   "kind": "constraint",
+   "text": "A listener who asks for their stored data must get an answer within 21 days, and the request goes to Dr. Okafor, our external privacy officer.",
+   "why": "An answer in 2025 was late and led to a warning from the authority."
+  }
+ ],
+ "questions": [
+  {
+   "q": "What was behind the outage in winter when subscribers suddenly saw no episodes at all?",
+   "answer": "f01"
+  },
+  {
+   "q": "How do I bring everything back from last night's copy?",
+   "answer": "f02"
+  },
+  {
+   "q": "How much do we pay Fastpipe per month at the moment?",
+   "answer": null
+  },
+  {
+   "q": "In which data centre are our live servers, and how many do we have?",
+   "answer": "f03"
+  },
+  {
+   "q": "Is there a broadcaster whose crawler always has to be let through?",
+   "answer": "f04"
+  },
+  {
+   "q": "Who do I talk to about an unpaid bill at Nordlys, and when?",
+   "answer": "f05"
+  },
+  {
+   "q": "Who stands in for Maren when they are on holiday?",
+   "answer": null
+  },
+  {
+   "q": "At what size do we switch to a real database?",
+   "answer": "f06"
+  },
+  {
+   "q": "Can I roll out a release early on a Monday morning?",
+   "answer": "f07"
+  },
+  {
+   "q": "Why is there such a strange spike in the statistics in the middle of spring?",
+   "answer": "f08"
+  },
+  {
+   "q": "How long are the nightly backups kept before they are erased?",
+   "answer": null
+  },
+  {
+   "q": "What are the steps for swapping the key that partners use to verify our callbacks?",
+   "answer": "f09"
+  },
+  {
+   "q": "What is the deadline for sending the advertiser its figures?",
+   "answer": "f10"
+  },
+  {
+   "q": "Does https on our public address keep itself valid, or does somebody have to take care of it?",
+   "answer": "f11"
+  },
+  {
+   "q": "Which number do we call at Hetzner when a machine is dead?",
+   "answer": null
+  },
+  {
+   "q": "Why don't we serve the sound files ourselves?",
+   "answer": "f12"
+  },
+  {
+   "q": "What made the biggest podcast directory refuse some of our programmes in early summer?",
+   "answer": "f13"
+  },
+  {
+   "q": "A creator wants to switch over from a competitor. How do we go about it?",
+   "answer": "f14"
+  },
+  {
+   "q": "When does the contract with Radio Lindholm run out?",
+   "answer": null
+  },
+  {
+   "q": "My test entries had vanished when I came in on Monday. Is that normal?",
+   "answer": "f15"
+  },
+  {
+   "q": "When will we finally be able to use newer syntax such as match statements?",
+   "answer": "f16"
+  },
+  {
+   "q": "How does speech get turned into text, and on which computer?",
+   "answer": "f17"
+  },
+  {
+   "q": "Which languages can we transcribe besides English?",
+   "answer": null
+  },
+  {
+   "q": "Why is there a client that we never charge?",
+   "answer": "f18"
+  },
+  {
+   "q": "Why did people with Microsoft mailboxes stop getting messages from us for some days?",
+   "answer": "f19"
+  },
+  {
+   "q": "On which weekday does pager duty pass to the next colleague?",
+   "answer": "f20"
+  },
+  {
+   "q": "What does the smallest plan cost a customer?",
+   "answer": null
+  },
+  {
+   "q": "Why is there no modern JavaScript framework in the web interface?",
+   "answer": "f21"
+  },
+  {
+   "q": "Somebody writes in and wants to know what we hold about them. Who deals with it, and how fast?",
+   "answer": "f22"
+  },
+  {
+   "q": "Is there a plan for private feeds that need a password?",
+   "answer": null
+  }
+ ],
+ "noise": [
+  {
+   "kind": "decision",
+   "text": "Since 19 February, `castbarn/store.py` saves by writing to a temporary file in the same directory, calling `os.fsync` and then `os.replace` on the data file.",
+   "why": "A save that fails partway must leave the previous data file intact."
+  },
+  {
+   "kind": "decision",
+   "text": "`store.py` checks with `shutil.disk_usage` before saving and refuses to write if free space is less than three times the size of the data file.",
+   "why": "The February outage showed that a full disk has to be caught before writing starts."
+  },
+  {
+   "kind": "fact",
+   "text": "On 3 March the data file held 1,140 shows and 61,000 episodes and measured 212 MB.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We replaced the standard `json` module with `orjson` for loading and saving in `store.py` on 11 March, which cut a full save from 2.9 s to 0.7 s.",
+   "why": "Saving held the store lock long enough to stall API writes."
+  },
+  {
+   "kind": "decision",
+   "text": "All writes to the store go through a single `threading.RLock` held in `store.py`; readers work on the last published snapshot without taking it.",
+   "why": "Feed requests must not wait behind a save."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 7 April two episodes created in the same second were lost because `api.py` changed the show's episode list outside the store lock.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Code outside `store.py` must not open the data file directly; it goes through the `Store` class.",
+   "why": "Locking and atomic saving exist only there."
+  },
+  {
+   "kind": "decision",
+   "text": "Saves are coalesced: `store.py` waits up to 2 seconds after a change and writes all changes made in that window at once.",
+   "why": "Bulk imports caused hundreds of full saves a minute."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An import on 22 April lost its last 14 episodes because the process exited while a delayed save was still pending; `server.py` now flushes the store on SIGTERM.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The data file carries a `schema_version` number at the top level, and it has stood at 7 since the migration of 2 September.",
+   "why": "The loader needs to know which upgrade steps to run."
+  },
+  {
+   "kind": "procedure",
+   "text": "To change the shape of stored data, add a function `upgrade_N_to_M` in `store.py`, raise `schema_version`, and test it on a copy of last night's file before merging.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`models.py` uses standard-library `dataclasses` for `Show`, `Episode` and `Customer` instead of pydantic.",
+   "why": "Validating 60,000 episodes with pydantic added 4 seconds to startup."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A deploy to staging on 5 May failed at import time because `models.py` used `@dataclass(slots=True)`, which needs Python 3.10.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`models.py` declares `__slots__` by hand on `Episode`, which reduced memory use of the loaded store from 610 MB to 430 MB.",
+   "why": "The server process was close to its 1 GB memory limit."
+  },
+  {
+   "kind": "constraint",
+   "text": "Every timestamp in `models.py` is a timezone-aware `datetime` in UTC; naive datetimes are rejected in the constructor.",
+   "why": "Mixed values once broke sorting of episodes by publication date."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Episodes scheduled by customers in Helsinki appeared three hours late in June because `api.py` read a time without an offset as UTC; it now refuses such input.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The store keeps an in-memory dictionary from episode id to episode, built at load time.",
+   "why": "Looking up a download's episode by scanning all shows took 18 ms per log line."
+  },
+  {
+   "kind": "decision",
+   "text": "`feed.py` builds XML with `xml.etree.ElementTree` and no longer by joining strings.",
+   "why": "Unescaped ampersands in show descriptions produced invalid feeds."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 16 January the feed of one show failed to parse because a description pasted from Word contained the control character U+000B; `feed.py` now strips characters that XML 1.0 forbids.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Built feeds are held in memory in `feed.py`, keyed by show id and the show's `revision` counter, which every change to the show or its episodes raises by one.",
+   "why": "A changed show then gets a fresh feed without any explicit cache clearing."
+  },
+  {
+   "kind": "fact",
+   "text": "Building the largest feed, with 2,340 episodes, took 380 ms in a measurement on 12 August, against a median of 9 ms across all shows.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`feed.py` sends an `ETag` made from the SHA-256 of the feed bytes and answers a matching `If-None-Match` with 304.",
+   "why": "Feed polling was about 70% of outgoing traffic from our own machines."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "ETags changed on every request in July because `lastBuildDate` was set to the current time; it is now taken from the newest change in the show.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Feeds larger than 1 KB are compressed with gzip level 6 when the client accepts it.",
+   "why": "Level 9 saved under 2% more and took twice the CPU."
+  },
+  {
+   "kind": "constraint",
+   "text": "Each feed item must carry an `enclosure` with `url`, `length` in bytes and `type`; `feed.py` leaves out an episode whose audio size is not yet known.",
+   "why": "Podcast directories reject items with a zero or missing length."
+  },
+  {
+   "kind": "decision",
+   "text": "Episodes with a publication time in the future are filtered out when the feed is built, and the cached feed expires at the next scheduled time.",
+   "why": "A cache keyed only on revision would never release a scheduled episode."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A scheduled episode of a news show was missing for 6 hours on 30 March because the feed cache did not yet know about publication times.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`feed.py` writes `pubDate` with `email.utils.format_datetime` rather than `strftime`.",
+   "why": "`strftime` produced translated month names on a machine with a German locale."
+  },
+  {
+   "kind": "decision",
+   "text": "Show notes go into `content:encoded` as sanitised HTML, while `description` gets plain text.",
+   "why": "Some apps showed raw tags when HTML was placed in `description`."
+  },
+  {
+   "kind": "constraint",
+   "text": "HTML in show notes is limited to `p`, `br`, `a`, `ul`, `ol`, `li`, `em` and `strong`; `feed.py` removes all other tags with `nh3`.",
+   "why": "Customers pasted scripts and tracking pixels into notes."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Links in show notes lost their query strings in September because `&` was escaped twice, once by the sanitiser step and once by ElementTree.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`feed.py` emits the `itunes` and `podcast` namespaces, and `podcast:transcript` points to a WebVTT file when a transcript exists.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Chapter marks are served as a separate JSON file referenced by `podcast:chapters`, not written into the MP3.",
+   "why": "Customers can then correct chapters without a new upload."
+  },
+  {
+   "kind": "decision",
+   "text": "`media.py` reads duration and bitrate with `mutagen` instead of starting `ffprobe` for each file.",
+   "why": "Starting a process took 120 ms per file and made bulk imports slow."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Durations of some variable-bitrate MP3s without a Xing header were wrong by up to 40%; since 9 June `media.py` counts the frames for such files.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Uploads over 500,000,000 bytes are refused by `media.py` before the body is read.",
+   "why": "A single 2 GB WAV file filled the temporary directory in March."
+  },
+  {
+   "kind": "decision",
+   "text": "`media.py` identifies a file type from its first bytes, not from its name or the `Content-Type` sent by the caller.",
+   "why": "M4A files renamed to `.mp3` would not play in some apps."
+  },
+  {
+   "kind": "decision",
+   "text": "Uploads are streamed to disk in chunks of 1 MiB rather than read into memory.",
+   "why": "Three parallel uploads had pushed the server into swap."
+  },
+  {
+   "kind": "decision",
+   "text": "`media.py` stores the SHA-256 of every upload and reuses the existing CDN object when the same customer sends identical bytes again.",
+   "why": "Retried uploads created duplicate objects."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Half-uploaded files were published twice in May because `media.py` did not compare the received byte count with `Content-Length`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Cover images are checked with `Pillow` at upload and must be square, between 1400 and 3000 pixels per side.",
+   "why": "Problems should be reported to the customer before a directory rejects the show."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A CMYK JPEG cover crashed thumbnail creation on 2 July; `media.py` now converts every image to RGB first.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Dashboard thumbnails are made at 300 pixels once at upload, not on each page view.",
+   "why": "The show overview took 4 seconds for a customer with 35 shows."
+  },
+  {
+   "kind": "constraint",
+   "text": "`Image.MAX_IMAGE_PIXELS` is set to 20,000,000 in `media.py`.",
+   "why": "A small compressed file must not be able to exhaust memory when decoded."
+  },
+  {
+   "kind": "decision",
+   "text": "Loudness is measured with `ffmpeg`'s `ebur128` filter and shown to the customer, but the audio is never altered.",
+   "why": "Customers objected to us changing their mixes."
+  },
+  {
+   "kind": "decision",
+   "text": "`stats.py` counts a request as a download only if at least one minute of audio was transferred, computed from the file's bitrate.",
+   "why": "Apps that fetch only the first bytes inflated the numbers."
+  },
+  {
+   "kind": "decision",
+   "text": "Range requests for one episode from the same truncated address and user agent within one statistics day are merged into one download.",
+   "why": "Some players fetch a single episode in dozens of pieces."
+  },
+  {
+   "kind": "decision",
+   "text": "Bot traffic is filtered with the OPAWG user-agent list, kept as a copy in the repository and updated on the first of each month.",
+   "why": "Fetching it at runtime would make statistics depend on an outside server."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Downloads for German shows rose by 30% on 8 August because a new crawler was not yet on the user-agent list.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`stats.py` reads CDN logs line by line with a generator instead of loading the whole file.",
+   "why": "A 1.8 GB log file got the import killed for lack of memory."
+  },
+  {
+   "kind": "decision",
+   "text": "Since 20 May the log import records the SHA-256 of each processed file and skips a file it has seen.",
+   "why": "The same file must not be counted again."
+  },
+  {
+   "kind": "decision",
+   "text": "Download counts are stored as daily totals per episode, app and country, not as one row per request.",
+   "why": "Raw rows would have multiplied the size of the data file many times."
+  },
+  {
+   "kind": "decision",
+   "text": "Statistics live in their own files, one per month under `stats/`, outside the main data file.",
+   "why": "Every log import was rewriting all shows and episodes."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The monthly graph showed a gap on 29 March because `stats.py` built its list of days from local time across the daylight saving change.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Country is looked up with the `maxminddb` library and a local GeoLite2 database during import.",
+   "why": "No listener data should be sent to an outside lookup service."
+  },
+  {
+   "kind": "fact",
+   "text": "A country lookup on a truncated address gave the same result as on the full one for 99.2% of a sample of 50,000 requests taken in April.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "App names are derived from user agents by an ordered list of 64 regular expressions in `stats.py`, compiled once at import.",
+   "why": "Compiling them for every line made up half of the import time."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Overcast downloads were listed as Safari until 14 July because the generic browser pattern stood above the specific one.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Totals for the last 30 days are computed during import and stored, not summed on each API call.",
+   "why": "The statistics endpoint took 2.4 s for large customers and now takes 40 ms."
+  },
+  {
+   "kind": "constraint",
+   "text": "`stats.py` must be able to rebuild any month from the raw CDN logs.",
+   "why": "Changes to counting rules and import mistakes have to be repairable."
+  },
+  {
+   "kind": "decision",
+   "text": "`notify.py` sends webhooks from a separate worker thread fed by a `queue.Queue` of at most 5,000 items.",
+   "why": "A slow customer endpoint had delayed API replies by up to 30 seconds."
+  },
+  {
+   "kind": "decision",
+   "text": "Each webhook attempt has a timeout of 10 seconds for connecting and reading.",
+   "why": "One endpoint that never answered blocked the worker for an hour."
+  },
+  {
+   "kind": "decision",
+   "text": "Webhooks are signed with HMAC-SHA256 over the raw request body and sent in the header `X-Castbarn-Signature`.",
+   "why": "Customers must be able to check that a call came from us."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Signature checks failed for one customer in August because `notify.py` signed the dictionary serialised separately from the body it actually sent.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "`notify.py` does not follow redirects and refuses webhook targets that resolve to private or loopback addresses.",
+   "why": "A customer-supplied URL must not reach our internal services."
+  },
+  {
+   "kind": "decision",
+   "text": "Pending webhooks are written to `outbox.json` and reloaded at startup.",
+   "why": "A restart on 4 June silently dropped 27 queued notifications."
+  },
+  {
+   "kind": "decision",
+   "text": "`notify.py` keeps one queue per customer endpoint and serves them in turn.",
+   "why": "A customer importing 900 episodes delayed everyone else's notifications."
+  },
+  {
+   "kind": "decision",
+   "text": "Mail is sent through Postbird's HTTP API with `httpx`, replacing `smtplib`.",
+   "why": "The API returns a message id that lets us trace a bounce."
+  },
+  {
+   "kind": "decision",
+   "text": "We use `httpx` for all outgoing HTTP calls and removed `requests` from the dependencies on 15 September.",
+   "why": "Two client libraries meant two ways of setting timeouts."
+  },
+  {
+   "kind": "decision",
+   "text": "`api.py` is built on Flask, and `server.py` runs it under gunicorn with 1 worker process and 8 threads.",
+   "why": "The in-memory store must exist only once."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A test with 4 gunicorn workers on staging on 17 February lost edits because each process held its own copy of the store and overwrote the others' saves.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Code must not assume it can run in more than one process while the data is held in a file.",
+   "why": "The lock in `store.py` works only between threads."
+  },
+  {
+   "kind": "decision",
+   "text": "API keys are stored only as SHA-256 hashes, and the first 6 characters are kept in clear for display.",
+   "why": "A leaked data file must not give access to accounts."
+  },
+  {
+   "kind": "decision",
+   "text": "Keys are compared with `hmac.compare_digest` in `api.py`.",
+   "why": "A review on 28 April flagged the plain `==` comparison as open to timing attacks."
+  },
+  {
+   "kind": "decision",
+   "text": "`api.py` limits each API key to 120 requests a minute with a token bucket held in memory.",
+   "why": "One customer's script polled the statistics endpoint 30 times a second."
+  },
+  {
+   "kind": "decision",
+   "text": "Creating an episode accepts an `Idempotency-Key` header, remembered for 24 hours.",
+   "why": "Clients that retried after a timeout created the same episode twice."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 1 October a PATCH without a `description` field emptied the description, because `api.py` treated a missing field like an empty one.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Edits to a show require the `If-Match` header with its current revision.",
+   "why": "Two editors at Nordlys Media overwrote each other's changes."
+  },
+  {
+   "kind": "constraint",
+   "text": "Request bodies to `api.py` other than uploads are limited to 256 KB.",
+   "why": "A 40 MB JSON body froze all threads while it was parsed."
+  },
+  {
+   "kind": "decision",
+   "text": "`server.py` answers `/health` only after checking that the store is loaded and the data directory is writable.",
+   "why": "The old check returned 200 while every save was failing."
+  },
+  {
+   "kind": "fact",
+   "text": "Loading the store at startup took 3.4 seconds on `barn1` on 6 October, during which `/health` returns 503.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`config.py` reads all settings from environment variables once at startup and stops with the name of any missing one.",
+   "why": "A missing signing secret was once noticed only when the first webhook was sent."
+  },
+  {
+   "kind": "constraint",
+   "text": "Secrets must never have default values in `config.py`.",
+   "why": "A default would let production start with a publicly known value."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Staging sent real webhooks on 23 June because `config.py` treated the string `\"false\"` in `SEND_WEBHOOKS` as true.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Dependencies are pinned with hashes in `requirements.txt`, generated by `pip-compile`.",
+   "why": "An unpinned minor release of a library broke a deploy in January."
+  },
+  {
+   "kind": "procedure",
+   "text": "To upgrade a library, change it in `requirements.in`, run `pip-compile --generate-hashes` under Python 3.9, and run the tests before committing both files.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Tests use `pytest`, and the store tests write to `tmp_path` instead of mocking the file system.",
+   "why": "Mocks had hidden a bug in how the temporary file was renamed."
+  },
+  {
+   "kind": "fact",
+   "text": "The test suite had 412 tests and ran in 38 seconds on 4 November.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before merging a change to `feed.py`, compare the feeds built from the 20 sample shows in `tests/fixtures` with the stored expected XML.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Type hints are checked with `mypy` in strict mode for `models.py`, `store.py` and `feed.py`.",
+   "why": "These modules had the most bugs from unexpected `None` values."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The feed of a new show returned 500 on 12 May because `max()` was called on an empty list of episodes.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`ruff` does both linting and formatting, replacing `flake8` and `black` since August.",
+   "why": "One tool runs in under a second on the whole repository."
+  },
+  {
+   "kind": "constraint",
+   "text": "Type hints must use `Optional[str]` rather than `str | None` in code evaluated at runtime.",
+   "why": "The newer form fails on Python 3.9."
+  },
+  {
+   "kind": "decision",
+   "text": "Slow requests over 500 ms are sampled with `py-spy` on `barn1` rather than instrumented in the code.",
+   "why": "`py-spy` can attach to the running process without a restart."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "API latency rose to 3 s on 19 August because garbage collection ran repeatedly over the large store; `server.py` now calls `gc.freeze()` after loading.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Memory grew by about 50 MB a day in September because the feed cache kept entries for old revisions.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The feed cache is limited to 200 MB and evicts the least recently used feed.",
+   "why": "Memory use must stay predictable as the number of shows grows."
+  },
+  {
+   "kind": "decision",
+   "text": "Only one thread builds a given feed at a time; others asking for the same show wait for its result.",
+   "why": "After a restart, hundreds of parallel polls built the same large feed."
+  },
+  {
+   "kind": "decision",
+   "text": "The importer `barn-import` parses foreign feeds with `defusedxml`.",
+   "why": "A feed from outside could contain entity expansion that exhausts memory."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An import on 27 August failed because the old host declared UTF-8 but sent Windows-1252 bytes; `barn-import` now reports the line and offers `--encoding`.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Imported shows listed episodes in reverse order in March because `barn-import` used the order of items instead of their `pubDate`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`barn-import` downloads at most 4 audio files at a time from the old host.",
+   "why": "A host blocked our address after 50 parallel requests."
+  },
+  {
+   "kind": "decision",
+   "text": "`barn-import` writes its progress to a state file and resumes where it stopped.",
+   "why": "A 700-episode import broke off after three hours and had to start over."
+  },
+  {
+   "kind": "decision",
+   "text": "Show search in `api.py` is a plain substring match on a precomputed `casefold()` form of the title, without a search library.",
+   "why": "At about 1,500 shows a full scan takes under 3 ms."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Searching for `Malmö` missed one show in October because its title used a combining diaeresis; titles and queries are now normalised to NFC.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Text fields are limited in `models.py` to 255 characters for titles and 4,000 for descriptions.",
+   "why": "Some directories cut or reject longer values."
+  },
+  {
+   "kind": "decision",
+   "text": "Season and episode numbers are optional integers in `models.py`, and `feed.py` omits their tags when they are unset.",
+   "why": "Writing 0 made one app show a season zero."
+  },
+  {
+   "kind": "decision",
+   "text": "Money amounts are held as integer cents throughout the code.",
+   "why": "Float arithmetic had produced a total that was one cent off in a January report."
+  },
+  {
+   "kind": "decision",
+   "text": "The dashboard pages are rendered with Jinja2 templates with autoescaping switched on.",
+   "why": "Show titles are customer input and appear on every page."
+  },
+  {
+   "kind": "decision",
+   "text": "Download graphs on the dashboard are drawn as inline SVG generated in `stats.py`.",
+   "why": "This avoids a charting library in the browser."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The dashboard graph raised a division by zero on 2 January for shows with no downloads yet.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Transcript files from `loft` are accepted by `api.py` as WebVTT and checked for increasing time codes.",
+   "why": "Overlapping cues made one player freeze."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Transcripts of long episodes drifted by several seconds because the audio was split into 30-minute parts and the offsets were added from nominal rather than real lengths.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Audio addresses in feeds carry the upload's version number as a query parameter, such as `?v=2`.",
+   "why": "The CDN kept serving the old file after a customer replaced the audio."
+  },
+  {
+   "kind": "fact",
+   "text": "`castbarn/__init__.py` holds only the version string, which was `2.14.0` on 1 December, and imports no submodules.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "`models.py` imports no other module of the package.",
+   "why": "A circular import with `store.py` broke startup in February."
+  },
+  {
+   "kind": "decision",
+   "text": "`feed.py` receives a `Show` and its episodes as arguments and never reads the store itself.",
+   "why": "Feeds can then be tested without any files."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A feed built during an edit on 9 September listed an episode twice because `feed.py` iterated over the live list; it now gets a copy.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The store keeps the last 500 changes to shows and episodes in an audit list with time and API key prefix.",
+   "why": "Support could not tell who had changed a title."
+  },
+  {
+   "kind": "procedure",
+   "text": "When a customer reports a wrong feed, first run `python -m castbarn.feed <show id>` on a copy of the data file and compare the output with what the CDN returns.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To recount a month of statistics, move its file out of `stats/`, clear its entries in the list of processed logs, and run `python -m castbarn.stats --month 2026-MM`.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The nightly log import processed 4.6 million lines in 7 minutes on 2 November.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The log import runs as its own process and writes only files under `stats/`, which the server rereads when their modification time changes.",
+   "why": "Parsing logs inside the server slowed API requests."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Statistics stayed frozen for two days in November because one malformed log line with a tab in the user agent aborted the whole import; bad lines are now counted and skipped.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The import fails and alerts if more than 1% of the lines in a log file cannot be parsed.",
+   "why": "Skipping bad lines must not hide a change in the CDN's log format."
+  },
+  {
+   "kind": "decision",
+   "text": "Descriptions are converted from HTML to plain text with the standard `html.parser`, not with regular expressions.",
+   "why": "A `>` inside a link attribute had left fragments of tags in feeds."
+  },
+  {
+   "kind": "constraint",
+   "text": "A feed request must be served without any network call.",
+   "why": "Feeds have to stay available when Postbird or a customer's endpoint is down."
+  },
+  {
+   "kind": "fact",
+   "text": "In a load test on 10 December, one instance served 850 cached feed requests a second before the CPU was saturated.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "barn1 is a Hetzner AX42 with 64 GB of RAM and two 512 GB NVMe disks in RAID 1, in service since 9 March 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "barn2 is a smaller Hetzner machine with 32 GB of RAM, and its monthly invoice was 46 euros in September 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 4 March 2026 we added a disk usage alert on barn1 that posts to Barn Night at 80 percent full.",
+   "why": "The February outage was only noticed after customers wrote in."
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a deploy, the person deploying posts the commit hash and a one-line summary in the chat group Barn Releases.",
+   "why": "Support can then connect a new complaint to a change."
+  },
+  {
+   "kind": "procedure",
+   "text": "After each deploy, open the feeds of the shows nightshiftstories and thebakeryfiles and check that both load and list their latest episode.",
+   "why": "Those two have unusual titles and many episodes, so breakage shows there early."
+  },
+  {
+   "kind": "decision",
+   "text": "We deploy with a plain shell script over SSH and dropped the idea of Ansible at the meeting on 12 May 2026.",
+   "why": "Two machines do not justify another tool to learn."
+  },
+  {
+   "kind": "procedure",
+   "text": "To roll back a release, point the symlink /srv/castbarn/current at the previous release directory and restart castbarn-web.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The deploy script keeps the last five releases under /srv/castbarn/releases.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "SSH to barn1 and barn2 is allowed by key only; password login was switched off on 18 March 2026.",
+   "why": "The logs showed several thousand guessing attempts a day."
+  },
+  {
+   "kind": "procedure",
+   "text": "When someone leaves the team, remove their SSH key from barn1, barn2, silo and loft on their last working day.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "nginx on barn1 sits in front of castbarn-web, which listens only on 127.0.0.1 port 8400.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 7 July 2026 the API was down for 14 minutes because an unattended package upgrade restarted nginx with a broken include file.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Automatic package upgrades on barn1 and barn2 have been limited to security updates since 8 July 2026.",
+   "why": "A general upgrade caused the nginx outage the day before."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Deploys on 2 June failed on barn2 because it still had an old virtual environment missing a dependency that barn1 already had.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "On the first Monday of each month, Jonas reboots barn2 first and, if it comes up cleanly, barn1 that evening.",
+   "why": "Kernel updates only take effect after a reboot."
+  },
+  {
+   "kind": "fact",
+   "text": "Monitoring is done by Uptime Kuma on a small virtual machine called watch, hosted at netcup so that it does not share a data centre with production.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Nobody was alerted during the night of 19 August because the Uptime Kuma notification token for Barn Night had been revoked.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "On the first working day of each month, the on-call person sends a test alert from watch and confirms in Barn Night that it arrived.",
+   "why": "A dead alert channel looks the same as a quiet night."
+  },
+  {
+   "kind": "fact",
+   "text": "The domain castbarn.example is registered at INWX and renews every year on 3 October; the fee is charged to the company card.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "DNS for castbarn.example is served by Hetzner DNS, and Priya and Tomasz are the only two with write access.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 20 April 2026 we added a DMARC record with policy quarantine for our domain.",
+   "why": "After the Outlook bounces we wanted reports about failing mail."
+  },
+  {
+   "kind": "fact",
+   "text": "The team vault is a self-hosted Vaultwarden on silo, reachable only through the office VPN.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "silo stands in the locked cupboard next to the office kitchen and must not be moved without telling Sven, who holds the key.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "silo is a Synology NAS with four 8 TB drives, bought in January 2026 for 1,140 euros.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The nightly copy to silo failed on 11 and 12 September because the office router got a new address and the VPN did not reconnect.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Once a quarter, Aylin restores last night's backup onto staging and compares the number of shows and episodes with production.",
+   "why": "A backup that has never been restored is only a hope."
+  },
+  {
+   "kind": "fact",
+   "text": "The restore drill on 6 October 2026 took 25 minutes from the decision to a working service on staging.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The staging system runs on a Hetzner CX22 virtual machine named shed, at staging.castbarn.example.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Real customer data is never copied to staging outside the quarterly restore drill, and after the drill it is deleted the same day.",
+   "why": "Our privacy notice promises that test systems do not hold customer data."
+  },
+  {
+   "kind": "fact",
+   "text": "loft is a tower PC with an RTX 4070 graphics card under the window desk in the office.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Transcripts stood still from 24 to 26 July because loft shut itself down from heat in the unventilated office over a hot weekend.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We bought a 60 euro fan and moved loft away from the radiator on 27 July 2026.",
+   "why": "It had overheated the weekend before."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 3 November the transcript queue grew to 90 episodes because a driver update on loft left Whisper running on the processor only.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If the office loses power, someone has to press the power button on loft by hand, because it does not start again on its own.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office UPS, an APC unit bought on 15 September 2026, powers silo and the router but not loft.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office internet line is a 250 Mbit/s fibre contract at 49 euros a month.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Office Wi-Fi guests get the network barn-guest, which has no route to silo or loft; the password is on the card at the front desk.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "New team laptops are 14-inch ThinkPads with 32 GB of RAM; Noor received the latest one on 1 October 2026.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Every work laptop must have full disk encryption switched on before it gets a VPN key.",
+   "why": "Laptops travel, and the VPN opens the way to the vault."
+  },
+  {
+   "kind": "fact",
+   "text": "The spare laptop is in Sven's desk drawer and was last updated on 2 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office is on the second floor, and parcels for hardware are taken in by the bicycle shop downstairs when nobody is in.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Purchases over 500 euros need a yes from Maren before ordering; smaller ones only need the receipt in the shared folder.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office rent went up from 1,450 to 1,520 euros a month on 1 July 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Cleaners come to the office on Friday afternoons, so the floor under the desks has to be free of loose cables.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team meets every Monday at 10:30 for half an hour, and Priya writes the notes in the shared folder.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 1 September 2026 there are no internal meetings on Thursdays.",
+   "why": "Everyone wanted one full day of uninterrupted work."
+  },
+  {
+   "kind": "fact",
+   "text": "The planning day for 2027 is set for 14 January, in the meeting room of the library two streets from the office.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After an outage longer than ten minutes, the on-call person writes a half-page review within three working days, and it is read at the next Monday meeting.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Priya joined on 2 February 2026 and looks after servers and deployment.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Jonas works four days a week and is never in on Fridays.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Aylin started on 4 May 2026 as the first person working only on customer support.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Sven does the bookkeeping two mornings a week and looks after the office keys.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Noor, a working student, joined on 1 October 2026 for 16 hours a week on the statistics pages.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A new colleague gets a mailbox, a vault account, a chat invitation and an SSH key on staging in the first week, and production access only after a month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Tomasz is away for parental leave from 1 March to 30 April 2027.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Support is answered on working days from 09:00 to 17:00 Berlin time, and the website has said so since 11 May 2026.",
+   "why": "Customers expected night replies that we cannot give with this team."
+  },
+  {
+   "kind": "constraint",
+   "text": "A new support mail must get a first human reply within one working day.",
+   "why": "We promise this in the terms for paying customers."
+  },
+  {
+   "kind": "procedure",
+   "text": "Support mail goes into the shared inbox, and whoever answers first assigns the case to themselves before writing.",
+   "why": "Two people once sent a customer contradicting answers."
+  },
+  {
+   "kind": "decision",
+   "text": "We moved support from a shared mailbox to Zammad on 9 November 2026, hosted on its own virtual machine.",
+   "why": "Open cases were getting lost between read and unread mail."
+  },
+  {
+   "kind": "fact",
+   "text": "In October 2026 support handled 74 cases, 31 of them about moving from another host.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Harbour School reported missing episodes on 22 September; a teacher had withdrawn them by mistake while tidying the list.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The contact at Harbour School is Mr. Adeyemi, who runs the media club and reads mail mostly after 15:00.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Harbour School's episodes may not carry any advertising.",
+   "why": "The school board made this a condition for using us."
+  },
+  {
+   "kind": "fact",
+   "text": "Radio Lindholm publishes about 40 episodes a week and is our largest customer by downloads.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Announce any planned maintenance to Radio Lindholm's technical desk at least five working days ahead.",
+   "why": "Their editors schedule publications around it."
+  },
+  {
+   "kind": "fact",
+   "text": "Petra Lund is the technical contact at Radio Lindholm and prefers mail over calls.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Radio Lindholm saw slow feed fetches on 16 June because a full-text log search was running on barn1 at the same time.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Nordlys Media has 58 shows with us, spread over three of their editorial teams.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Nordlys Media pays yearly in advance, and the 2026 invoice of 4,800 euros was settled on 29 January.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Send Nordlys Media their purchase order number on every invoice, or their accounting returns it unpaid.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Kestrel Ads is a partner that places sponsor spots for 19 of our shows, with Liam Byrne as our contact.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We take a 15 percent share of the sponsor money from Kestrel Ads placements, agreed with them on 23 June 2026.",
+   "why": "It covers reporting and support work for the sponsored shows."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The August report to Kestrel Ads went out with one show missing because that show had been renamed and the spreadsheet matched by title.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Match shows by their id, never by title, when putting together partner spreadsheets.",
+   "why": "A renamed show dropped out of a report in August."
+  },
+  {
+   "kind": "fact",
+   "text": "Fastpipe's account manager for us is Daniela Ruiz, and tickets to them go through their web portal.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When listeners report that audio will not play in one country, collect the city, provider and time and attach them to a Fastpipe ticket.",
+   "why": "Fastpipe cannot trace an edge fault without these."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 28 October listeners in Portugal got errors for two hours because of a faulty Fastpipe edge location, which Fastpipe confirmed in writing.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Fastpipe credited us 35 euros on the November invoice for the October edge fault in Portugal.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Audio traffic through the CDN was 11.2 TB in November 2026, up from 7.9 TB in June.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Hetzner charges for both production machines and staging together were 118 euros in November 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Postbird costs us 18 euros a month for up to 20,000 mails.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The budget for new hardware in 2027 is 6,000 euros, fixed at the meeting on 7 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will replace the drives in silo one per quarter starting in 2027 instead of all at once.",
+   "why": "Drives from one batch tend to fail close together."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "silo reported a degraded array on 17 November because the drive in bay 3 had failed; it was replaced under warranty.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We buy one spare 8 TB drive and keep it in the cupboard with silo.",
+   "why": "Waiting four days for the replacement in November left the array exposed."
+  },
+  {
+   "kind": "fact",
+   "text": "The Studio plan for larger customers has cost 49 euros a month since 1 April 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Schools and non-profit radio stations get 30 percent off the paid plans, decided on 25 August 2026.",
+   "why": "They bring us recommendations and ask for little support."
+  },
+  {
+   "kind": "procedure",
+   "text": "When a customer cancels, Aylin asks for the reason in one short mail and records the answer in the customer list.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Twelve customers cancelled between July and September 2026, five of them because they stopped making their podcast.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "On 1 December 2026 we had 1,430 shows, up from 1,050 on 1 July.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The plan for the first quarter of 2027 is better statistics pages before anything else, agreed on 7 December.",
+   "why": "Statistics were the most frequent wish in the autumn customer survey."
+  },
+  {
+   "kind": "fact",
+   "text": "The autumn customer survey ran from 5 to 19 October 2026 and got 87 answers.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will not build our own audio editor; customers who ask are pointed to Audacity.",
+   "why": "It is a product of its own and far from hosting."
+  },
+  {
+   "kind": "decision",
+   "text": "A mobile app for customers was postponed to 2028 at the meeting on 3 August 2026.",
+   "why": "The dashboard works in a phone browser and nobody is free to maintain an app."
+  },
+  {
+   "kind": "fact",
+   "text": "We will have a table at the podcast fair in Hamburg on 20 and 21 March 2027; the booth fee of 650 euros is paid.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "For planned maintenance, put a notice on the status page a week ahead and update it when the work is done.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The public status page runs on the watch machine, not on barn1.",
+   "why": "It has to stay up when production is down."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The office lost its connection for a whole morning on 8 April because builders in the street cut the fibre.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If the office line is down, use a phone hotspot and connect through the VPN as usual; production does not depend on the office.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The VPN allows at most 10 devices at once under our current router, so remove old phones and laptops from it.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our data processing agreement with Hetzner was signed again in its new version on 30 June 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before signing up a new service that will see customer data, send its data processing agreement to Dr. Okafor for a check.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Dr. Okafor visits the office twice a year, most recently on 10 November 2026.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A customer got another customer's invoice on 3 July because the addresses were pasted by hand into the wrong mail.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since August 2026 invoices are sent straight from the accounting program instead of being attached by hand.",
+   "why": "A hand-attached invoice went to the wrong customer in July."
+  },
+  {
+   "kind": "procedure",
+   "text": "Sven sends reminders for unpaid invoices 14 days after the due date and tells Maren about any still open after 45 days.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The company card has a monthly limit of 3,000 euros, and Maren and Sven each have one.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Liability and cyber insurance cost 890 euros for 2026 and renew on 1 January.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 21 May the company card expired and Postbird suspended sending for three hours until the new number was entered.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When a new company card arrives, update it the same week at Hetzner, Fastpipe, Postbird and INWX.",
+   "why": "An expired card once stopped our mail."
+  },
+  {
+   "kind": "fact",
+   "text": "A move for the gardening network Green Thumb, with 14 shows, is booked for the week of 11 January 2027.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The move of the show Trail Talk in September stalled for nine days because the old host would only set the redirect after a written request from the owner.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The museum in Bremen became a customer on 6 August 2026 with two audio guide series.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The Bremen museum needs invoices on paper by post, addressed to its administration office.",
+   "why": "Its cashier does not accept invoices by mail."
+  },
+  {
+   "kind": "fact",
+   "text": "A football club's fan podcast reached 90,000 downloads in the week of 8 June 2026, our highest for a single show that month.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Ask customers who expect a big guest to tell us the publishing date, and keep an eye on barn1 load in the first hour.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "barn1 ran out of open file handles on 30 September when a crawler opened thousands of slow connections.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 1 October 2026 we set nginx to allow at most 50 connections at a time from one address, with the known partner addresses exempt.",
+   "why": "A single crawler had exhausted barn1 the day before."
+  },
+  {
+   "kind": "fact",
+   "text": "The nginx access logs on barn1 are rotated daily and compressed, which brought their disk use down from 40 GB to 6 GB in March.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We freeze deployments from 23 December 2026 to 4 January 2027 except for fixes to outages.",
+   "why": "Half the team is away and nobody wants to debug over the holidays."
+  },
+  {
+   "kind": "fact",
+   "text": "The office is closed from 24 December 2026 to 1 January 2027.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team's end-of-year dinner was on 17 December at the Georgian restaurant around the corner and cost 412 euros.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The last person leaving the office closes the window behind loft and switches off the coffee machine at the wall.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office coffee machine is leased for 39 euros a month and serviced every six months, next in March 2027.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The first-aid kit and the fire extinguisher are beside the front door; the extinguisher was checked on 12 October 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We plan to move barn2 to Hetzner's Nuremberg site in spring 2027.",
+   "why": "A standby in the same data centre as barn1 does not help if the whole site fails."
+  },
+  {
+   "kind": "procedure",
+   "text": "Check once a week on Monday that barn2 has the same release as barn1.",
+   "why": "A standby with old code is no use when it is needed."
+  }
+ ]
+}

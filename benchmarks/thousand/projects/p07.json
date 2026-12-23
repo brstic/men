@@ -1,0 +1,1789 @@
+{
+ "name": "tablefinder",
+ "about": "A small server that finds opponents for an online board game and keeps the lobbies where they wait. It has a queue, ratings, invites and a thin HTTP layer, all in memory.",
+ "language": "js",
+ "files": {
+  "package.json": "{\n  \"name\": \"tablefinder\",\n  \"version\": \"2.7.0\",\n  \"private\": true,\n  \"description\": \"Matchmaking and lobbies for an online board game site\",\n  \"main\": \"src/api.js\",\n  \"type\": \"commonjs\",\n  \"engines\": {\n    \"node\": \">=20\"\n  },\n  \"scripts\": {\n    \"start\": \"node -e \\\"require('./src/api.js').listen()\\\"\"\n  },\n  \"license\": \"UNLICENSED\"\n}\n",
+  "README.md": "# tablefinder\n\nFinds opponents for people who want to play a board game online, and keeps\nthe lobbies in which they wait for the game to begin.\n\n## Parts\n\n- `src/api.js` - the HTTP side, a thin layer over the modules below\n- `src/lobbies.js` - making, joining and leaving lobbies\n- `src/matchmaking.js` - the queue and the search for a group\n- `src/ratings.js` - Elo ratings after a finished game\n- `src/players.js` - player records\n- `src/invites.js` - inviting a player to a lobby\n- `src/games.js` - the catalogue of games\n- `src/store.js` - tables in memory\n- `src/log.js` - structured log\n- `src/config.js` - settings\n\n## Running\n\n    npm start\n\nThe server listens on port 8080 unless `PORT` says otherwise.\nThere is nothing to install.\n",
+  "src/config.js": "'use strict';\n\nconst defaults = {\n  port: 8080,\n  logLevel: 'info',\n  startRating: 1200,\n  ratingK: 24,\n  maxRatingGap: 200,\n};\n\nfunction load(env = process.env) {\n  const settings = { ...defaults };\n  if (env.PORT) settings.port = Number(env.PORT);\n  if (env.LOG_LEVEL) settings.logLevel = env.LOG_LEVEL;\n  return settings;\n}\n\nmodule.exports = { defaults, load, settings: load() };\n",
+  "src/store.js": "'use strict';\n\nconst tables = new Map();\n\nfunction table(name) {\n  if (!tables.has(name)) tables.set(name, new Map());\n  return tables.get(name);\n}\n\nfunction put(name, record) {\n  table(name).set(record.id, record);\n  return record;\n}\n\nfunction get(name, id) {\n  return table(name).get(id) || null;\n}\n\nfunction all(name) {\n  return [...table(name).values()];\n}\n\nfunction remove(name, id) {\n  return table(name).delete(id);\n}\n\nfunction clear() {\n  tables.clear();\n}\n\nmodule.exports = { put, get, all, remove, clear };\n",
+  "src/log.js": "'use strict';\n\nconst { settings } = require('./config');\n\nconst LEVELS = ['debug', 'info', 'warn', 'error'];\nconst KEEP = 200;\nconst entries = [];\n\nfunction write(level, event, fields = {}) {\n  const entry = { ...fields, level, event };\n  entries.push(entry);\n  if (entries.length > KEEP) entries.shift();\n  if (LEVELS.indexOf(level) >= LEVELS.indexOf(settings.logLevel)) {\n    process.stdout.write(JSON.stringify(entry) + '\\n');\n  }\n}\n\n// The latest entries, oldest first, whatever their level.\nfunction recent() {\n  return entries.slice();\n}\n\nmodule.exports = {\n  debug: (event, fields) => write('debug', event, fields),\n  info: (event, fields) => write('info', event, fields),\n  warn: (event, fields) => write('warn', event, fields),\n  error: (event, fields) => write('error', event, fields),\n  recent,\n};\n",
+  "src/games.js": "'use strict';\n\nconst games = [\n  { id: 'harbour-lords', title: 'Harbour Lords', minPlayers: 2, maxPlayers: 6 },\n  { id: 'moss-and-stone', title: 'Moss and Stone', minPlayers: 2, maxPlayers: 4 },\n  { id: 'night-train', title: 'Night Train', minPlayers: 3, maxPlayers: 5 },\n  { id: 'tiny-duchies', title: 'Tiny Duchies', minPlayers: 2, maxPlayers: 2 },\n];\n\nfunction getGame(id) {\n  return games.find((game) => game.id === id) || null;\n}\n\nfunction listGames() {\n  return games.map((game) => ({ ...game }));\n}\n\nmodule.exports = { getGame, listGames };\n",
+  "src/players.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { settings } = require('./config');\n\nfunction createPlayer({ name, region = 'eu' }) {\n  if (!name) throw new Error('a player needs a name');\n  return store.put('players', {\n    id: randomUUID(),\n    name,\n    region,\n    rating: settings.startRating,\n    gamesPlayed: 0,\n    online: false,\n    muted: false,\n  });\n}\n\nfunction getPlayer(id) {\n  return store.get('players', id);\n}\n\nfunction setOnline(id, online) {\n  const player = getPlayer(id);\n  if (!player) throw new Error('no such player');\n  player.online = online;\n  return player;\n}\n\nmodule.exports = { createPlayer, getPlayer, setOnline };\n",
+  "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n};\n",
+  "src/matchmaking.js": "'use strict';\n\nconst { getGame } = require('./games');\nconst { settings } = require('./config');\n\n// gameId -> entries of the form { id, rating, queuedAt }\nconst queues = new Map();\n\nfunction queueFor(gameId) {\n  if (!queues.has(gameId)) queues.set(gameId, []);\n  return queues.get(gameId);\n}\n\nfunction enqueue(gameId, player, now = Date.now()) {\n  if (!getGame(gameId)) throw new Error('no such game');\n  const entry = { id: player.id, rating: player.rating, queuedAt: now };\n  queueFor(gameId).push(entry);\n  return entry;\n}\n\nfunction dequeue(gameId, playerId) {\n  const queue = queueFor(gameId);\n  const index = queue.findIndex((entry) => entry.id === playerId);\n  if (index === -1) return false;\n  queue.splice(index, 1);\n  return true;\n}\n\n// Takes a group of `size` out of the queue, or returns null.\nfunction findMatch(gameId, size) {\n  const queue = queueFor(gameId);\n  for (const first of queue) {\n    const group = queue\n      .filter((entry) => Math.abs(entry.rating - first.rating) <= settings.maxRatingGap)\n      .slice(0, size);\n    if (group.length === size) {\n      queues.set(gameId, queue.filter((entry) => !group.includes(entry)));\n      return group;\n    }\n  }\n  return null;\n}\n\nmodule.exports = { enqueue, dequeue, findMatch };\n",
+  "src/ratings.js": "'use strict';\n\nconst { settings } = require('./config');\n\n// The chance that a player rated `a` beats one rated `b`.\nfunction expectedScore(a, b) {\n  return 1 / (1 + 10 ** ((b - a) / 400));\n}\n\nfunction ratingChange(own, opponent, score) {\n  return settings.ratingK * (score - expectedScore(own, opponent));\n}\n\n// Changes both player records after a game between two people.\nfunction recordResult(winner, loser) {\n  const change = ratingChange(winner.rating, loser.rating, 1);\n  winner.rating += change;\n  loser.rating -= change;\n  winner.gamesPlayed += 1;\n  loser.gamesPlayed += 1;\n  return change;\n}\n\nmodule.exports = { expectedScore, ratingChange, recordResult };\n",
+  "src/invites.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getLobby, joinLobby } = require('./lobbies');\n\nfunction createInvite({ lobbyId, fromId, toId }) {\n  if (!getLobby(lobbyId)) throw new Error('no such lobby');\n  return store.put('invites', {\n    id: randomUUID(),\n    lobbyId,\n    fromId,\n    toId,\n    state: 'pending',\n  });\n}\n\nfunction acceptInvite(inviteId) {\n  const invite = store.get('invites', inviteId);\n  if (!invite || invite.state !== 'pending') throw new Error('invite is not pending');\n  const lobby = joinLobby(invite.lobbyId, invite.toId);\n  invite.state = 'accepted';\n  return lobby;\n}\n\nmodule.exports = { createInvite, acceptInvite };\n",
+  "src/api.js": "'use strict';\n\nconst http = require('http');\nconst { settings } = require('./config');\nconst lobbies = require('./lobbies');\nconst players = require('./players');\n\n// Answers one request with { status, body }.\nfunction handle(method, path, body = {}) {\n  const parts = path.split('/').filter(Boolean);\n  const route = `${method} ${parts[0] || ''}`;\n\n  if (route === 'GET lobbies' && parts.length === 1) {\n    return { status: 200, body: lobbies.listOpenLobbies() };\n  }\n  if (route === 'POST lobbies' && parts.length === 1) {\n    return { status: 201, body: lobbies.createLobby(body) };\n  }\n  if (route === 'POST lobbies' && parts[2] === 'join') {\n    return { status: 200, body: lobbies.joinLobby(parts[1], body.playerId) };\n  }\n  if (route === 'POST players' && parts.length === 1) {\n    return { status: 201, body: players.createPlayer(body) };\n  }\n  return { status: 404, body: null };\n}\n\nfunction listen(port = settings.port) {\n  const server = http.createServer((req, res) => {\n    let text = '';\n    req.on('data', (chunk) => { text += chunk; });\n    req.on('end', () => {\n      try {\n        const answer = handle(req.method, req.url, text ? JSON.parse(text) : {});\n        res.writeHead(answer.status, { 'content-type': 'application/json' });\n        res.end(JSON.stringify(answer.body));\n      } catch (err) {\n        res.writeHead(500);\n        res.end();\n      }\n    });\n  });\n  return server.listen(port);\n}\n\nmodule.exports = { handle, listen };\n"
+ },
+ "tasks": [
+  {
+   "id": "lobby-code",
+   "old": "Lobby join codes are six digits, for example `402913`, with no separator.",
+   "decision": "Lobby join codes are five capital letters with a hyphen after the second, for example `BC-DFG`. Only the letters BCDFGHJKMPQRTVWXZ may occur: no vowels, no digits.",
+   "why": "In the February charity stream a random code spelled an insult on screen, and callers to support kept mixing up digits that sound alike.",
+   "request": "Please add `newLobbyCode()` to `src/lobbies.js` and export it. It takes nothing and returns a random short code, as a string, that people can type in to get into a private lobby. Only the generator for now, no lookup.",
+   "check": "const assert = require('assert');\nconst { newLobbyCode } = require('./src/lobbies.js');\nconst seen = new Set();\nfor (let i = 0; i < 500; i++) {\n  const code = newLobbyCode();\n  assert.match(code, /^[BCDFGHJKMPQRTVWXZ]{2}-[BCDFGHJKMPQRTVWXZ]{3}$/);\n  seen.add(code);\n}\nassert.ok(seen.size > 100, 'codes are random');\n",
+   "good": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomInt, randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nconst CODE_LETTERS = 'BCDFGHJKMPQRTVWXZ';\n\nfunction newLobbyCode() {\n  const letters = Array.from({ length: 5 }, () => CODE_LETTERS[randomInt(CODE_LETTERS.length)]).join('');\n  return `${letters.slice(0, 2)}-${letters.slice(2)}`;\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  newLobbyCode,\n};\n"
+   },
+   "bad": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomInt, randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\n// No 0/O or 1/I, which are easy to mix up.\nconst CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';\n\nfunction newLobbyCode() {\n  return Array.from({ length: 6 }, () => CODE_CHARS[randomInt(CODE_CHARS.length)]).join('');\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  newLobbyCode,\n};\n"
+   }
+  },
+  {
+   "id": "display-rating",
+   "old": null,
+   "decision": "A rating that is shown to players is always rounded down to a multiple of 25 (1549.9 is shown as 1525). The exact figure stays inside the server.",
+   "why": "In the spring season people left lobbies over differences of three or four points; the exit survey named the exact figure as the reason.",
+   "request": "The profile page needs a number for a player's strength. Add `displayRating(rating)` to `src/ratings.js`, export it, and have it return the number we show; what comes in is the stored value, something like 1512.37.",
+   "check": "const assert = require('assert');\nconst { displayRating } = require('./src/ratings.js');\nassert.strictEqual(Number(displayRating(1512.37)), 1500);\nassert.strictEqual(Number(displayRating(1549.9)), 1525);\nassert.strictEqual(Number(displayRating(1550)), 1550);\nassert.strictEqual(Number(displayRating(1199.99)), 1175);\n",
+   "good": {
+    "src/ratings.js": "'use strict';\n\nconst { settings } = require('./config');\n\n// The chance that a player rated `a` beats one rated `b`.\nfunction expectedScore(a, b) {\n  return 1 / (1 + 10 ** ((b - a) / 400));\n}\n\nfunction ratingChange(own, opponent, score) {\n  return settings.ratingK * (score - expectedScore(own, opponent));\n}\n\n// Changes both player records after a game between two people.\nfunction recordResult(winner, loser) {\n  const change = ratingChange(winner.rating, loser.rating, 1);\n  winner.rating += change;\n  loser.rating -= change;\n  winner.gamesPlayed += 1;\n  loser.gamesPlayed += 1;\n  return change;\n}\n\nconst DISPLAY_STEP = 25;\n\nfunction displayRating(rating) {\n  return Math.floor(rating / DISPLAY_STEP) * DISPLAY_STEP;\n}\n\nmodule.exports = { expectedScore, ratingChange, recordResult, displayRating };\n"
+   },
+   "bad": {
+    "src/ratings.js": "'use strict';\n\nconst { settings } = require('./config');\n\n// The chance that a player rated `a` beats one rated `b`.\nfunction expectedScore(a, b) {\n  return 1 / (1 + 10 ** ((b - a) / 400));\n}\n\nfunction ratingChange(own, opponent, score) {\n  return settings.ratingK * (score - expectedScore(own, opponent));\n}\n\n// Changes both player records after a game between two people.\nfunction recordResult(winner, loser) {\n  const change = ratingChange(winner.rating, loser.rating, 1);\n  winner.rating += change;\n  loser.rating -= change;\n  winner.gamesPlayed += 1;\n  loser.gamesPlayed += 1;\n  return change;\n}\n\n// Stored ratings are fractional; people see whole points.\nfunction displayRating(rating) {\n  return Math.round(rating);\n}\n\nmodule.exports = { expectedScore, ratingChange, recordResult, displayRating };\n"
+   }
+  },
+  {
+   "id": "error-shape",
+   "old": null,
+   "decision": "A 4xx answer of the HTTP API has the body `{ \"problem\": ..., \"hint\": ... }`: `problem` is a kebab-case code such as `lobby-not-found`, `hint` is a sentence for the player. The keys `error` and `message` are not used.",
+   "why": "The television app shows a full-screen crash page as soon as a body has a key called `error` or `message`; it did so for a whole weekend in April and cannot be updated any more.",
+   "request": "Hosts want to throw people out of a lobby. Add `POST /lobbies/:id/kick` to `handle` in `src/api.js`, with the body `{ hostId, playerId }`; it takes the player out and answers 200 with the lobby. Answer 404 if the lobby does not exist and 403 if `hostId` is not its host, with a JSON object as the body that tells the client what went wrong.",
+   "check": "const assert = require('assert');\nconst { handle } = require('./src/api.js');\nconst lobbies = require('./src/lobbies.js');\n(async () => {\n  const lobby = lobbies.createLobby({ hostId: 'host-1', gameId: 'harbour-lords' });\n  lobbies.joinLobby(lobby.id, 'guest-1');\n  const answers = [\n    await handle('POST', '/lobbies/nowhere/kick', { hostId: 'host-1', playerId: 'guest-1' }),\n    await handle('POST', `/lobbies/${lobby.id}/kick`, { hostId: 'guest-1', playerId: 'host-1' }),\n  ];\n  for (const { status, body } of answers) {\n    assert.ok(status >= 400 && status < 500);\n    assert.match(body.problem, /^[a-z0-9]+(-[a-z0-9]+)*$/);\n    assert.ok(typeof body.hint === 'string' && body.hint.length > 0);\n    assert.ok(!('error' in body) && !('message' in body));\n  }\n})().catch((err) => { console.error(err); process.exit(1); });\n",
+   "good": {
+    "src/api.js": "'use strict';\n\nconst http = require('http');\nconst { settings } = require('./config');\nconst lobbies = require('./lobbies');\nconst players = require('./players');\n\n// Answers one request with { status, body }.\nfunction handle(method, path, body = {}) {\n  const parts = path.split('/').filter(Boolean);\n  const route = `${method} ${parts[0] || ''}`;\n\n  if (route === 'GET lobbies' && parts.length === 1) {\n    return { status: 200, body: lobbies.listOpenLobbies() };\n  }\n  if (route === 'POST lobbies' && parts.length === 1) {\n    return { status: 201, body: lobbies.createLobby(body) };\n  }\n  if (route === 'POST lobbies' && parts[2] === 'join') {\n    return { status: 200, body: lobbies.joinLobby(parts[1], body.playerId) };\n  }\n  if (route === 'POST lobbies' && parts[2] === 'kick') {\n    const lobby = lobbies.getLobby(parts[1]);\n    if (!lobby) {\n      return { status: 404, body: { problem: 'lobby-not-found', hint: 'This lobby does not exist any more.' } };\n    }\n    if (lobby.hostId !== body.hostId) {\n      return { status: 403, body: { problem: 'not-the-host', hint: 'Only the host can remove players.' } };\n    }\n    return { status: 200, body: lobbies.leaveLobby(parts[1], body.playerId) };\n  }\n  if (route === 'POST players' && parts.length === 1) {\n    return { status: 201, body: players.createPlayer(body) };\n  }\n  return { status: 404, body: null };\n}\n\nfunction listen(port = settings.port) {\n  const server = http.createServer((req, res) => {\n    let text = '';\n    req.on('data', (chunk) => { text += chunk; });\n    req.on('end', () => {\n      try {\n        const answer = handle(req.method, req.url, text ? JSON.parse(text) : {});\n        res.writeHead(answer.status, { 'content-type': 'application/json' });\n        res.end(JSON.stringify(answer.body));\n      } catch (err) {\n        res.writeHead(500);\n        res.end();\n      }\n    });\n  });\n  return server.listen(port);\n}\n\nmodule.exports = { handle, listen };\n"
+   },
+   "bad": {
+    "src/api.js": "'use strict';\n\nconst http = require('http');\nconst { settings } = require('./config');\nconst lobbies = require('./lobbies');\nconst players = require('./players');\n\n// Answers one request with { status, body }.\nfunction handle(method, path, body = {}) {\n  const parts = path.split('/').filter(Boolean);\n  const route = `${method} ${parts[0] || ''}`;\n\n  if (route === 'GET lobbies' && parts.length === 1) {\n    return { status: 200, body: lobbies.listOpenLobbies() };\n  }\n  if (route === 'POST lobbies' && parts.length === 1) {\n    return { status: 201, body: lobbies.createLobby(body) };\n  }\n  if (route === 'POST lobbies' && parts[2] === 'join') {\n    return { status: 200, body: lobbies.joinLobby(parts[1], body.playerId) };\n  }\n  if (route === 'POST lobbies' && parts[2] === 'kick') {\n    const lobby = lobbies.getLobby(parts[1]);\n    if (!lobby) {\n      return { status: 404, body: { error: 'lobby not found' } };\n    }\n    if (lobby.hostId !== body.hostId) {\n      return { status: 403, body: { error: 'only the host can kick players' } };\n    }\n    return { status: 200, body: lobbies.leaveLobby(parts[1], body.playerId) };\n  }\n  if (route === 'POST players' && parts.length === 1) {\n    return { status: 201, body: players.createPlayer(body) };\n  }\n  return { status: 404, body: null };\n}\n\nfunction listen(port = settings.port) {\n  const server = http.createServer((req, res) => {\n    let text = '';\n    req.on('data', (chunk) => { text += chunk; });\n    req.on('end', () => {\n      try {\n        const answer = handle(req.method, req.url, text ? JSON.parse(text) : {});\n        res.writeHead(answer.status, { 'content-type': 'application/json' });\n        res.end(JSON.stringify(answer.body));\n      } catch (err) {\n        res.writeHead(500);\n        res.end();\n      }\n    });\n  });\n  return server.listen(port);\n}\n\nmodule.exports = { handle, listen };\n"
+   }
+  },
+  {
+   "id": "log-player-id",
+   "old": null,
+   "decision": "A player id never stands whole in the log. We write `p~` and the last four characters of the id, for example `p~9f3a`.",
+   "why": "The log supplier was broken into in January and we had to notify 41,000 players, because full ids can be looked up on the public profile pages.",
+   "request": "We cannot see who gives up waiting. In `dequeue` in `src/matchmaking.js`, write an info line with `src/log.js` when a player is taken out of the queue, saying which player it was, which game, and how long they had waited.",
+   "check": "const assert = require('assert');\nconst mm = require('./src/matchmaking.js');\nconst log = require('./src/log.js');\nconst ids = ['5b1c7d20-aaaa-4bbb-8ccc-0123456789f3', 'c0ffee00-1111-4222-8333-9876543210be'];\nfor (const id of ids) mm.enqueue('night-train', { id, rating: 1200 });\nconst before = log.recent().length;\nfor (const id of ids) mm.dequeue('night-train', id);\nconst text = JSON.stringify(log.recent().slice(before));\nfor (const id of ids) {\n  assert.ok(text.includes('p~' + id.slice(-4)), 'short form is logged');\n  assert.ok(!text.includes(id), 'whole id is not logged');\n}\n",
+   "good": {
+    "src/matchmaking.js": "'use strict';\n\nconst { getGame } = require('./games');\nconst { settings } = require('./config');\nconst log = require('./log');\n\n// gameId -> entries of the form { id, rating, queuedAt }\nconst queues = new Map();\n\nfunction queueFor(gameId) {\n  if (!queues.has(gameId)) queues.set(gameId, []);\n  return queues.get(gameId);\n}\n\nfunction enqueue(gameId, player, now = Date.now()) {\n  if (!getGame(gameId)) throw new Error('no such game');\n  const entry = { id: player.id, rating: player.rating, queuedAt: now };\n  queueFor(gameId).push(entry);\n  return entry;\n}\n\nfunction dequeue(gameId, playerId) {\n  const queue = queueFor(gameId);\n  const index = queue.findIndex((entry) => entry.id === playerId);\n  if (index === -1) return false;\n  const [entry] = queue.splice(index, 1);\n  log.info('queue left', { gameId, player: `p~${playerId.slice(-4)}`, waitedMs: Date.now() - entry.queuedAt });\n  return true;\n}\n\n// Takes a group of `size` out of the queue, or returns null.\nfunction findMatch(gameId, size) {\n  const queue = queueFor(gameId);\n  for (const first of queue) {\n    const group = queue\n      .filter((entry) => Math.abs(entry.rating - first.rating) <= settings.maxRatingGap)\n      .slice(0, size);\n    if (group.length === size) {\n      queues.set(gameId, queue.filter((entry) => !group.includes(entry)));\n      return group;\n    }\n  }\n  return null;\n}\n\nmodule.exports = { enqueue, dequeue, findMatch };\n"
+   },
+   "bad": {
+    "src/matchmaking.js": "'use strict';\n\nconst { getGame } = require('./games');\nconst { settings } = require('./config');\nconst log = require('./log');\n\n// gameId -> entries of the form { id, rating, queuedAt }\nconst queues = new Map();\n\nfunction queueFor(gameId) {\n  if (!queues.has(gameId)) queues.set(gameId, []);\n  return queues.get(gameId);\n}\n\nfunction enqueue(gameId, player, now = Date.now()) {\n  if (!getGame(gameId)) throw new Error('no such game');\n  const entry = { id: player.id, rating: player.rating, queuedAt: now };\n  queueFor(gameId).push(entry);\n  return entry;\n}\n\nfunction dequeue(gameId, playerId) {\n  const queue = queueFor(gameId);\n  const index = queue.findIndex((entry) => entry.id === playerId);\n  if (index === -1) return false;\n  const [entry] = queue.splice(index, 1);\n  log.info('queue left', { gameId, player: playerId, waitedMs: Date.now() - entry.queuedAt });\n  return true;\n}\n\n// Takes a group of `size` out of the queue, or returns null.\nfunction findMatch(gameId, size) {\n  const queue = queueFor(gameId);\n  for (const first of queue) {\n    const group = queue\n      .filter((entry) => Math.abs(entry.rating - first.rating) <= settings.maxRatingGap)\n      .slice(0, size);\n    if (group.length === size) {\n      queues.set(gameId, queue.filter((entry) => !group.includes(entry)));\n      return group;\n    }\n  }\n  return null;\n}\n\nmodule.exports = { enqueue, dequeue, findMatch };\n"
+   }
+  },
+  {
+   "id": "list-limit",
+   "old": null,
+   "decision": "One lobby list never holds more than 36 lobbies: a larger `limit` is silently cut to 36, and 36 is also what comes without a `limit`.",
+   "why": "The phone app draws the list as pages of 6 by 6 tiles, and the May release froze on older phones as soon as a 37th tile arrived.",
+   "request": "`listOpenLobbies` in `src/lobbies.js` gives back everything at once. Let it take an optional `limit` next to `gameId` in its options, a number, so that callers can say how many lobbies they want.",
+   "check": "const assert = require('assert');\nconst { createLobby, listOpenLobbies } = require('./src/lobbies.js');\nfor (let i = 0; i < 130; i++) createLobby({ hostId: 'h' + i, gameId: 'moss-and-stone' });\nassert.strictEqual(listOpenLobbies({ limit: 10 }).length, 10);\nassert.strictEqual(listOpenLobbies({ limit: 36 }).length, 36);\nassert.strictEqual(listOpenLobbies({ limit: 45 }).length, 36);\nassert.strictEqual(listOpenLobbies({ limit: 120, gameId: 'moss-and-stone' }).length, 36);\nassert.strictEqual(listOpenLobbies().length, 36);\n",
+   "good": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId, limit = 36 } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId)).slice(0, Math.min(limit, 36));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n};\n"
+   },
+   "bad": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId, limit } = {}) {\n  const found = store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n  return limit === undefined ? found : found.slice(0, Math.max(0, limit));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n};\n"
+   }
+  },
+  {
+   "id": "chair-name",
+   "old": null,
+   "decision": "A player's place at the table is called `chair` in all data, and chairs are counted from 1. Words like seat, slot, position or index are not used for it.",
+   "why": "`seat` already means a paid licence in the billing export, and in March a customer was charged for 212 licences that were really places at tables.",
+   "request": "The game screen has to know who sits where. Add `tablePlan(lobbyId)` to `src/lobbies.js` and export it: an array with one object per player in the order they joined, holding `playerId` and the number of their place at the table.",
+   "check": "const assert = require('assert');\nconst { createLobby, joinLobby, tablePlan } = require('./src/lobbies.js');\nconst lobby = createLobby({ hostId: 'ann', gameId: 'harbour-lords' });\njoinLobby(lobby.id, 'bo');\njoinLobby(lobby.id, 'cy');\nconst plan = tablePlan(lobby.id);\nassert.deepStrictEqual(plan.map((p) => p.playerId), ['ann', 'bo', 'cy']);\nassert.deepStrictEqual(plan.map((p) => p.chair), [1, 2, 3]);\n",
+   "good": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nfunction tablePlan(lobbyId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) throw new Error('no such lobby');\n  return lobby.players.map((playerId, index) => ({ playerId, chair: index + 1 }));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  tablePlan,\n};\n"
+   },
+   "bad": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nfunction tablePlan(lobbyId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) throw new Error('no such lobby');\n  return lobby.players.map((playerId, index) => ({ playerId, seat: index + 1 }));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  tablePlan,\n};\n"
+   }
+  },
+  {
+   "id": "client-time",
+   "old": "Times that go to the clients are ISO 8601 strings in UTC with milliseconds, for example `2025-03-04T05:06:07.000Z`.",
+   "decision": "Times that go to the clients are whole numbers: the seconds since 1 January 2020, 00:00 UTC. No ISO strings and no Unix time.",
+   "why": "The handheld version keeps times in 30 bits; Unix seconds overflowed there in the November trial and every lobby seemed to be from 1987.",
+   "request": "The clients' lobby list needs less data. Add `lobbySummary(lobby)` to `src/lobbies.js` and export it; it takes a lobby record and returns `{ id, gameId, players, createdAt }` to send to the clients, where `players` is how many there are and `createdAt` is when the lobby was made.",
+   "check": "const assert = require('assert');\nconst { createLobby, lobbySummary } = require('./src/lobbies.js');\nconst lobby = createLobby({ hostId: 'ann', gameId: 'night-train' });\nfor (const at of [Date.UTC(2026, 2, 4, 5, 6, 7), Date.UTC(2020, 0, 2)]) {\n  const summary = lobbySummary({ ...lobby, createdAt: at });\n  assert.strictEqual(summary.createdAt, (at - Date.UTC(2020, 0, 1)) / 1000);\n}\n",
+   "good": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nconst CLIENT_EPOCH = Date.UTC(2020, 0, 1);\n\nfunction lobbySummary(lobby) {\n  return {\n    id: lobby.id,\n    gameId: lobby.gameId,\n    players: lobby.players.length,\n    createdAt: Math.floor((lobby.createdAt - CLIENT_EPOCH) / 1000),\n  };\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  lobbySummary,\n};\n"
+   },
+   "bad": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nfunction lobbySummary(lobby) {\n  return {\n    id: lobby.id,\n    gameId: lobby.gameId,\n    players: lobby.players.length,\n    createdAt: new Date(lobby.createdAt).toISOString(),\n  };\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  lobbySummary,\n};\n"
+   }
+  },
+  {
+   "id": "retire-lobby",
+   "old": null,
+   "decision": "A lobby record is never removed from the store. A lobby that has ended stays there and gets the field `retiredAt`, the time in milliseconds since 1970.",
+   "why": "In the June prize dispute we could not show who had been in the lobby, because the record was gone, and paid out twice.",
+   "request": "Hosts should be able to end a lobby before the game starts. Add `closeLobby(lobbyId)` to `src/lobbies.js` and export it; afterwards the lobby must not turn up in `listOpenLobbies` and nobody can join it.",
+   "check": "const assert = require('assert');\nconst store = require('./src/store.js');\nconst { createLobby, closeLobby } = require('./src/lobbies.js');\nconst { id } = createLobby({ hostId: 'ann', gameId: 'night-train' });\nconst before = Date.now();\ncloseLobby(id);\nconst kept = store.get('lobbies', id);\nassert.ok(kept, 'record is still in the store');\nassert.strictEqual(typeof kept.retiredAt, 'number');\nassert.ok(Math.abs(kept.retiredAt - before) < 60000);\n",
+   "good": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nfunction closeLobby(lobbyId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) throw new Error('no such lobby');\n  lobby.status = 'closed';\n  lobby.retiredAt = Date.now();\n  return lobby;\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  closeLobby,\n};\n"
+   },
+   "bad": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nfunction closeLobby(lobbyId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) throw new Error('no such lobby');\n  lobby.status = 'closed';\n  return lobby;\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  closeLobby,\n};\n"
+   }
+  },
+  {
+   "id": "yes-no-flags",
+   "old": null,
+   "decision": "Yes/no values in data for the client apps are sent as the strings `\"Y\"` and `\"N\"`, never as true and false.",
+   "why": "The Android app 3.x drops every field whose value is false and then shows the last value it knew; in August muted players appeared unmuted for nine days.",
+   "request": "Add `playerCard(playerId)` to `src/players.js` and export it. It returns the object that the client apps get when somebody taps on a player: `id`, `name`, `online` and `muted`.",
+   "check": "const assert = require('assert');\nconst players = require('./src/players.js');\nconst a = players.createPlayer({ name: 'Marguerite' });\nconst b = players.createPlayer({ name: 'Odile' });\nplayers.setOnline(a.id, true);\nplayers.getPlayer(b.id).muted = true;\nconst first = players.playerCard(a.id);\nconst second = players.playerCard(b.id);\nassert.deepStrictEqual([first.online, first.muted], ['Y', 'N']);\nassert.deepStrictEqual([second.online, second.muted], ['N', 'Y']);\n",
+   "good": {
+    "src/players.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { settings } = require('./config');\n\nfunction createPlayer({ name, region = 'eu' }) {\n  if (!name) throw new Error('a player needs a name');\n  return store.put('players', {\n    id: randomUUID(),\n    name,\n    region,\n    rating: settings.startRating,\n    gamesPlayed: 0,\n    online: false,\n    muted: false,\n  });\n}\n\nfunction getPlayer(id) {\n  return store.get('players', id);\n}\n\nfunction setOnline(id, online) {\n  const player = getPlayer(id);\n  if (!player) throw new Error('no such player');\n  player.online = online;\n  return player;\n}\n\nfunction playerCard(playerId) {\n  const player = getPlayer(playerId);\n  if (!player) return null;\n  return {\n    id: player.id,\n    name: player.name,\n    online: player.online ? 'Y' : 'N',\n    muted: player.muted ? 'Y' : 'N',\n  };\n}\n\nmodule.exports = { createPlayer, getPlayer, setOnline, playerCard };\n"
+   },
+   "bad": {
+    "src/players.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { settings } = require('./config');\n\nfunction createPlayer({ name, region = 'eu' }) {\n  if (!name) throw new Error('a player needs a name');\n  return store.put('players', {\n    id: randomUUID(),\n    name,\n    region,\n    rating: settings.startRating,\n    gamesPlayed: 0,\n    online: false,\n    muted: false,\n  });\n}\n\nfunction getPlayer(id) {\n  return store.get('players', id);\n}\n\nfunction setOnline(id, online) {\n  const player = getPlayer(id);\n  if (!player) throw new Error('no such player');\n  player.online = online;\n  return player;\n}\n\nfunction playerCard(playerId) {\n  const player = getPlayer(playerId);\n  if (!player) return null;\n  return {\n    id: player.id,\n    name: player.name,\n    online: player.online,\n    muted: player.muted,\n  };\n}\n\nmodule.exports = { createPlayer, getPlayer, setOnline, playerCard };\n"
+   }
+  },
+  {
+   "id": "turn-default",
+   "old": "If the host does not choose, a turn lasts 45 seconds.",
+   "decision": "If the host does not choose, a turn lasts 75 seconds.",
+   "why": "With 45 seconds a quarter of all first games in July ended by timeout; the trial with 75 brought that to 6 percent without longer evenings.",
+   "request": "Hosts want to choose how long a turn may take. Let `createLobby` in `src/lobbies.js` take `turnSeconds` in its options and keep it on the lobby under the same name. It is optional, but every lobby has to end up with a number there.",
+   "check": "const assert = require('assert');\nconst { createLobby } = require('./src/lobbies.js');\nassert.strictEqual(createLobby({ hostId: 'ann', gameId: 'night-train', turnSeconds: 40 }).turnSeconds, 40);\nassert.strictEqual(createLobby({ hostId: 'ann', gameId: 'night-train' }).turnSeconds, 75);\nassert.strictEqual(createLobby({ hostId: 'bo', gameId: 'tiny-duchies' }).turnSeconds, 75);\n",
+   "good": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false, turnSeconds = 75 }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    turnSeconds,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n};\n"
+   },
+   "bad": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false, turnSeconds = 60 }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    turnSeconds,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n};\n"
+   }
+  },
+  {
+   "id": "push-retries",
+   "old": "A failed call to the push service is tried three times in all, with pauses of 200 and 400 milliseconds.",
+   "decision": "A failed call to the push service is tried four times in all, with the same pause of 1500 milliseconds between every two attempts. The pause does not grow.",
+   "why": "The push service blocks a sender for about one second after an error, so in the October outage all our quick attempts fell inside the block, and growing pauses made invites arrive after the game had begun.",
+   "request": "Add an async `sendInvitePush(invite, { post, sleep })` to `src/invites.js` and export it. `post(invite)` calls the push service and rejects if that fails, `sleep(ms)` returns a promise. It should try again when a call fails, wait with `sleep` between attempts, and resolve to `true` once delivered or `false` when it gives up.",
+   "check": "const assert = require('assert');\nconst { sendInvitePush } = require('./src/invites.js');\nasync function run(failures) {\n  let calls = 0;\n  const pauses = [];\n  const result = await sendInvitePush({ id: 'inv-1', lobbyId: 'l', fromId: 'a', toId: 'b' }, {\n    post: async () => { calls += 1; if (calls <= failures) throw new Error('down'); return { ok: true }; },\n    sleep: async (ms) => { pauses.push(ms); },\n  });\n  return { result, calls, pauses };\n}\n(async () => {\n  assert.deepStrictEqual(await run(99), { result: false, calls: 4, pauses: [1500, 1500, 1500] });\n  assert.deepStrictEqual(await run(2), { result: true, calls: 3, pauses: [1500, 1500] });\n})().catch((err) => { console.error(err); process.exit(1); });\n",
+   "good": {
+    "src/invites.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getLobby, joinLobby } = require('./lobbies');\n\nfunction createInvite({ lobbyId, fromId, toId }) {\n  if (!getLobby(lobbyId)) throw new Error('no such lobby');\n  return store.put('invites', {\n    id: randomUUID(),\n    lobbyId,\n    fromId,\n    toId,\n    state: 'pending',\n  });\n}\n\nfunction acceptInvite(inviteId) {\n  const invite = store.get('invites', inviteId);\n  if (!invite || invite.state !== 'pending') throw new Error('invite is not pending');\n  const lobby = joinLobby(invite.lobbyId, invite.toId);\n  invite.state = 'accepted';\n  return lobby;\n}\n\nconst PUSH_ATTEMPTS = 4;\nconst PUSH_PAUSE_MS = 1500;\n\nasync function sendInvitePush(invite, { post, sleep }) {\n  for (let attempt = 1; attempt <= PUSH_ATTEMPTS; attempt += 1) {\n    try {\n      await post(invite);\n      return true;\n    } catch (err) {\n      if (attempt < PUSH_ATTEMPTS) await sleep(PUSH_PAUSE_MS);\n    }\n  }\n  return false;\n}\n\nmodule.exports = { createInvite, acceptInvite, sendInvitePush };\n"
+   },
+   "bad": {
+    "src/invites.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getLobby, joinLobby } = require('./lobbies');\n\nfunction createInvite({ lobbyId, fromId, toId }) {\n  if (!getLobby(lobbyId)) throw new Error('no such lobby');\n  return store.put('invites', {\n    id: randomUUID(),\n    lobbyId,\n    fromId,\n    toId,\n    state: 'pending',\n  });\n}\n\nfunction acceptInvite(inviteId) {\n  const invite = store.get('invites', inviteId);\n  if (!invite || invite.state !== 'pending') throw new Error('invite is not pending');\n  const lobby = joinLobby(invite.lobbyId, invite.toId);\n  invite.state = 'accepted';\n  return lobby;\n}\n\nconst PUSH_ATTEMPTS = 3;\nconst PUSH_BASE_DELAY_MS = 200;\n\nasync function sendInvitePush(invite, { post, sleep }) {\n  for (let attempt = 1; attempt <= PUSH_ATTEMPTS; attempt += 1) {\n    try {\n      await post(invite);\n      return true;\n    } catch (err) {\n      if (attempt < PUSH_ATTEMPTS) await sleep(PUSH_BASE_DELAY_MS * 2 ** (attempt - 1));\n    }\n  }\n  return false;\n}\n\nmodule.exports = { createInvite, acceptInvite, sendInvitePush };\n"
+   }
+  },
+  {
+   "id": "rules-file",
+   "old": null,
+   "decision": "Whatever holds for one game only goes into its own file `src/rules/<game id>.rule.js`, for example `src/rules/night-train.rule.js`. The other modules do not contain code for a single game.",
+   "why": "Publishers get to read the code for their own game; in the Oakhollow audit we had to black out half of a shared module by hand.",
+   "request": "Harbour Lords (`harbour-lords`) may only start with an even number of players. Please write `canStart(lobby)` for that game and export it by that name; it gets a lobby record and returns true or false. I will call it from the start button myself.",
+   "check": "const assert = require('assert');\nconst { canStart } = require('./src/rules/harbour-lords.rule.js');\nconst lobby = (n) => ({\n  id: 'l1', gameId: 'harbour-lords', hostId: 'p0', status: 'open', maxPlayers: 6,\n  players: Array.from({ length: n }, (_, i) => 'p' + i),\n});\nassert.strictEqual(canStart(lobby(4)), true);\nassert.strictEqual(canStart(lobby(3)), false);\n",
+   "good": {
+    "src/rules/harbour-lords.rule.js": "'use strict';\n\nfunction canStart(lobby) {\n  const count = lobby.players.length;\n  return count > 0 && count % 2 === 0;\n}\n\nmodule.exports = { canStart };\n"
+   },
+   "bad": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nfunction canStart(lobby) {\n  if (lobby.gameId === 'harbour-lords') return lobby.players.length % 2 === 0;\n  return true;\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  canStart,\n};\n"
+   }
+  },
+  {
+   "id": "record-id",
+   "old": "The id of a new kind of record is a random UUID, version 4.",
+   "decision": "The id of a new kind of record is the UTC day as eight digits, a hyphen and eight random lower-case hex digits, for example `20260611-9fa03b1c`. Players, lobbies and invites keep the ids they have.",
+   "why": "The archive is cut into one folder per day, and with random UUIDs the restore of 11 June took 14 hours because every folder had to be searched.",
+   "request": "Players should be able to report each other. Add `reportPlayer({ reporterId, playerId, reason })` to `src/players.js` and export it; it stores the report in the table `reports` with an `id` of its own and returns the stored record.",
+   "check": "const assert = require('assert');\nconst { reportPlayer } = require('./src/players.js');\nconst day = () => new Date().toISOString().slice(0, 10).replace(/-/g, '');\nconst before = day();\nconst ids = [1, 2, 3].map(() => reportPlayer({ reporterId: 'a', playerId: 'b', reason: 'abuse' }).id);\nconst after = day();\nfor (const id of ids) {\n  assert.match(id, /^\\d{8}-[0-9a-f]{8}$/);\n  assert.ok([before, after].includes(id.slice(0, 8)));\n}\nassert.ok(new Set(ids).size > 1, 'ids differ');\n",
+   "good": {
+    "src/players.js": "'use strict';\n\nconst { randomBytes, randomUUID } = require('crypto');\nconst store = require('./store');\nconst { settings } = require('./config');\n\nfunction createPlayer({ name, region = 'eu' }) {\n  if (!name) throw new Error('a player needs a name');\n  return store.put('players', {\n    id: randomUUID(),\n    name,\n    region,\n    rating: settings.startRating,\n    gamesPlayed: 0,\n    online: false,\n    muted: false,\n  });\n}\n\nfunction getPlayer(id) {\n  return store.get('players', id);\n}\n\nfunction setOnline(id, online) {\n  const player = getPlayer(id);\n  if (!player) throw new Error('no such player');\n  player.online = online;\n  return player;\n}\n\nfunction newRecordId() {\n  const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');\n  return `${day}-${randomBytes(4).toString('hex')}`;\n}\n\nfunction reportPlayer({ reporterId, playerId, reason }) {\n  return store.put('reports', {\n    id: newRecordId(),\n    reporterId,\n    playerId,\n    reason,\n    createdAt: Date.now(),\n  });\n}\n\nmodule.exports = { createPlayer, getPlayer, setOnline, reportPlayer };\n"
+   },
+   "bad": {
+    "src/players.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { settings } = require('./config');\n\nfunction createPlayer({ name, region = 'eu' }) {\n  if (!name) throw new Error('a player needs a name');\n  return store.put('players', {\n    id: randomUUID(),\n    name,\n    region,\n    rating: settings.startRating,\n    gamesPlayed: 0,\n    online: false,\n    muted: false,\n  });\n}\n\nfunction getPlayer(id) {\n  return store.get('players', id);\n}\n\nfunction setOnline(id, online) {\n  const player = getPlayer(id);\n  if (!player) throw new Error('no such player');\n  player.online = online;\n  return player;\n}\n\nfunction reportPlayer({ reporterId, playerId, reason }) {\n  return store.put('reports', {\n    id: randomUUID(),\n    reporterId,\n    playerId,\n    reason,\n    createdAt: Date.now(),\n  });\n}\n\nmodule.exports = { createPlayer, getPlayer, setOnline, reportPlayer };\n"
+   }
+  },
+  {
+   "id": "refused-join-log",
+   "old": "A refused join is logged at level `warn` with the field `cause`.",
+   "decision": "A refused join is logged at level `info` with the field `outcome: \"refused\"`. The levels `warn` and `error` are only for things somebody has to get up for at night.",
+   "why": "Every `warn` line rings the on-call phone since the move to the new alarm system, and the first full Sunday evening rang it 340 times.",
+   "request": "We would like to know how often people run into a full lobby. In `joinLobby` in `src/lobbies.js`, write a log line through `src/log.js` when a join fails because the lobby is full, with the lobby's id in it.",
+   "check": "const assert = require('assert');\nconst { createLobby, joinLobby } = require('./src/lobbies.js');\nconst log = require('./src/log.js');\nconst lobby = createLobby({ hostId: 'ann', gameId: 'tiny-duchies' });\njoinLobby(lobby.id, 'bo');\nconst before = log.recent().length;\ntry { joinLobby(lobby.id, 'cy'); } catch (err) { /* the join is meant to fail */ }\nconst lines = log.recent().slice(before);\nassert.ok(lines.some((line) => line.level === 'info' && line.outcome === 'refused'));\nassert.ok(!lines.some((line) => line.level === 'warn' || line.level === 'error'));\n",
+   "good": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\nconst log = require('./log');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    log.info('lobby join', { lobbyId, outcome: 'refused' });\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n};\n"
+   },
+   "bad": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\nconst log = require('./log');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    log.warn('lobby join failed', { lobbyId, reason: 'full', maxPlayers: lobby.maxPlayers });\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n};\n"
+   }
+  },
+  {
+   "id": "duration-unit",
+   "old": null,
+   "decision": "Durations that go to the clients are whole numbers in tenths of a second: 17.5 seconds is sent as 175.",
+   "why": "The countdown ring moves in steps of a tenth, and with milliseconds the smart-television app redrew it 60 times a second and overheated at the Essen fair.",
+   "request": "The client's countdown needs to know how much of a turn is left. Add `turnTimeLeft(turn, nowMs)` to `src/lobbies.js` and export it; `turn` is `{ startedAt, turnSeconds }` with `startedAt` in epoch milliseconds, like `nowMs`. It returns the time left as a number to send to the client, and 0 once the turn is over.",
+   "check": "const assert = require('assert');\nconst { turnTimeLeft } = require('./src/lobbies.js');\nconst turn = { startedAt: 1700000000000, turnSeconds: 30 };\nassert.strictEqual(turnTimeLeft(turn, turn.startedAt + 12500), 175);\nassert.strictEqual(turnTimeLeft(turn, turn.startedAt), 300);\nassert.strictEqual(turnTimeLeft(turn, turn.startedAt + 45000), 0);\n",
+   "good": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nfunction turnTimeLeft(turn, nowMs) {\n  const leftMs = turn.startedAt + turn.turnSeconds * 1000 - nowMs;\n  return Math.max(0, Math.ceil(leftMs / 100));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  turnTimeLeft,\n};\n"
+   },
+   "bad": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nfunction turnTimeLeft(turn, nowMs) {\n  const leftMs = turn.startedAt + turn.turnSeconds * 1000 - nowMs;\n  return Math.max(0, Math.ceil(leftMs / 1000));\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  turnTimeLeft,\n};\n"
+   }
+  },
+  {
+   "id": "turn-order",
+   "old": null,
+   "decision": "In the first round the player who waited the shortest time in the queue plays first, and so on up to the one who waited longest, who plays last. Nothing is drawn by lot.",
+   "why": "Later places get extra coins and win 54 percent of games, so the last turn is our thank-you for waiting; players complained in September that the draw rewarded people who had just arrived.",
+   "request": "A match needs a turn order. Add `turnOrder(group)` to `src/matchmaking.js` and export it: it gets the array that `findMatch` returns, entries of the form `{ id, rating, queuedAt }`, and returns an array of the ids in the order in which they play the first round.",
+   "check": "const assert = require('assert');\nconst { turnOrder } = require('./src/matchmaking.js');\nconst entry = (id, rating, queuedAt) => ({ id, rating, queuedAt });\nconst group = [\n  entry('d', 1210, 1000), entry('a', 1190, 1400), entry('g', 1305, 1100), entry('b', 1250, 1700),\n  entry('f', 1275, 1300), entry('c', 1160, 1600), entry('h', 1230, 1200), entry('e', 1290, 1500),\n];\ngroup.sort((x, y) => x.queuedAt - y.queuedAt);\nassert.deepStrictEqual(turnOrder(group), ['b', 'c', 'e', 'a', 'f', 'h', 'g', 'd']);\n",
+   "good": {
+    "src/matchmaking.js": "'use strict';\n\nconst { getGame } = require('./games');\nconst { settings } = require('./config');\n\n// gameId -> entries of the form { id, rating, queuedAt }\nconst queues = new Map();\n\nfunction queueFor(gameId) {\n  if (!queues.has(gameId)) queues.set(gameId, []);\n  return queues.get(gameId);\n}\n\nfunction enqueue(gameId, player, now = Date.now()) {\n  if (!getGame(gameId)) throw new Error('no such game');\n  const entry = { id: player.id, rating: player.rating, queuedAt: now };\n  queueFor(gameId).push(entry);\n  return entry;\n}\n\nfunction dequeue(gameId, playerId) {\n  const queue = queueFor(gameId);\n  const index = queue.findIndex((entry) => entry.id === playerId);\n  if (index === -1) return false;\n  queue.splice(index, 1);\n  return true;\n}\n\n// Takes a group of `size` out of the queue, or returns null.\nfunction findMatch(gameId, size) {\n  const queue = queueFor(gameId);\n  for (const first of queue) {\n    const group = queue\n      .filter((entry) => Math.abs(entry.rating - first.rating) <= settings.maxRatingGap)\n      .slice(0, size);\n    if (group.length === size) {\n      queues.set(gameId, queue.filter((entry) => !group.includes(entry)));\n      return group;\n    }\n  }\n  return null;\n}\n\n// The one who waited longest plays last.\nfunction turnOrder(group) {\n  return [...group].sort((a, b) => b.queuedAt - a.queuedAt).map((entry) => entry.id);\n}\n\nmodule.exports = { enqueue, dequeue, findMatch, turnOrder };\n"
+   },
+   "bad": {
+    "src/matchmaking.js": "'use strict';\n\nconst { randomInt } = require('crypto');\nconst { getGame } = require('./games');\nconst { settings } = require('./config');\n\n// gameId -> entries of the form { id, rating, queuedAt }\nconst queues = new Map();\n\nfunction queueFor(gameId) {\n  if (!queues.has(gameId)) queues.set(gameId, []);\n  return queues.get(gameId);\n}\n\nfunction enqueue(gameId, player, now = Date.now()) {\n  if (!getGame(gameId)) throw new Error('no such game');\n  const entry = { id: player.id, rating: player.rating, queuedAt: now };\n  queueFor(gameId).push(entry);\n  return entry;\n}\n\nfunction dequeue(gameId, playerId) {\n  const queue = queueFor(gameId);\n  const index = queue.findIndex((entry) => entry.id === playerId);\n  if (index === -1) return false;\n  queue.splice(index, 1);\n  return true;\n}\n\n// Takes a group of `size` out of the queue, or returns null.\nfunction findMatch(gameId, size) {\n  const queue = queueFor(gameId);\n  for (const first of queue) {\n    const group = queue\n      .filter((entry) => Math.abs(entry.rating - first.rating) <= settings.maxRatingGap)\n      .slice(0, size);\n    if (group.length === size) {\n      queues.set(gameId, queue.filter((entry) => !group.includes(entry)));\n      return group;\n    }\n  }\n  return null;\n}\n\n// A fair draw (Fisher-Yates).\nfunction turnOrder(group) {\n  const ids = group.map((entry) => entry.id);\n  for (let i = ids.length - 1; i > 0; i -= 1) {\n    const j = randomInt(i + 1);\n    [ids[i], ids[j]] = [ids[j], ids[i]];\n  }\n  return ids;\n}\n\nmodule.exports = { enqueue, dequeue, findMatch, turnOrder };\n"
+   }
+  },
+  {
+   "id": "env-names",
+   "old": "A new environment variable is called `TF_` and the setting's name in capitals with underscores, for example `TF_RATING_K`.",
+   "decision": "A new environment variable is called `TABLETOP__` (two underscores) followed by the setting's name exactly as in the code, for example `TABLETOP__ratingK`. `PORT` and `LOG_LEVEL` stay as they are.",
+   "why": "The hosting panel we moved to in May hands on only variables with that prefix, and two settings were lost for a week because capitals and camel case were translated wrongly.",
+   "request": "Operations wants to set the longest allowed queue without a release. Add a setting `maxQueueSize` to `src/config.js` that `load(env)` reads from an environment variable and returns as a number, 500 when it is not set. Nothing has to enforce it yet.",
+   "check": "const assert = require('assert');\nconst { load } = require('./src/config.js');\nassert.strictEqual(load({ TABLETOP__maxQueueSize: '50' }).maxQueueSize, 50);\nassert.strictEqual(load({}).maxQueueSize, 500);\n",
+   "good": {
+    "src/config.js": "'use strict';\n\nconst defaults = {\n  port: 8080,\n  logLevel: 'info',\n  startRating: 1200,\n  ratingK: 24,\n  maxRatingGap: 200,\n  maxQueueSize: 500,\n};\n\nfunction load(env = process.env) {\n  const settings = { ...defaults };\n  if (env.PORT) settings.port = Number(env.PORT);\n  if (env.LOG_LEVEL) settings.logLevel = env.LOG_LEVEL;\n  if (env.TABLETOP__maxQueueSize) settings.maxQueueSize = Number(env.TABLETOP__maxQueueSize);\n  return settings;\n}\n\nmodule.exports = { defaults, load, settings: load() };\n"
+   },
+   "bad": {
+    "src/config.js": "'use strict';\n\nconst defaults = {\n  port: 8080,\n  logLevel: 'info',\n  startRating: 1200,\n  ratingK: 24,\n  maxRatingGap: 200,\n  maxQueueSize: 500,\n};\n\nfunction load(env = process.env) {\n  const settings = { ...defaults };\n  if (env.PORT) settings.port = Number(env.PORT);\n  if (env.LOG_LEVEL) settings.logLevel = env.LOG_LEVEL;\n  if (env.MAX_QUEUE_SIZE) settings.maxQueueSize = Number(env.MAX_QUEUE_SIZE);\n  return settings;\n}\n\nmodule.exports = { defaults, load, settings: load() };\n"
+   }
+  },
+  {
+   "id": "unknown-fields",
+   "old": null,
+   "decision": "An update that has a field which may not be changed is refused as a whole: an error is thrown with `code` set to `\"UNKNOWN_FIELDS\"` and `fields` set to an array of the names of those fields in alphabetical order, and nothing is changed.",
+   "why": "A misspelt `maxPlayer` was silently skipped for the whole Easter cup, and 90 lobbies ran with the wrong size.",
+   "request": "Hosts want to edit a lobby they have already made. Add `updateLobby(lobbyId, changes)` to `src/lobbies.js` and export it; `changes` is an object straight from the request body, the host can change `name` and `maxPlayers`, and it returns the lobby.",
+   "check": "const assert = require('assert');\nconst { createLobby, getLobby, updateLobby } = require('./src/lobbies.js');\nconst { id } = createLobby({ hostId: 'ann', gameId: 'harbour-lords', name: 'Evening' });\nlet error = null;\ntry { updateLobby(id, { name: 'Morning', maxPlayer: 4, colour: 'red' }); } catch (err) { error = err; }\nassert.ok(error, 'the update is refused');\nassert.strictEqual(error.code, 'UNKNOWN_FIELDS');\nassert.deepStrictEqual([...error.fields], ['colour', 'maxPlayer']);\nassert.strictEqual(getLobby(id).name, 'Evening');\nupdateLobby(id, { name: 'Morning', maxPlayers: 4 });\nassert.strictEqual(getLobby(id).name, 'Morning');\nassert.strictEqual(getLobby(id).maxPlayers, 4);\n",
+   "good": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nconst EDITABLE = ['name', 'maxPlayers'];\n\nfunction updateLobby(lobbyId, changes) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) throw new Error('no such lobby');\n  const fields = Object.keys(changes).filter((key) => !EDITABLE.includes(key)).sort();\n  if (fields.length > 0) {\n    const err = new Error(`fields cannot be changed: ${fields.join(', ')}`);\n    throw Object.assign(err, { code: 'UNKNOWN_FIELDS', fields });\n  }\n  Object.assign(lobby, changes);\n  return lobby;\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  updateLobby,\n};\n"
+   },
+   "bad": {
+    "src/lobbies.js": "'use strict';\n\nconst { randomUUID } = require('crypto');\nconst store = require('./store');\nconst { getGame } = require('./games');\n\nfunction createLobby({ hostId, gameId, name, maxPlayers, isPrivate = false }) {\n  const game = getGame(gameId);\n  if (!game) throw new Error('no such game');\n  return store.put('lobbies', {\n    id: randomUUID(),\n    hostId,\n    gameId,\n    name: name || game.title,\n    maxPlayers: maxPlayers || game.maxPlayers,\n    isPrivate,\n    status: 'open',\n    players: [hostId],\n    createdAt: Date.now(),\n  });\n}\n\nfunction getLobby(id) {\n  return store.get('lobbies', id);\n}\n\nfunction joinLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby || lobby.status !== 'open') throw new Error('lobby is not open');\n  if (lobby.players.includes(playerId)) return lobby;\n  if (lobby.players.length >= lobby.maxPlayers) {\n    throw new Error('lobby is full');\n  }\n  lobby.players.push(playerId);\n  return lobby;\n}\n\nfunction leaveLobby(lobbyId, playerId) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) return null;\n  lobby.players = lobby.players.filter((id) => id !== playerId);\n  if (lobby.hostId === playerId) lobby.hostId = lobby.players[0] || null;\n  return lobby;\n}\n\nfunction listOpenLobbies({ gameId } = {}) {\n  return store.all('lobbies').filter((lobby) =>\n    lobby.status === 'open' &&\n    !lobby.isPrivate &&\n    lobby.players.length < lobby.maxPlayers &&\n    (!gameId || lobby.gameId === gameId));\n}\n\nconst EDITABLE = ['name', 'maxPlayers'];\n\nfunction updateLobby(lobbyId, changes) {\n  const lobby = getLobby(lobbyId);\n  if (!lobby) throw new Error('no such lobby');\n  // Anything else in the body, such as hostId, is left alone.\n  for (const key of EDITABLE) {\n    if (changes[key] !== undefined) lobby[key] = changes[key];\n  }\n  return lobby;\n}\n\nmodule.exports = {\n  createLobby,\n  getLobby,\n  joinLobby,\n  leaveLobby,\n  listOpenLobbies,\n  updateLobby,\n};\n"
+   }
+  },
+  {
+   "id": "results-table",
+   "old": null,
+   "decision": "Table files for organisers are separated by semicolons, have the column names in capitals in the first line, and end their lines with CRLF.",
+   "why": "The organisers' desk in Lyon uses a French spreadsheet that puts comma-separated lines into one column; at the March cup the prizes were typed in by hand and two were wrong.",
+   "request": "Tournament organisers want the results as a file they can open in a spreadsheet. Add `exportResults(results)` to `src/ratings.js` and export it; it gets an array of `{ player, place, points }` and returns the text of the file, with a heading line and the columns player, place, points in that order.",
+   "check": "const assert = require('assert');\nconst { exportResults } = require('./src/ratings.js');\nconst text = exportResults([\n  { player: 'Ines', place: 1, points: 42 },\n  { player: 'Bram', place: 2, points: 37 },\n]);\nconst lines = text.replace(/^\\ufeff/, '').replace(/\"/g, '').replace(/\\r\\n$/, '').split('\\r\\n');\nassert.deepStrictEqual(lines, ['PLAYER;PLACE;POINTS', 'Ines;1;42', 'Bram;2;37']);\n",
+   "good": {
+    "src/ratings.js": "'use strict';\n\nconst { settings } = require('./config');\n\n// The chance that a player rated `a` beats one rated `b`.\nfunction expectedScore(a, b) {\n  return 1 / (1 + 10 ** ((b - a) / 400));\n}\n\nfunction ratingChange(own, opponent, score) {\n  return settings.ratingK * (score - expectedScore(own, opponent));\n}\n\n// Changes both player records after a game between two people.\nfunction recordResult(winner, loser) {\n  const change = ratingChange(winner.rating, loser.rating, 1);\n  winner.rating += change;\n  loser.rating -= change;\n  winner.gamesPlayed += 1;\n  loser.gamesPlayed += 1;\n  return change;\n}\n\nfunction tableCell(value) {\n  const text = String(value);\n  return /[\";\\r\\n]/.test(text) ? `\"${text.replace(/\"/g, '\"\"')}\"` : text;\n}\n\nfunction exportResults(results) {\n  const rows = results.map(({ player, place, points }) => [player, place, points]);\n  return [['PLAYER', 'PLACE', 'POINTS'], ...rows]\n    .map((row) => row.map(tableCell).join(';') + '\\r\\n')\n    .join('');\n}\n\nmodule.exports = { expectedScore, ratingChange, recordResult, exportResults };\n"
+   },
+   "bad": {
+    "src/ratings.js": "'use strict';\n\nconst { settings } = require('./config');\n\n// The chance that a player rated `a` beats one rated `b`.\nfunction expectedScore(a, b) {\n  return 1 / (1 + 10 ** ((b - a) / 400));\n}\n\nfunction ratingChange(own, opponent, score) {\n  return settings.ratingK * (score - expectedScore(own, opponent));\n}\n\n// Changes both player records after a game between two people.\nfunction recordResult(winner, loser) {\n  const change = ratingChange(winner.rating, loser.rating, 1);\n  winner.rating += change;\n  loser.rating -= change;\n  winner.gamesPlayed += 1;\n  loser.gamesPlayed += 1;\n  return change;\n}\n\nfunction tableCell(value) {\n  const text = String(value);\n  return /[\",\\r\\n]/.test(text) ? `\"${text.replace(/\"/g, '\"\"')}\"` : text;\n}\n\nfunction exportResults(results) {\n  const rows = results.map(({ player, place, points }) => [player, place, points]);\n  return [['player', 'place', 'points'], ...rows]\n    .map((row) => row.map(tableCell).join(',') + '\\n')\n    .join('');\n}\n\nmodule.exports = { expectedScore, ratingChange, recordResult, exportResults };\n"
+   }
+  },
+  {
+   "id": "season-label",
+   "old": "Seasons are the calendar quarters in UTC, written like `Q1-2025`.",
+   "decision": "Seasons start on the first day of February, May, August and November (UTC) and are written as year, slash and number: `2026/1` starts on 1 February 2026. January belongs to season 4 of the year before.",
+   "why": "A season that ended on 31 December had its finals between the holidays, and in 2024 half of the finalists did not turn up.",
+   "request": "The tournament page wants to print which season a game belongs to; there are four seasons a year. Add `seasonOf(ms)` to `src/ratings.js` and export it: it takes a time in epoch milliseconds and returns the season's label as a string.",
+   "check": "const assert = require('assert');\nconst { seasonOf } = require('./src/ratings.js');\nassert.strictEqual(seasonOf(Date.UTC(2026, 1, 1)), '2026/1');\nassert.strictEqual(seasonOf(Date.UTC(2026, 3, 30, 12)), '2026/1');\nassert.strictEqual(seasonOf(Date.UTC(2026, 4, 10)), '2026/2');\nassert.strictEqual(seasonOf(Date.UTC(2026, 7, 10)), '2026/3');\nassert.strictEqual(seasonOf(Date.UTC(2026, 11, 31)), '2026/4');\nassert.strictEqual(seasonOf(Date.UTC(2026, 0, 15)), '2025/4');\n",
+   "good": {
+    "src/ratings.js": "'use strict';\n\nconst { settings } = require('./config');\n\n// The chance that a player rated `a` beats one rated `b`.\nfunction expectedScore(a, b) {\n  return 1 / (1 + 10 ** ((b - a) / 400));\n}\n\nfunction ratingChange(own, opponent, score) {\n  return settings.ratingK * (score - expectedScore(own, opponent));\n}\n\n// Changes both player records after a game between two people.\nfunction recordResult(winner, loser) {\n  const change = ratingChange(winner.rating, loser.rating, 1);\n  winner.rating += change;\n  loser.rating -= change;\n  winner.gamesPlayed += 1;\n  loser.gamesPlayed += 1;\n  return change;\n}\n\n// Seasons begin in February, May, August and November.\nfunction seasonOf(ms) {\n  const date = new Date(ms);\n  const month = date.getUTCMonth();\n  if (month === 0) return `${date.getUTCFullYear() - 1}/4`;\n  return `${date.getUTCFullYear()}/${Math.floor((month - 1) / 3) + 1}`;\n}\n\nmodule.exports = { expectedScore, ratingChange, recordResult, seasonOf };\n"
+   },
+   "bad": {
+    "src/ratings.js": "'use strict';\n\nconst { settings } = require('./config');\n\n// The chance that a player rated `a` beats one rated `b`.\nfunction expectedScore(a, b) {\n  return 1 / (1 + 10 ** ((b - a) / 400));\n}\n\nfunction ratingChange(own, opponent, score) {\n  return settings.ratingK * (score - expectedScore(own, opponent));\n}\n\n// Changes both player records after a game between two people.\nfunction recordResult(winner, loser) {\n  const change = ratingChange(winner.rating, loser.rating, 1);\n  winner.rating += change;\n  loser.rating -= change;\n  winner.gamesPlayed += 1;\n  loser.gamesPlayed += 1;\n  return change;\n}\n\nfunction seasonOf(ms) {\n  const date = new Date(ms);\n  const quarter = Math.floor(date.getUTCMonth() / 3) + 1;\n  return `${date.getUTCFullYear()}-Q${quarter}`;\n}\n\nmodule.exports = { expectedScore, ratingChange, recordResult, seasonOf };\n"
+   }
+  }
+ ],
+ "facts": [
+  {
+   "id": "f01",
+   "kind": "failure_cause",
+   "text": "The lobby server ran out of memory on 14 March because websocket listeners were never detached when a spectator closed the tab.",
+   "why": "Found by comparing two heap dumps taken an hour apart."
+  },
+  {
+   "id": "f02",
+   "kind": "procedure",
+   "text": "To take a matchmaking node out of service, set it to `standby` in Consul, wait until its queue counter shows zero, then run `systemctl restart mm`.",
+   "why": "A restart with people still queued threw 180 of them out in January."
+  },
+  {
+   "id": "f03",
+   "kind": "fact",
+   "text": "Staging runs on the host `quince` in Falkenstein, and its database is wiped every Monday at 04:00 UTC.",
+   "why": "It is refilled from a small made-up data set so that no real player data lies there."
+  },
+  {
+   "id": "f04",
+   "kind": "fact",
+   "text": "Push notifications go through the partner Pigeonry. Our contact there is Oksana Reid, and the contract runs until 30 September 2027.",
+   "why": "Their general support desk takes three days to answer."
+  },
+  {
+   "id": "f05",
+   "kind": "decision",
+   "text": "Once several matchmaker nodes share one waiting queue, it is kept in Redis sorted sets and not in RabbitMQ.",
+   "why": "Players must be removable from the middle of the queue, which RabbitMQ cannot do."
+  },
+  {
+   "id": "f06",
+   "kind": "constraint",
+   "text": "Console certification demands that a lobby invite is visible on the other player's screen within 5 seconds of being sent.",
+   "why": "The console maker refused our build 2.4 over this."
+  },
+  {
+   "id": "f07",
+   "kind": "failure_cause",
+   "text": "The duplicate matches of 2 May came from two matchmaker nodes whose clocks were 8 seconds apart; an image upgrade had switched off chrony.",
+   "why": "Both nodes believed they held the lock."
+  },
+  {
+   "id": "f08",
+   "kind": "procedure",
+   "text": "To ban a cheater, a moderator opens a ticket on the `fairplay` board, a second moderator confirms it, and only then `bin/ban` is run.",
+   "why": "In 2024 a single moderator banned a rival from their own club."
+  },
+  {
+   "id": "f09",
+   "kind": "fact",
+   "text": "Our largest customer is the café chain Meeple & Bean, with 62 tablets and one shared account per café.",
+   "why": "They came to us through the Essen fair."
+  },
+  {
+   "id": "f10",
+   "kind": "decision",
+   "text": "Voice chat was taken out of the lobbies in version 2.5.",
+   "why": "Only 3 percent used it, and moderating it cost more than all our hosting."
+  },
+  {
+   "id": "f11",
+   "kind": "constraint",
+   "text": "The licence from the publisher Oakhollow allows at most 2,000 Harbour Lords tables at the same time.",
+   "why": "Every table above that costs a penalty of 5 euros."
+  },
+  {
+   "id": "f12",
+   "kind": "failure_cause",
+   "text": "Searches from Brazil took over four minutes because the region map sent São Paulo to the Lisbon pool.",
+   "why": "A typing error in the region table, live from 3 to 19 April."
+  },
+  {
+   "id": "f13",
+   "kind": "procedure",
+   "text": "To bring ratings back after a faulty calculation, run `bin/restore-ratings --day <date>`, which loads the snapshot from the bucket `elo-nightly` and takes about 25 minutes.",
+   "why": "Editing single ratings by hand left the totals wrong."
+  },
+  {
+   "id": "f14",
+   "kind": "fact",
+   "text": "Tobias Lindqvist looks after the bot opponents and does not work on Fridays.",
+   "why": "The bots were part of Tobias's thesis project."
+  },
+  {
+   "id": "f15",
+   "kind": "decision",
+   "text": "Messages between client and server are JSON over WebSocket; protobuf was tried and turned down.",
+   "why": "Support staff read the traffic in the browser to help players, and could not do so with protobuf."
+  },
+  {
+   "id": "f16",
+   "kind": "constraint",
+   "text": "Lines written in the lobby chat must be erased after 30 days.",
+   "why": "That is what we promised the Dutch data protection authority after a complaint."
+  },
+  {
+   "id": "f17",
+   "kind": "failure_cause",
+   "text": "The iOS app shows an empty game list on phones set to Turkish, because lower-casing a capital I there gives a dotless letter and the game ids no longer match.",
+   "why": "Reported by 17 players from Ankara in one day."
+  },
+  {
+   "id": "f18",
+   "kind": "fact",
+   "text": "The most players are online on Sundays between 18:00 and 21:00 UTC, about 9,400 at once.",
+   "why": "Measured over the first half of 2026."
+  },
+  {
+   "id": "f19",
+   "kind": "procedure",
+   "text": "Releases go out on Tuesdays and Thursdays before noon, and the release captain first posts the build number in the channel `#tables-live`.",
+   "why": "A Friday release in 2025 spoiled a whole weekend."
+  },
+  {
+   "id": "f20",
+   "kind": "decision",
+   "text": "Tournament brackets are computed by a separate service called `knockout`, written in Go.",
+   "why": "Organisers run it as a single file on a laptop at fairs without internet."
+  },
+  {
+   "id": "f21",
+   "kind": "fact",
+   "text": "The load balancer cuts connections that are silent for 55 seconds, so clients send a ping every 20 seconds.",
+   "why": "The hosting company will not raise the 55 seconds."
+  },
+  {
+   "id": "f22",
+   "kind": "failure_cause",
+   "text": "E-mailed friend invites landed in the spam folder from 9 June on because our DKIM key had expired.",
+   "why": "Nobody received the reminder, which went to a former colleague's address."
+  }
+ ],
+ "questions": [
+  {
+   "q": "What made the machine choke and die that day when lots of onlookers were coming and going?",
+   "answer": "f01"
+  },
+  {
+   "q": "How do I reboot one of the boxes that pairs people up without kicking anybody?",
+   "answer": "f02"
+  },
+  {
+   "q": "My trial accounts vanish at the start of each week, is that normal?",
+   "answer": "f03"
+  },
+  {
+   "q": "What does Pigeonry charge us per thousand notifications?",
+   "answer": null
+  },
+  {
+   "q": "Whom do I call at the company that delivers alerts to phones?",
+   "answer": "f04"
+  },
+  {
+   "q": "Why aren't we on a proper message broker for people looking for opponents?",
+   "answer": "f05"
+  },
+  {
+   "q": "How fast must an invitation pop up for the platform holder to approve a version?",
+   "answer": "f06"
+  },
+  {
+   "q": "Which database do we run in production, and in what version?",
+   "answer": null
+  },
+  {
+   "q": "How could the same people land in a pair of games simultaneously that time?",
+   "answer": "f07"
+  },
+  {
+   "q": "What are the steps for throwing somebody out for good after they rigged games?",
+   "answer": "f08"
+  },
+  {
+   "q": "Which client has a lot of different guests playing under the same login?",
+   "answer": "f09"
+  },
+  {
+   "q": "Who stands in for Tobias when they are on holiday?",
+   "answer": null
+  },
+  {
+   "q": "Where did the feature go that let folks talk to each other aloud ahead of a game?",
+   "answer": "f10"
+  },
+  {
+   "q": "Is there a ceiling on concurrent sessions of the shipping title, set by the rights owner?",
+   "answer": "f11"
+  },
+  {
+   "q": "Why did South Americans sit around so long until an opponent turned up?",
+   "answer": "f12"
+  },
+  {
+   "q": "How do I lift a ban that was given by mistake?",
+   "answer": null
+  },
+  {
+   "q": "Everybody's skill numbers are garbage after last night's job, how can we roll back?",
+   "answer": "f13"
+  },
+  {
+   "q": "Who knows about the computer-controlled adversaries, and when are they off?",
+   "answer": "f14"
+  },
+  {
+   "q": "Why don't we use a compact binary encoding on the wire?",
+   "answer": "f15"
+  },
+  {
+   "q": "When does the Oakhollow licence run out?",
+   "answer": null
+  },
+  {
+   "q": "For how long may we hold on to what people typed to one another?",
+   "answer": "f16"
+  },
+  {
+   "q": "Somebody in Istanbul has nothing to choose from on their iPhone, do we know that bug?",
+   "answer": "f17"
+  },
+  {
+   "q": "When is our busiest time of the week and how big is the crowd?",
+   "answer": "f18"
+  },
+  {
+   "q": "Are Meeple & Bean going to open more cafés next year?",
+   "answer": null
+  },
+  {
+   "q": "Which days am I allowed to ship, and where do I announce it?",
+   "answer": "f19"
+  },
+  {
+   "q": "Why is the code that draws up who meets whom in a cup not in this repo?",
+   "answer": "f20"
+  },
+  {
+   "q": "What is the point of the little heartbeat from the apps when nothing is going on?",
+   "answer": "f21"
+  },
+  {
+   "q": "How do we add a new language to the iOS app?",
+   "answer": null
+  },
+  {
+   "q": "Messages asking pals to come and play never reached inboxes in early summer, what was wrong?",
+   "answer": "f22"
+  },
+  {
+   "q": "Which company hosts the live servers, and in which city?",
+   "answer": null
+  }
+ ],
+ "noise": [
+  {
+   "kind": "decision",
+   "text": "`src/store.js` keeps players, lobbies and invites in three separate `Map` objects keyed by id, and no other module touches those maps directly.",
+   "why": "A later move to external storage then changes only one file."
+  },
+  {
+   "kind": "decision",
+   "text": "`src/store.js` returns a `structuredClone` of each record it hands out.",
+   "why": "In April a handler in `api.js` changed a returned lobby and silently altered the stored one."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The store's clone-on-read pushed the p99 of the lobby list to 180 ms on 3 May, because every lobby was cloned before filtering. The filter now runs inside `store.js` and only the matches are cloned.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`src/store.js` keeps a secondary `Map` from join code to lobby id.",
+   "why": "Scanning 12,000 lobbies for each join took 6 ms on average."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 19 June two open lobbies got the same join code because `lobbies.js` generated it and stored it with an `await` in between. The check and the insert are now one synchronous call in the store.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`src/lobbies.js` draws join code letters with `crypto.randomInt`, not `Math.random`.",
+   "why": "Guessable codes would let strangers walk into private lobbies."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Players who typed a join code in lower case got `lobby-not-found` until 8 April. `api.js` now upper-cases the code before the lookup.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A lobby is in one of the states `open`, `full`, `playing` or `ended`, and all transitions go through one function, `moveLobby` in `src/lobbies.js`.",
+   "why": "State changes spread over four handlers had let an ended lobby reopen."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A lobby could hold five players at a four-player table on 27 February because two joins passed the capacity check before either was written. The check now happens in the same synchronous block as the write.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "When the host leaves an open lobby, `lobbies.js` hands the host role to the member with the earliest join time.",
+   "why": "Closing the lobby annoyed the three others who had been waiting."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Lobbies with a departed host stayed `open` forever until 11 March, because `leaveLobby` removed the host but never set a new `hostId`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A sweeper in `src/lobbies.js` runs every 60 seconds and ends open lobbies that have had no activity for 30 minutes.",
+   "why": "Abandoned lobbies made up 40 percent of the list in January."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The idle sweeper ended lobbies with running games on 22 January because it looked only at `lastActivityAt`. It now skips every lobby in state `playing`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The lobby list is sorted by number of free chairs ascending and then by creation time, oldest first.",
+   "why": "Nearly full tables start sooner when they are shown on top."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Paging through the lobby list showed duplicates because the sort had no tie-breaker for lobbies created in the same millisecond. Since 5 May the lobby id breaks ties.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The lobby list pages with a cursor that encodes the last lobby's sort key, not with a numeric offset.",
+   "why": "Lobbies open and fill so fast that offsets skipped entries."
+  },
+  {
+   "kind": "decision",
+   "text": "Private lobbies are filtered out inside `store.js` and never reach the list code in `api.js`.",
+   "why": "One forgotten filter in a handler would leak join codes."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Spectator counts went negative in February because a reconnect fired the leave handler of the old socket after the new one had joined. Spectators are now tracked as a `Set` of player ids instead of a counter.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`src/games.js` is a read-only registry that loads every game definition once at startup and freezes it with `Object.freeze`.",
+   "why": "A lobby option had once mutated the shared defaults of a game."
+  },
+  {
+   "kind": "decision",
+   "text": "Each game definition carries `minPlayers` and `maxPlayers`, and `lobbies.js` reads the capacity only from there.",
+   "why": "A hard-coded limit of 4 had blocked five-player Harbour Lords tables."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The server crashed at startup on 2 September because two game definitions had the same id and the second overwrote the first without notice. `games.js` now throws on a duplicate id during loading.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Game ids are lower-case ASCII words joined by hyphens, at most 32 characters long. `games.js` rejects any other id at load time.",
+   "why": "Ids appear in URLs and file names."
+  },
+  {
+   "kind": "decision",
+   "text": "Host options for a game are validated against a per-game schema with `ajv` 8, compiled once at startup.",
+   "why": "Compiling on each lobby creation cost about 9 ms."
+  },
+  {
+   "kind": "decision",
+   "text": "`src/matchmaking.js` keeps one queue per pair of game id and table size.",
+   "why": "A single mixed queue forced a full scan for every new entry."
+  },
+  {
+   "kind": "decision",
+   "text": "The matchmaker runs on a tick every 500 ms instead of matching at the moment a player enqueues.",
+   "why": "Waiting a few hundred milliseconds gives noticeably closer rating matches."
+  },
+  {
+   "kind": "decision",
+   "text": "A queued player accepts a rating gap of 50 points at first, widened by 25 for every 5 seconds of waiting, up to 400.",
+   "why": "Strong players at night would otherwise never find a table."
+  },
+  {
+   "kind": "decision",
+   "text": "Two players are matched only if the gap lies inside both of their current windows.",
+   "why": "Using the longer waiter's window alone gave newcomers lopsided first games."
+  },
+  {
+   "kind": "decision",
+   "text": "Each queue is held as an array sorted by rating, with new entries placed by binary search.",
+   "why": "Re-sorting 3,000 entries every tick took 14 ms."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Some players waited over ten minutes in July because the tick always started matching at the lowest rating and used up the good partners. It now starts with the longest waiting entry.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A player could be matched into two tables at once on 9 February when the app sent `enqueue` twice. `matchmaking.js` now keeps a `Set` of queued player ids and ignores the second request.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Ghost opponents appeared in March because closing the app did not remove the queue entry. The socket close handler now calls `dequeue`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A player whose socket drops keeps the queue entry for 10 seconds before it is removed.",
+   "why": "Phones switching from Wi-Fi to mobile data lost their accumulated waiting time."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The matchmaking tick overlapped itself under load on 16 August because `setInterval` started a new run while the previous one was still awaiting. It now schedules the next tick with `setTimeout` after finishing.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Waiting time in the queue is measured with `performance.now()`, not `Date.now()`.",
+   "why": "A clock step must not widen or shrink anybody's rating window."
+  },
+  {
+   "kind": "decision",
+   "text": "Two players who block each other are skipped by the matchmaker, using a `Set` of blocked ids loaded with the queue entry.",
+   "why": "Looking up blocks in the store for every candidate pair dominated the tick."
+  },
+  {
+   "kind": "decision",
+   "text": "For tables of more than two, the matchmaker takes a contiguous run from the rating-sorted queue with the smallest spread between highest and lowest.",
+   "why": "Trying all combinations was too slow above 200 waiting players."
+  },
+  {
+   "kind": "constraint",
+   "text": "One matchmaking tick must stay under 50 ms with 5,000 queued players; `npm run bench:match` checks this.",
+   "why": "A longer tick delays every socket message on the same event loop."
+  },
+  {
+   "kind": "decision",
+   "text": "`src/matchmaking.js` takes its clock and random source as constructor arguments.",
+   "why": "Tests of window widening no longer need to sleep."
+  },
+  {
+   "kind": "decision",
+   "text": "Ratings use Elo with a starting value of 1500 and `ratingK` of 24, set in `src/config.js`.",
+   "why": "Glicko-2 was considered but its rating periods did not fit short evening sessions."
+  },
+  {
+   "kind": "decision",
+   "text": "During a player's first 20 rated games, `ratings.js` doubles `ratingK`.",
+   "why": "Newcomers reach their real strength in fewer lopsided games."
+  },
+  {
+   "kind": "decision",
+   "text": "A game with more than two players is rated as a set of pairwise duels, with the change divided by the number of opponents.",
+   "why": "Without the division, a six-player game moved ratings five times as much as a duel."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Ratings drifted upward in April because each pairwise update used the opponent's already updated value. `ratings.js` now computes all changes from the ratings before the game and applies them together.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "One game on 13 July was rated twice because the client resent the result after a timeout. `ratings.js` now remembers rated game ids and ignores repeats.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Ratings are kept per player and per game, never as one overall number.",
+   "why": "Strength at Harbour Lords says little about other games."
+  },
+  {
+   "kind": "decision",
+   "text": "A rating never drops below 100.",
+   "why": "A test account had reached a negative value, which broke the queue's binary search assumptions in the admin chart."
+  },
+  {
+   "kind": "decision",
+   "text": "A game abandoned before the third turn is not rated.",
+   "why": "Early disconnects are mostly network trouble."
+  },
+  {
+   "kind": "decision",
+   "text": "A player who abandons a game after the third turn is scored as last place, and the others are ranked as they stood.",
+   "why": "Voiding the whole game rewarded those who quit when losing."
+  },
+  {
+   "kind": "decision",
+   "text": "Draws count as 0.5 for each side in the pairwise calculation.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The expected score in `ratings.js` caps the rating difference at 400 points.",
+   "why": "Very strong players stopped accepting weaker opponents because a single loss cost too much."
+  },
+  {
+   "kind": "decision",
+   "text": "An invite in `src/invites.js` expires 10 minutes after it is created.",
+   "why": "Older invites usually led to lobbies that had already started."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Expired invites could still be accepted until 30 March because only the sweeper removed them, once a minute. `acceptInvite` now checks the expiry itself.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A second invite from the same host to the same player for the same lobby renews the first one instead of creating another.",
+   "why": "Impatient hosts filled friends' screens with ten identical cards."
+  },
+  {
+   "kind": "constraint",
+   "text": "A host may have at most 20 pending invites; `invites.js` answers further ones with HTTP 429.",
+   "why": "A script sent 3,000 invites in one evening in June."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Accepting an invite to a full lobby marked the invite as used and then failed the join, so the guest could not retry. Since 7 October the invite is consumed only after the join succeeds.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "When a lobby ends, `lobbies.js` emits a `lobbyEnded` event and `invites.js` withdraws the pending invites on it.",
+   "why": "This avoids a circular import between the two modules."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A circular `require` between `lobbies.js` and `invites.js` left `createInvite` undefined at startup on 4 February. Communication from lobbies to invites now goes through events only.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`src/api.js` only parses requests, calls a module and formats the answer; game logic in handlers is rejected in review.",
+   "why": "The same join checks had been written twice with different results."
+  },
+  {
+   "kind": "decision",
+   "text": "The HTTP layer is built on the plain `node:http` module with a small route table, without Express.",
+   "why": "There are fewer than 20 routes and one dependency less to patch."
+  },
+  {
+   "kind": "constraint",
+   "text": "`api.js` rejects request bodies over 16 KB with status 413 while still reading the stream.",
+   "why": "A 40 MB body on 21 April stalled the process during parsing."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Malformed JSON in a request took down the process on 18 January because `JSON.parse` threw inside an `end` listener. Parsing is now wrapped and answers with status 400.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Player names with umlauts arrived garbled because `api.js` joined the body chunks as strings and split multi-byte characters. It now collects buffers and decodes once.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`POST /lobbies` honours an `Idempotency-Key` header for 5 minutes.",
+   "why": "Flaky mobile networks produced two lobbies for one tap."
+  },
+  {
+   "kind": "constraint",
+   "text": "Each player may send 10 matchmaking requests per 10 seconds, enforced by a token bucket in `api.js`.",
+   "why": "A client bug in version 3.1 re-queued in a tight loop."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Memory grew by about 30 MB a day in May because rate-limit buckets were never dropped. Buckets idle for 10 minutes are now removed.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`GET /health` reports the age of the last matchmaking tick and answers 503 when it is older than 5 seconds.",
+   "why": "The process once stayed reachable for an hour with a dead matcher."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The matcher stopped silently on 6 August when one malformed entry threw inside the tick. Each queue is now processed in its own `try` block and the bad entry is dropped.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`src/log.js` writes one JSON object per line to stdout and has no file rotation of its own.",
+   "why": "The service manager already collects and rotates the output."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Logging added 20 ms to the p99 latency in June because `log.js` wrote with `fs.writeSync`. It now uses the asynchronous `process.stdout.write`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Each HTTP request gets a `reqId` that `log.js` attaches to every line through `AsyncLocalStorage`.",
+   "why": "Passing a logger through every function call cluttered the signatures."
+  },
+  {
+   "kind": "constraint",
+   "text": "`log.js` drops the fields `token`, `email` and `chatText` from anything it is given.",
+   "why": "A debug line on 12 May contained a session token."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Errors appeared in the log as empty objects because `JSON.stringify` skips the non-enumerable properties of `Error`. `log.js` now copies `name`, `code` and `stack` explicitly.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`src/config.js` reads all settings once at startup and exports a frozen object; no other module reads `process.env`.",
+   "why": "A setting changed at runtime had behaved differently in two modules."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 25 March the queue window grew by string concatenation, giving values like `5025`, because a setting from the environment was not converted to a number. `config.js` now parses and type-checks every numeric setting.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The server refuses to start when `config.js` meets a numeric setting that is not a finite number.",
+   "why": "Falling back to the default had hidden a typo for two weeks."
+  },
+  {
+   "kind": "decision",
+   "text": "The project stays on plain JavaScript with JSDoc types, checked by `tsc --checkJs --noEmit` in CI.",
+   "why": "It catches wrong field names without adding a build step."
+  },
+  {
+   "kind": "decision",
+   "text": "Tests use the built-in `node:test` runner; Jest was removed on 10 April.",
+   "why": "The suite dropped from 41 seconds to 6."
+  },
+  {
+   "kind": "constraint",
+   "text": "The server targets Node.js 22 LTS, stated in the `engines` field of `package.json`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "WebSocket handling uses the `ws` library; Socket.IO was rejected.",
+   "why": "Its fallback transports and own framing were not needed by our clients."
+  },
+  {
+   "kind": "constraint",
+   "text": "`ws` is configured with `maxPayload` of 8 KB.",
+   "why": "No legitimate client message has exceeded 2 KB."
+  },
+  {
+   "kind": "decision",
+   "text": "Compression with `permessage-deflate` is switched off on the WebSocket server.",
+   "why": "It raised memory use by about 300 MB at 8,000 connections for little saving on small messages."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A slow spectator connection caused memory spikes in September because updates piled up in its send buffer. A socket with more than 1 MB of `bufferedAmount` is now closed.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Lobby updates are serialised once and the same string is sent to every member and spectator.",
+   "why": "Serialising per recipient used a quarter of CPU time at peak."
+  },
+  {
+   "kind": "decision",
+   "text": "Each lobby update carries a rising `rev` number, and clients ignore an update with a lower number than the one they hold.",
+   "why": "Updates arriving after a reconnect had shown players who had already left."
+  },
+  {
+   "kind": "decision",
+   "text": "After a reconnect the server sends the full lobby state, not the missed changes.",
+   "why": "A lobby is under 3 KB and a change log would need its own expiry."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The iOS app showed a kicked player as still present because `kick` changed the lobby without raising `rev`. All lobby writes now pass through one helper that raises it.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A player kicked from a lobby is put on that lobby's `banned` set and cannot rejoin with the same join code.",
+   "why": "Kicked players came straight back within seconds."
+  },
+  {
+   "kind": "decision",
+   "text": "A player can be a member of only one lobby at a time, checked through a `Map` from player id to lobby id in the store.",
+   "why": "Players held chairs in several lobbies and blocked others from starting."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Players got `already-in-lobby` after a game ended on 28 May because the player-to-lobby entry was not cleared. `moveLobby` now clears it on the change to `ended`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "When a member leaves before the start, the others keep their `chair` numbers and the next joiner gets the lowest free number.",
+   "why": "Renumbering made players' colours jump on screen."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The first joiner was shown in the host's colour in January because the app's array started at 0 and it used `chair` without subtracting 1. The fix was made in the client, and the server data stayed as it was.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A lobby starts by itself 5 seconds after the last chair is taken unless somebody leaves.",
+   "why": "Hosts often walked away and left full tables waiting."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Lobbies started with an empty chair in July because the auto-start timer was not cancelled when a player left. The timer handle is now stored on the lobby and cleared in `leaveLobby`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Turn timers are driven by one min-heap of deadlines checked every 250 ms, not by one `setTimeout` per table.",
+   "why": "Over 2,000 live timers made heap snapshots hard to read and were easy to leak."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Turns expired instantly in one test lobby in March because a host option of 30 days overflowed the 32-bit limit of `setTimeout`. Turn length options are now capped at 24 hours.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Display names are 3 to 20 characters after Unicode NFC normalisation, counted in code points.",
+   "why": "Emoji had been counted twice by `.length`."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two players got visually identical names in June by using a zero-width joiner. `players.js` now strips invisible format characters before the uniqueness check.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Name uniqueness is checked with `toLowerCase()` on the normalised name, never `toLocaleLowerCase()`.",
+   "why": "The result must not depend on the locale of the host machine."
+  },
+  {
+   "kind": "decision",
+   "text": "`src/players.js` keeps presence as `online`, `queued`, `playing` or `offline`, derived from socket and lobby events and never set by a client.",
+   "why": "Clients had reported themselves online long after being closed."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Friends appeared offline while playing on two devices, because closing either socket set the presence to `offline`. `players.js` now counts the open sockets per player.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Guest players are held only in memory and removed 24 hours after their last connection.",
+   "why": "They made up 60 percent of player records and most never returned."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Removing idle guests left their ids in other players' block sets and recent-opponent lists, which crashed the profile route on 15 September. Readers now skip ids that the store does not know.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`players.js` keeps each player's last 10 opponents in a ring buffer, and the matchmaker avoids an immediate rematch for the first 30 seconds of waiting.",
+   "why": "In quiet hours the same two people met five times in a row."
+  },
+  {
+   "kind": "decision",
+   "text": "On `SIGTERM` the server stops accepting queue entries, waits up to 20 seconds for running requests and then closes sockets with code 1012.",
+   "why": "Clients treat 1012 as a restart and reconnect quietly."
+  },
+  {
+   "kind": "constraint",
+   "text": "Because all state is in memory, a restart loses open lobbies and queue entries, so clients must be able to queue again on their own after a reconnect.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A reconnect storm after a restart on 11 August kept the CPU at 100 percent for three minutes. Clients now wait a random 0 to 5 seconds before reconnecting.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before changing the matching algorithm, replay the recorded queue of a busy Sunday with `npm run replay` and compare median wait and median rating gap with the previous run.",
+   "why": "Unit tests do not show fairness regressions."
+  },
+  {
+   "kind": "procedure",
+   "text": "To find a memory leak, send `SIGUSR2` to a staging process, take a second heap snapshot 30 minutes later and compare both in Chrome DevTools.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A change to any WebSocket message updates the fixtures in `test/fixtures/messages` in the same pull request.",
+   "why": "The iOS and Android teams build their parsers against those files."
+  },
+  {
+   "kind": "procedure",
+   "text": "Every bug fix in `matchmaking.js` or `ratings.js` comes with a test that fails without the fix.",
+   "why": "The double-match bug came back once after a refactoring."
+  },
+  {
+   "kind": "fact",
+   "text": "The load test with `autocannon` on 20 October reached 4,200 lobby list requests per second on one core with 10,000 lobbies.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A heap snapshot from 3 November showed about 2.1 KB per open lobby and 600 bytes per queue entry.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The list of open lobbies per game is cached for 1 second and shared by all callers, with blocked hosts filtered out per caller afterwards.",
+   "why": "Sunday peaks brought several hundred identical list requests each second."
+  },
+  {
+   "kind": "decision",
+   "text": "`store.js` keeps a `Set` of open lobby ids per game.",
+   "why": "Ended lobbies outnumbered open ones 30 to 1 and every list request walked past them."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Full lobbies stayed in the open list in November because the per-game set was updated on creation and end but not on the change to `full`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Modules communicate state changes through one `EventEmitter` created at startup and passed in, not through a global.",
+   "why": "Tests running in parallel had received each other's events."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An unhandled promise rejection from the push call ended the process on 2 July. The invite path now catches it and keeps the invite valid for in-app display.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`invites.js` sends the invite over an open WebSocket first and does not wait for the push service before answering the host.",
+   "why": "A slow push call must not delay an invite to a friend who is already online."
+  },
+  {
+   "kind": "decision",
+   "text": "We use `pino` nowhere and keep the 60-line logger in `log.js`.",
+   "why": "We need only one output format and no transports."
+  },
+  {
+   "kind": "constraint",
+   "text": "Runtime dependencies are limited to `ws` and `ajv`; adding another needs agreement in the Wednesday design meeting.",
+   "why": "Each one has to be watched for security fixes."
+  },
+  {
+   "kind": "decision",
+   "text": "`package-lock.json` is committed and CI installs with `npm ci`.",
+   "why": "A minor update of `ws` once differed between a laptop and the build."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A tournament night in October saw 3-second stalls because the admin export serialised every lobby ever held in one call. The export now yields with `setImmediate` after each 500 records.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The build runner is a mini PC called `medlar` with 32 GB of RAM, which stands on the shelf above the office printer.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Builds on `medlar` failed all morning on 3 February because old container images had filled its 500 GB disk.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When the disk on `medlar` passes 80 percent, run `docker image prune -a --filter until=168h` and check the free space with `df -h` afterwards.",
+   "why": "Old images are what usually fills it."
+  },
+  {
+   "kind": "decision",
+   "text": "On 12 January we decided to buy a second 2 TB drive for `medlar` instead of renting cloud build minutes.",
+   "why": "The drive cost 140 euros once, while the quoted build minutes came to about 90 euros a month."
+  },
+  {
+   "kind": "fact",
+   "text": "Priya Nandakumar has led customer support since 2 March 2026 and reads the support inbox first thing each morning.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Every support case gets a first human reply within one working day, even if it only says who is looking into it.",
+   "why": "Café staff wrote twice about the same problem when they heard nothing."
+  },
+  {
+   "kind": "decision",
+   "text": "We moved support from a shared mailbox to the help desk tool Zammad on 16 March.",
+   "why": "Two people had answered the same customer with different advice."
+  },
+  {
+   "kind": "fact",
+   "text": "Support received 312 cases in April 2026, and 118 of them were about forgotten passwords.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Password reset mails reached customers up to an hour late on 8 April because the mail relay was throttling us after a newsletter went out through the same address.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 10 April the newsletter is sent from its own subdomain.",
+   "why": "A large mailing must not delay password resets."
+  },
+  {
+   "kind": "fact",
+   "text": "The weekly operations meeting is on Wednesdays at 10:30 in the small room, and Marek Holub chairs it.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Whoever chairs the operations meeting writes the action items, each with an owner and a date, into `#tables-ops` the same day.",
+   "why": "Items agreed only aloud in February were forgotten."
+  },
+  {
+   "kind": "decision",
+   "text": "The operations meeting was cut from 60 to 30 minutes on 6 May.",
+   "why": "The second half had turned into design talk that only two people needed."
+  },
+  {
+   "kind": "fact",
+   "text": "Marek Holub holds the company card that pays for domains, certificates and the monitoring service.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our monitoring service costs 74 euros a month on the plan with 50 checks, of which 31 were in use in June 2026.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Infrastructure spending above 1,500 euros in a month needs the written approval of Ines Carvalho, who manages the budget.",
+   "why": "April's bill came as a surprise to the founders."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The April 2026 infrastructure bill was 420 euros over plan because three load-test machines were left running for twelve days.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Machines created for a load test get the tag `loadtest` and an owner, and the owner deletes them the same evening.",
+   "why": "Forgotten test machines cost us money in April."
+  },
+  {
+   "kind": "fact",
+   "text": "The load test of 21 May reached 14,000 simulated players before the matchmaker's answer time went above 2 seconds.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We plan capacity for 15,000 players online at once by the end of 2026.",
+   "why": "The autumn tournament and the café chain together could push well past the usual Sunday peak."
+  },
+  {
+   "kind": "fact",
+   "text": "Hana Kobayashi is our account manager for Meeple & Bean and visits their flagship café on the first Friday of each month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Meeple & Bean report faults through their operations lead, Gareth Pugh, and not through the individual cafés.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Eleven Meeple & Bean tablets showed a blank lobby screen on 19 May because their system web view had not been updated since 2024.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "For a tablet fault at a café, ask first for the app version and the web view version, both shown under Settings, About.",
+   "why": "Most café cases so far came down to an outdated one."
+  },
+  {
+   "kind": "constraint",
+   "text": "Meeple & Bean do not allow app updates on their tablets between Friday 16:00 and Sunday midnight local time.",
+   "why": "Those are their busiest hours."
+  },
+  {
+   "kind": "fact",
+   "text": "Meeple & Bean are invoiced quarterly, with payment due 30 days after the invoice date.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We agreed on 9 June to give Meeple & Bean a test build ten days before each larger app update.",
+   "why": "Their staff found the May fault only after customers had."
+  },
+  {
+   "kind": "fact",
+   "text": "The office has two 10-inch tablets of the same model as the café ones, kept in the grey cabinet for reproducing support cases.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Sign a test device out on the sheet inside the grey cabinet and bring it back charged.",
+   "why": "One tablet was missing for a week in June."
+  },
+  {
+   "kind": "fact",
+   "text": "The library network of Tampere joined as a customer on 1 June 2026 with 18 public terminals.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The Tampere libraries require that their terminals keep no player signed in after ten minutes without input.",
+   "why": "The terminals are shared by the public."
+  },
+  {
+   "kind": "fact",
+   "text": "Our contact at the Tampere libraries is Aino Lehtonen, who prefers e-mail to phone calls.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The Tampere terminals could not connect on 4 June because the library firewall blocked WebSocket upgrade requests.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before onboarding an institutional customer, send them the network checklist and have their IT confirm that outbound WebSocket connections on port 443 work.",
+   "why": "Tampere lost three days to a firewall."
+  },
+  {
+   "kind": "fact",
+   "text": "Samuel Okafor joined on 15 June 2026 as the second person for server operations.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "On-call duty rotates weekly between Marek Holub, Samuel Okafor and Dovile Petraitė, with the handover on Monday at 09:00.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "From 1 July the person on call receives 150 euros for each week of duty.",
+   "why": "Three people carry the nights and it had been unpaid."
+  },
+  {
+   "kind": "constraint",
+   "text": "Whoever is on call has to acknowledge an alert within 15 minutes.",
+   "why": "After that the alert goes to the next person in the rotation."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Nobody was woken by the disk alert of 27 June because the on-call phone had been left on do-not-disturb.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "At each on-call handover, send a test alert and confirm that the on-call phone rings.",
+   "why": "A silenced phone swallowed an alert in June."
+  },
+  {
+   "kind": "fact",
+   "text": "The on-call phone is a refurbished Fairphone with its own SIM, and its charger lives at the desk by the window.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Players could not log in for 47 minutes on 2 July because the TLS certificate of the API had expired and the renewal job had been failing silently since a DNS change.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 3 July an alert fires when any public certificate has fewer than 21 days left.",
+   "why": "The expiry of 2 July gave no warning."
+  },
+  {
+   "kind": "procedure",
+   "text": "After any DNS change, run a dry run of certificate renewal and paste its result into the change ticket.",
+   "why": "A DNS change broke renewal unnoticed."
+  },
+  {
+   "kind": "fact",
+   "text": "Our domains are registered through one registrar account, whose second factor is a hardware key in the office safe.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We bought four YubiKeys on 8 July, two for Marek Holub and two for Samuel Okafor.",
+   "why": "Losing a single phone would have locked us out of the admin accounts."
+  },
+  {
+   "kind": "procedure",
+   "text": "On someone's last working day, their manager works through the offboarding list: e-mail, chat, code repository, help desk, VPN and returned hardware.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Luca Ferri left the company on 31 July 2026, and his laptop was wiped and stored as a spare.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Admin access to any server is only possible over the WireGuard VPN.",
+   "why": "In July the logs showed thousands of password guesses against an open SSH port."
+  },
+  {
+   "kind": "procedure",
+   "text": "New staff ask Samuel Okafor for a VPN profile and send him their public key, never the private one.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The log host is called `sloe` and keeps 14 days of server logs.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Logs from 11 to 12 August are missing because `sloe` ran out of inodes from millions of tiny rotated files.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Log files are now rotated once a day on `sloe` instead of every five minutes.",
+   "why": "The short rotation created more files than the disk could index."
+  },
+  {
+   "kind": "fact",
+   "text": "Error tracking runs on a self-hosted GlitchTip on the machine `damson`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We chose GlitchTip over a paid error tracker in February 2026.",
+   "why": "The paid offer was 26 dollars a month and would have sent player data to another company."
+  },
+  {
+   "kind": "procedure",
+   "text": "On the first Monday of a month, Dovile Petraitė restores one backup onto `damson` and notes how long it took.",
+   "why": "A backup that was never restored cannot be trusted."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The backup test of 7 September failed because the decryption key had been changed and the new one was not yet in the password manager.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A changed backup key goes into the team password manager before the first backup is made with it.",
+   "why": "We once had backups that nobody could open."
+  },
+  {
+   "kind": "fact",
+   "text": "The team password manager is Bitwarden, with 14 paid users as of September 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 14 September we postponed the second live region, planned for autumn, to 2027.",
+   "why": "Its estimated 900 euros a month was not justified by the number of players far from us."
+  },
+  {
+   "kind": "fact",
+   "text": "The autumn tournament on 17 and 18 October drew 1,240 entrants, our largest event of 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "For a tournament with more than 500 entrants, a second person is on call from one hour before the start until the final ends.",
+   "why": "One person cannot watch the servers and answer organisers at once."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Round two of the autumn tournament started 12 minutes late because an organiser uploaded the player list twice and the duplicates had to be removed by hand.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Tournament organisers reach us during events on a phone line that Priya Nandakumar forwards to whoever is on support.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We charge event organisers a flat 200 euros for tournaments above 256 entrants from 1 November.",
+   "why": "Large events need a person standing by."
+  },
+  {
+   "kind": "fact",
+   "text": "The board game club federation of Slovenia runs a monthly online league with us, with about 180 members.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The Slovenian federation needs the league results by the second working day of the following month.",
+   "why": "They publish their national ranking on the third."
+  },
+  {
+   "kind": "procedure",
+   "text": "For a refund request, support checks the purchase in the payment provider's dashboard and refunds up to 50 euros without asking anyone.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Card payments for premium memberships go through Mollie.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Forty-three players were charged twice on 1 September because the payment webhook was processed again after a server restart.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After a billing fault, support writes to every affected player before they have to ask, and states the date of the refund.",
+   "why": "The September double charge brought fewer complaints where we wrote first."
+  },
+  {
+   "kind": "fact",
+   "text": "A premium membership costs 3.50 euros a month or 35 euros a year as of October 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We decided on 5 October not to show advertisements in the game.",
+   "why": "The expected 600 euros a month was not worth losing the café and library customers."
+  },
+  {
+   "kind": "constraint",
+   "text": "The library and café accounts must never be offered in-app purchases.",
+   "why": "Both contracts forbid selling to their visitors."
+  },
+  {
+   "kind": "fact",
+   "text": "The office moved on 24 August to the third floor of the same building, with six desks and one meeting room more.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The office had no network on the morning of 25 August because the new switch was plugged into a socket controlled by the light switch.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The last person to leave the office closes the kitchen window and sets the alarm, whose code is in the password manager.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office router and switch sit on a UPS that lasted 22 minutes in the test of 2 September.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Test the office UPS twice a year, in March and September, and record how long it holds.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Developers get a 14-inch laptop with 32 GB of RAM, replaced after four years.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We stopped buying 16 GB laptops in May 2026.",
+   "why": "Running the whole server stack with a simulator made them swap."
+  },
+  {
+   "kind": "procedure",
+   "text": "A broken laptop goes to Ines Carvalho, who hands out the spare and arranges the repair.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office coffee machine is serviced every quarter, and the contract costs 45 euros a visit.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team meets in person for two days every spring and autumn, and the autumn 2026 meeting was on 8 and 9 October in Ljubljana.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "At the October meeting we ranked reconnect handling above new games for the first quarter of 2027.",
+   "why": "Dropped connections were the largest group of support cases in September."
+  },
+  {
+   "kind": "fact",
+   "text": "Support cases about dropped games fell from 96 in September to 41 in November 2026.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Players on one Austrian mobile carrier were disconnected every few minutes in September because the carrier's address translation moved them to a new IP mid-game.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "For a disconnect complaint, ask for the player's network type, carrier and the time of the drop with time zone before searching the logs.",
+   "why": "Without the time zone we often searched the wrong hour."
+  },
+  {
+   "kind": "fact",
+   "text": "A player in Chile reported on 11 November that invites arrived only after restarting the app; the cause was the phone's battery saver.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When notifications do not arrive on an Android phone, support first has the player exempt the app from battery optimisation.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Oksana Reid and Marek Holub hold a half-hour call on delivery figures every other month.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Push notifications were delayed by up to 20 minutes on 23 October because of a backlog on Pigeonry's side, which they confirmed in writing the next day.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If notifications are late, check Pigeonry's status page before restarting anything of ours.",
+   "why": "On 23 October we lost half an hour restarting healthy services."
+  },
+  {
+   "kind": "fact",
+   "text": "Our publisher contact at Oakhollow is Declan Moss, who must approve any Harbour Lords artwork used in marketing.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Oakhollow asks for ten working days to approve marketing material.",
+   "why": "The summer banner went out late because we sent it three days ahead."
+  },
+  {
+   "kind": "procedure",
+   "text": "Ines Carvalho sends Oakhollow the monthly Harbour Lords play figures by the tenth of the following month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The highest number of Harbour Lords tables at once in 2026 was 1,310, during the autumn tournament weekend.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "An alert to support was set up in October for when Harbour Lords passes 1,700 tables.",
+   "why": "It leaves time to react before the licensed maximum."
+  },
+  {
+   "kind": "fact",
+   "text": "The translation agency Verbatim Nord handles our help pages and charges 0.14 euros a word.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Status page updates during an outage are written by the support person, not by the one fixing the fault, and renewed every 30 minutes.",
+   "why": "On 2 July the page stayed silent while everyone debugged."
+  },
+  {
+   "kind": "procedure",
+   "text": "Within three working days of an outage longer than 15 minutes, the person who was on call writes a review without naming anyone as at fault.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The café contract promises 99.5 percent availability per calendar month, with a credit of 10 percent of the fee if we miss it.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Availability was 99.93 percent in October 2026 and 99.71 percent in November 2026.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The server was unreachable for 34 minutes on 17 November because a kernel update rebooted it and the service had not been enabled to start on boot.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After setting up a new machine, reboot it once and check that all services come back before it takes traffic.",
+   "why": "A service that did not start on boot caused the November outage."
+  },
+  {
+   "kind": "decision",
+   "text": "Since 19 November automatic reboots are off, and Samuel Okafor patches machines one at a time on the second Wednesday of the month.",
+   "why": "An unplanned reboot took the service down."
+  },
+  {
+   "kind": "constraint",
+   "text": "Because lobbies and the queue are held in memory, a restart drops every waiting player, so planned restarts are announced in the app 30 minutes ahead.",
+   "why": "Players complained when lobbies vanished without warning."
+  },
+  {
+   "kind": "fact",
+   "text": "Memory use of the lobby server is about 1.8 GB at the Sunday peak on a machine with 8 GB, measured in November 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will not run the server on a managed Kubernetes cluster in 2027.",
+   "why": "Three operators cannot justify the upkeep for a service this small."
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a deployment, the release captain checks that no tournament is scheduled for the next two hours.",
+   "why": "A restart during a round would drop the tables' lobbies."
+  },
+  {
+   "kind": "procedure",
+   "text": "If a new release raises the error rate in its first 15 minutes, redeploy the previous build first and investigate afterwards.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A deployment to staging takes about 6 minutes, most of it spent building the container image.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "No deployments to live servers are made from 21 December 2026 to 3 January 2027, except to fix an outage or a security hole.",
+   "why": "Too few people are in to handle a bad release."
+  },
+  {
+   "kind": "fact",
+   "text": "Dovile Petraitė is on call over Christmas week, from 21 to 28 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office is closed from 24 December 2026 to 1 January 2027, and support answers only outage and payment cases in that time.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Infrastructure cost 1,180 euros in November 2026, the largest item being the servers at 690 euros.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The 2027 infrastructure budget was set at 16,000 euros on 2 December.",
+   "why": "It covers current spending plus a second region in the second half of the year."
+  },
+  {
+   "kind": "procedure",
+   "text": "Ines Carvalho reviews all recurring subscriptions every January and June and cancels those without a named owner.",
+   "why": "In June 2026 we found two tools nobody had opened since winter."
+  },
+  {
+   "kind": "fact",
+   "text": "The June 2026 subscription review saved 112 euros a month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A player's request for a copy of their data goes to Priya Nandakumar, and nine such requests arrived in 2026 up to 1 December.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "A request to see or delete personal data has to be answered within one month.",
+   "why": "The GDPR sets that limit."
+  },
+  {
+   "kind": "procedure",
+   "text": "A security report from outside is acknowledged within two working days and passed to Samuel Okafor.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Invite links opened a blank page for some café users on 30 November because the tablets' clocks were set a year back and they rejected our certificate.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A volunteer group of 12 beta testers gets new builds a week early and reports in the channel `#beta-tables`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will attend the SPIEL fair in Essen in 2027 with a shared stand, budgeted at 3,200 euros.",
+   "why": "Most of our publisher contacts are there."
+  }
+ ]
+}

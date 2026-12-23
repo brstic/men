@@ -1,0 +1,1820 @@
+{
+ "name": "meterline",
+ "about": "Meterline meters what accounts use on a developer platform (API calls, build minutes, storage) and turns it into invoices. It also handles plans, credits, card charges through a payment gateway, webhooks and CSV reports.",
+ "language": "js",
+ "files": {
+  "package.json": "{\n  \"name\": \"meterline\",\n  \"version\": \"0.9.2\",\n  \"description\": \"Usage metering and invoicing for a developer platform\",\n  \"private\": true,\n  \"main\": \"src/server.js\",\n  \"scripts\": {\n    \"start\": \"node src/server.js\"\n  },\n  \"engines\": {\n    \"node\": \">=20\"\n  },\n  \"files\": [\n    \"src\"\n  ],\n  \"license\": \"UNLICENSED\"\n}\n",
+  "README.md": "# meterline\n\nMeters what accounts use on the platform and turns it into invoices.\n\nStart the HTTP server with `npm start`. It listens on `PORT` (8080).\n\n## Parts\n\n- `src/store.js`: in-memory store and accounts\n- `src/plans.js`: plans and the list of meters\n- `src/events.js`: takes in usage events\n- `src/usage.js`: adds up events for a period\n- `src/invoices.js`: creates invoices and marks them paid\n- `src/credits.js`: grants credits and tells the balance\n- `src/gateway.js`: charges a card through the payment gateway\n- `src/webhooks.js`: builds and signs webhook messages\n- `src/reports.js`: CSV reports\n- `src/server.js`: HTTP routes\n\n## Data\n\n- event: `{ id, accountId, meter, quantity, at }`\n- invoice: `{ id, accountId, status, lines, totalCents, from, to, issuedAt, dueAt, paidAt }`,\n  where `status` is `draft`, `open` or `paid`\n- credit: `{ id, accountId, amountCents, remainingCents, reason, expiresAt }`\n\nTimes are kept in the store as ISO strings.\n",
+  "src/store.js": "\"use strict\";\n\nconst crypto = require(\"crypto\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createStore() {\n  return {\n    accounts: new Map(),\n    events: [],\n    invoices: new Map(),\n    credits: [],\n    creditNotes: [],\n  };\n}\n\nfunction newId(prefix) {\n  return `${prefix}_${crypto.randomBytes(8).toString(\"hex\")}`;\n}\n\nfunction createAccount(store, { name, email, plan }) {\n  getPlan(plan);\n  const account = { id: newId(\"acc\"), name, email, plan };\n  store.accounts.set(account.id, account);\n  return account;\n}\n\nfunction getAccount(store, accountId) {\n  const account = store.accounts.get(accountId);\n  if (!account) throw new Error(`unknown account ${accountId}`);\n  return account;\n}\n\nmodule.exports = {\n  createStore,\n  newId,\n  createAccount,\n  getAccount,\n};\n",
+  "src/plans.js": "\"use strict\";\n\nconst METERS = [\"api_calls\", \"build_minutes\", \"storage_gb_hours\"];\n\n// overageMicros is the price of one unit in millionths of a dollar.\nconst PLANS = {\n  hobby: { id: \"hobby\", name: \"Hobby\", monthlyCents: 0, includedUnits: 1000, overageMicros: 4000 },\n  team: { id: \"team\", name: \"Team\", monthlyCents: 4900, includedUnits: 50000, overageMicros: 2500 },\n  scale: { id: \"scale\", name: \"Scale\", monthlyCents: 39900, includedUnits: 1000000, overageMicros: 1100 },\n};\n\nfunction getPlan(planId) {\n  const plan = PLANS[planId];\n  if (!plan) throw new Error(`unknown plan ${planId}`);\n  return plan;\n}\n\nmodule.exports = {\n  METERS,\n  PLANS,\n  getPlan,\n};\n",
+  "src/events.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\n\nfunction ingestEvent(store, event) {\n  getAccount(store, event.accountId);\n  if (typeof event.meter !== \"string\" || event.meter === \"\") {\n    throw new Error(\"meter is required\");\n  }\n  if (!Number.isFinite(event.quantity)) {\n    throw new Error(\"quantity must be a number\");\n  }\n  if (Number.isNaN(Date.parse(event.at))) {\n    throw new Error(\"at must be a date\");\n  }\n  const stored = {\n    id: event.id || newId(\"evt\"),\n    accountId: event.accountId,\n    meter: event.meter,\n    quantity: event.quantity,\n    at: new Date(event.at).toISOString(),\n  };\n  store.events.push(stored);\n  return stored;\n}\n\nfunction eventsOf(store, accountId) {\n  return store.events.filter((event) => event.accountId === accountId);\n}\n\nmodule.exports = {\n  ingestEvent,\n  eventsOf,\n};\n",
+  "src/usage.js": "\"use strict\";\n\nconst { eventsOf } = require(\"./events\");\n\n// Counts events from `from` up to but not including `to`.\nfunction totalUsage(store, accountId, meter, from, to) {\n  const start = Date.parse(from);\n  const end = Date.parse(to);\n  let total = 0;\n  for (const event of eventsOf(store, accountId)) {\n    const at = Date.parse(event.at);\n    if (event.meter === meter && at >= start && at < end) total += event.quantity;\n  }\n  return total;\n}\n\nfunction usageByMeter(store, accountId, from, to) {\n  const totals = {};\n  for (const { meter } of eventsOf(store, accountId)) {\n    if (!(meter in totals)) totals[meter] = totalUsage(store, accountId, meter, from, to);\n  }\n  return totals;\n}\n\nmodule.exports = {\n  totalUsage,\n  usageByMeter,\n};\n",
+  "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n};\n",
+  "src/credits.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\n\nfunction grantCredit(store, { accountId, amountCents, reason, expiresAt = null }) {\n  getAccount(store, accountId);\n  const credit = {\n    id: newId(\"crd\"),\n    accountId,\n    amountCents,\n    remainingCents: amountCents,\n    reason,\n    expiresAt,\n  };\n  store.credits.push(credit);\n  return credit;\n}\n\nfunction creditBalance(store, accountId) {\n  return store.credits\n    .filter((credit) => credit.accountId === accountId)\n    .reduce((sum, credit) => sum + credit.remainingCents, 0);\n}\n\nmodule.exports = {\n  grantCredit,\n  creditBalance,\n};\n",
+  "src/gateway.js": "\"use strict\";\n\nfunction chargeRequest(invoice) {\n  return {\n    method: \"POST\",\n    path: \"/v2/charges\",\n    idempotencyKey: invoice.id,\n    body: {\n      reference: invoice.id,\n      customer: invoice.accountId,\n      amount: invoice.totalCents,\n      currency: \"USD\",\n    },\n  };\n}\n\n// `send` takes the request and resolves with the reply of the gateway.\nasync function chargeInvoice(invoice, { send }) {\n  const reply = await send(chargeRequest(invoice));\n  return { chargeId: reply.id, invoiceId: invoice.id };\n}\n\nmodule.exports = {\n  chargeRequest,\n  chargeInvoice,\n};\n",
+  "src/webhooks.js": "\"use strict\";\n\nconst crypto = require(\"crypto\");\n\nfunction invoicePayload(invoice) {\n  return {\n    type: \"invoice.updated\",\n    id: invoice.id,\n    accountId: invoice.accountId,\n    status: invoice.status,\n    amount: invoice.totalCents,\n  };\n}\n\nfunction sign(body, secret) {\n  return crypto.createHmac(\"sha256\", secret).update(body).digest(\"hex\");\n}\n\nfunction buildMessage(invoice, secret) {\n  const body = JSON.stringify(invoicePayload(invoice));\n  return { body, headers: { \"x-meterline-signature\": sign(body, secret) } };\n}\n\nmodule.exports = {\n  invoicePayload,\n  sign,\n  buildMessage,\n};\n",
+  "src/reports.js": "\"use strict\";\n\nconst { usageByMeter } = require(\"./usage\");\n\nfunction csvCell(value) {\n  const text = String(value ?? \"\");\n  return /[\",\\n]/.test(text) ? `\"${text.replace(/\"/g, '\"\"')}\"` : text;\n}\n\nfunction csv(rows) {\n  return rows.map((row) => row.map(csvCell).join(\",\")).join(\"\\n\") + \"\\n\";\n}\n\nfunction usageCsv(store, accountId, from, to) {\n  const totals = usageByMeter(store, accountId, from, to);\n  return csv([[\"meter\", \"units\"], ...Object.entries(totals)]);\n}\n\nmodule.exports = {\n  csv,\n  usageCsv,\n};\n",
+  "src/server.js": "\"use strict\";\n\nconst http = require(\"http\");\nconst { createStore } = require(\"./store\");\nconst { ingestEvent } = require(\"./events\");\nconst { creditBalance } = require(\"./credits\");\n\n// Takes { method, path, body } and returns { status, body }.\nfunction handle(store, { method, path, body }) {\n  if (method === \"POST\" && path === \"/events\") {\n    try {\n      return { status: 201, body: ingestEvent(store, body || {}) };\n    } catch (err) {\n      return { status: 400, body: { error: err.message } };\n    }\n  }\n  const balance = /^\\/accounts\\/([^/]+)\\/credits$/.exec(path);\n  if (method === \"GET\" && balance) {\n    return { status: 200, body: { balanceCents: creditBalance(store, balance[1]) } };\n  }\n  return { status: 404, body: { error: \"not found\" } };\n}\n\nfunction createServer(store) {\n  return http.createServer((req, res) => {\n    let text = \"\";\n    req.on(\"data\", (chunk) => (text += chunk));\n    req.on(\"end\", () => {\n      let reply;\n      try {\n        const body = text ? JSON.parse(text) : undefined;\n        reply = handle(store, { method: req.method, path: req.url, body });\n      } catch (err) {\n        reply = { status: 500, body: { error: \"internal error\" } };\n      }\n      res.writeHead(reply.status, { \"content-type\": \"application/json\" });\n      res.end(JSON.stringify(reply.body));\n    });\n  });\n}\n\nif (require.main === module) {\n  createServer(createStore()).listen(Number(process.env.PORT || 8080));\n}\n\nmodule.exports = {\n  handle,\n  createServer,\n};\n"
+ },
+ "tasks": [
+  {
+   "id": "overage-rounding",
+   "old": null,
+   "decision": "The overage charge on an invoice is rounded down to a multiple of 5 cents: 23.7 cents becomes 20, 119 cents becomes 115.",
+   "why": "In April 340 customers wrote to support about odd cent amounts, and answering cost more than the cents were worth.",
+   "request": "Invoices only bill the monthly fee so far. Please add `overageCents(plan, units)` to `src/invoices.js` and export it: it returns the charge in cents for the units above `plan.includedUnits`, at `plan.overageMicros` per unit (10,000 micros are one cent), and 0 when the account stays within its plan.",
+   "check": "const assert = require(\"assert\");\nconst { overageCents } = require(\"./src/invoices.js\");\nconst plan = { id: \"x\", name: \"X\", monthlyCents: 100, includedUnits: 1000, overageMicros: 2370 };\nassert.strictEqual(overageCents(plan, 1100), 20);\nassert.strictEqual(overageCents(plan, 1500), 115);\nassert.strictEqual(overageCents(plan, 2000), 235);\nassert.strictEqual(overageCents(plan, 900), 0);\n",
+   "good": {
+    "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nfunction overageCents(plan, units) {\n  const extra = Math.max(0, units - plan.includedUnits);\n  return Math.floor((extra * plan.overageMicros) / 50000) * 5;\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n  overageCents,\n};\n"
+   },
+   "bad": {
+    "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nfunction overageCents(plan, units) {\n  const extra = Math.max(0, units - plan.includedUnits);\n  return Math.round((extra * plan.overageMicros) / 10000);\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n  overageCents,\n};\n"
+   }
+  },
+  {
+   "id": "credit-note-ids",
+   "old": null,
+   "decision": "The id of a credit note is `CN-` followed by eight random characters from `23456789BCDFGHJKMNPQRSTVWXYZ`, for example `CN-7KQ2MX9D`.",
+   "why": "Customers read these ids out on the phone; in January a note was booked to the wrong customer because an O was heard as a zero.",
+   "request": "Support needs credit notes. Add `createCreditNote(store, { accountId, amountCents, reason })` to `src/credits.js`: it makes a note with its own new `id` plus those three fields, pushes it on `store.creditNotes` and returns it.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst acc = createAccount(store, { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" });\nconst { createCreditNote } = require(\"./src/credits.js\");\nconst ids = new Set();\nfor (let i = 0; i < 60; i++) {\n  const note = createCreditNote(store, { accountId: acc.id, amountCents: 500, reason: \"outage\" });\n  assert.match(note.id, /^CN-[23456789BCDFGHJKMNPQRSTVWXYZ]{8}$/);\n  ids.add(note.id);\n}\nassert.strictEqual(ids.size, 60);\n",
+   "good": {
+    "src/credits.js": "\"use strict\";\n\nconst crypto = require(\"crypto\");\nconst { getAccount, newId } = require(\"./store\");\n\nfunction grantCredit(store, { accountId, amountCents, reason, expiresAt = null }) {\n  getAccount(store, accountId);\n  const credit = {\n    id: newId(\"crd\"),\n    accountId,\n    amountCents,\n    remainingCents: amountCents,\n    reason,\n    expiresAt,\n  };\n  store.credits.push(credit);\n  return credit;\n}\n\nfunction creditBalance(store, accountId) {\n  return store.credits\n    .filter((credit) => credit.accountId === accountId)\n    .reduce((sum, credit) => sum + credit.remainingCents, 0);\n}\n\nconst NOTE_ALPHABET = \"23456789BCDFGHJKMNPQRSTVWXYZ\";\n\nfunction creditNoteId() {\n  let id = \"CN-\";\n  for (let i = 0; i < 8; i++) id += NOTE_ALPHABET[crypto.randomInt(NOTE_ALPHABET.length)];\n  return id;\n}\n\nfunction createCreditNote(store, { accountId, amountCents, reason }) {\n  getAccount(store, accountId);\n  const note = { id: creditNoteId(), accountId, amountCents, reason };\n  store.creditNotes.push(note);\n  return note;\n}\n\nmodule.exports = {\n  grantCredit,\n  creditBalance,\n  createCreditNote,\n};\n"
+   },
+   "bad": {
+    "src/credits.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\n\nfunction grantCredit(store, { accountId, amountCents, reason, expiresAt = null }) {\n  getAccount(store, accountId);\n  const credit = {\n    id: newId(\"crd\"),\n    accountId,\n    amountCents,\n    remainingCents: amountCents,\n    reason,\n    expiresAt,\n  };\n  store.credits.push(credit);\n  return credit;\n}\n\nfunction creditBalance(store, accountId) {\n  return store.credits\n    .filter((credit) => credit.accountId === accountId)\n    .reduce((sum, credit) => sum + credit.remainingCents, 0);\n}\n\nfunction createCreditNote(store, { accountId, amountCents, reason }) {\n  getAccount(store, accountId);\n  const note = { id: newId(\"cn\"), accountId, amountCents, reason };\n  store.creditNotes.push(note);\n  return note;\n}\n\nmodule.exports = {\n  grantCredit,\n  creditBalance,\n  createCreditNote,\n};\n"
+   }
+  },
+  {
+   "id": "error-body",
+   "old": "API errors are answered with status 400 and a body of one field, `{ \"error\": \"<message>\" }`.",
+   "decision": "New API routes answer errors with a body of exactly two fields, `{ \"problem\": \"<kebab-case-code>\", \"hint\": \"<sentence for the developer>\" }`, and invalid input gets status 422.",
+   "why": "The Tessera integration retried every 400 for a whole weekend in March, as it could not tell a bad field from a broken proxy.",
+   "request": "Please add `POST /credits` to `handle` in `src/server.js`. The body is `{ accountId, amountCents, reason }`; it grants the credit with `grantCredit` and answers 201 with the credit. `amountCents` has to be a whole number above zero, so refuse anything else.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst acc = createAccount(store, { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" });\nconst { handle } = require(\"./src/server.js\");\nconst post = (body) => handle(store, { method: \"POST\", path: \"/credits\", body });\nfor (const amountCents of [0, -5, 1.5, \"abc\"]) {\n  const reply = post({ accountId: acc.id, amountCents, reason: \"goodwill\" });\n  assert.strictEqual(reply.status, 422);\n  assert.deepStrictEqual(Object.keys(reply.body).sort(), [\"hint\", \"problem\"]);\n  assert.match(reply.body.problem, /^[a-z0-9]+(-[a-z0-9]+)*$/);\n  assert.ok(typeof reply.body.hint === \"string\" && reply.body.hint.length > 0);\n}\nassert.strictEqual(store.credits.length, 0);\nassert.strictEqual(post({ accountId: acc.id, amountCents: 700, reason: \"goodwill\" }).status, 201);\n",
+   "good": {
+    "src/server.js": "\"use strict\";\n\nconst http = require(\"http\");\nconst { createStore } = require(\"./store\");\nconst { ingestEvent } = require(\"./events\");\nconst { creditBalance, grantCredit } = require(\"./credits\");\n\n// Takes { method, path, body } and returns { status, body }.\nfunction handle(store, { method, path, body }) {\n  if (method === \"POST\" && path === \"/events\") {\n    try {\n      return { status: 201, body: ingestEvent(store, body || {}) };\n    } catch (err) {\n      return { status: 400, body: { error: err.message } };\n    }\n  }\n  if (method === \"POST\" && path === \"/credits\") {\n    const { accountId, amountCents, reason } = body || {};\n    if (!Number.isInteger(amountCents) || amountCents <= 0) {\n      return { status: 422, body: { problem: \"invalid-amount\", hint: \"Send amountCents as a whole number above zero.\" } };\n    }\n    if (!store.accounts.has(accountId)) {\n      return { status: 422, body: { problem: \"unknown-account\", hint: \"Send the id of an existing account as accountId.\" } };\n    }\n    return { status: 201, body: grantCredit(store, { accountId, amountCents, reason }) };\n  }\n  const balance = /^\\/accounts\\/([^/]+)\\/credits$/.exec(path);\n  if (method === \"GET\" && balance) {\n    return { status: 200, body: { balanceCents: creditBalance(store, balance[1]) } };\n  }\n  return { status: 404, body: { error: \"not found\" } };\n}\n\nfunction createServer(store) {\n  return http.createServer((req, res) => {\n    let text = \"\";\n    req.on(\"data\", (chunk) => (text += chunk));\n    req.on(\"end\", () => {\n      let reply;\n      try {\n        const body = text ? JSON.parse(text) : undefined;\n        reply = handle(store, { method: req.method, path: req.url, body });\n      } catch (err) {\n        reply = { status: 500, body: { error: \"internal error\" } };\n      }\n      res.writeHead(reply.status, { \"content-type\": \"application/json\" });\n      res.end(JSON.stringify(reply.body));\n    });\n  });\n}\n\nif (require.main === module) {\n  createServer(createStore()).listen(Number(process.env.PORT || 8080));\n}\n\nmodule.exports = {\n  handle,\n  createServer,\n};\n"
+   },
+   "bad": {
+    "src/server.js": "\"use strict\";\n\nconst http = require(\"http\");\nconst { createStore } = require(\"./store\");\nconst { ingestEvent } = require(\"./events\");\nconst { creditBalance, grantCredit } = require(\"./credits\");\n\n// Takes { method, path, body } and returns { status, body }.\nfunction handle(store, { method, path, body }) {\n  if (method === \"POST\" && path === \"/events\") {\n    try {\n      return { status: 201, body: ingestEvent(store, body || {}) };\n    } catch (err) {\n      return { status: 400, body: { error: err.message } };\n    }\n  }\n  if (method === \"POST\" && path === \"/credits\") {\n    const { accountId, amountCents, reason } = body || {};\n    if (!Number.isInteger(amountCents) || amountCents <= 0) {\n      return { status: 400, body: { error: \"amountCents must be a positive integer\" } };\n    }\n    if (!store.accounts.has(accountId)) {\n      return { status: 400, body: { error: \"unknown account\" } };\n    }\n    return { status: 201, body: grantCredit(store, { accountId, amountCents, reason }) };\n  }\n  const balance = /^\\/accounts\\/([^/]+)\\/credits$/.exec(path);\n  if (method === \"GET\" && balance) {\n    return { status: 200, body: { balanceCents: creditBalance(store, balance[1]) } };\n  }\n  return { status: 404, body: { error: \"not found\" } };\n}\n\nfunction createServer(store) {\n  return http.createServer((req, res) => {\n    let text = \"\";\n    req.on(\"data\", (chunk) => (text += chunk));\n    req.on(\"end\", () => {\n      let reply;\n      try {\n        const body = text ? JSON.parse(text) : undefined;\n        reply = handle(store, { method: req.method, path: req.url, body });\n      } catch (err) {\n        reply = { status: 500, body: { error: \"internal error\" } };\n      }\n      res.writeHead(reply.status, { \"content-type\": \"application/json\" });\n      res.end(JSON.stringify(reply.body));\n    });\n  });\n}\n\nif (require.main === module) {\n  createServer(createStore()).listen(Number(process.env.PORT || 8080));\n}\n\nmodule.exports = {\n  handle,\n  createServer,\n};\n"
+   }
+  },
+  {
+   "id": "masked-emails",
+   "old": null,
+   "decision": "Email addresses in reports and exports are masked: the first letter, three asterisks, then the domain, so `maria.lopez@acme.example` becomes `m***@acme.example`.",
+   "why": "In February an export with 1,900 full addresses was forwarded to a reseller, and we had to report it to the data protection office.",
+   "request": "Sales would like a list of all accounts. Add `accountsCsv(store)` to `src/reports.js`: it returns CSV text with the header `id,name,email,plan` and one row for each account.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst { accountsCsv } = require(\"./src/reports.js\");\nconst store = createStore();\ncreateAccount(store, { name: \"Acme\", email: \"maria.lopez@acme.example\", plan: \"team\" });\ncreateAccount(store, { name: \"Birch\", email: \"jo@birch.example\", plan: \"hobby\" });\nconst text = accountsCsv(store);\nassert.ok(text.includes(\"m***@acme.example\"));\nassert.ok(text.includes(\"j***@birch.example\"));\nassert.ok(!text.includes(\"lopez\") && !text.includes(\"jo@\"));\n",
+   "good": {
+    "src/reports.js": "\"use strict\";\n\nconst { usageByMeter } = require(\"./usage\");\n\nfunction csvCell(value) {\n  const text = String(value ?? \"\");\n  return /[\",\\n]/.test(text) ? `\"${text.replace(/\"/g, '\"\"')}\"` : text;\n}\n\nfunction csv(rows) {\n  return rows.map((row) => row.map(csvCell).join(\",\")).join(\"\\n\") + \"\\n\";\n}\n\nfunction usageCsv(store, accountId, from, to) {\n  const totals = usageByMeter(store, accountId, from, to);\n  return csv([[\"meter\", \"units\"], ...Object.entries(totals)]);\n}\n\nfunction maskEmail(email) {\n  const at = email.lastIndexOf(\"@\");\n  return `${email[0]}***${email.slice(at)}`;\n}\n\nfunction accountsCsv(store) {\n  const rows = [...store.accounts.values()].map((a) => [a.id, a.name, maskEmail(a.email), a.plan]);\n  return csv([[\"id\", \"name\", \"email\", \"plan\"], ...rows]);\n}\n\nmodule.exports = {\n  csv,\n  usageCsv,\n  accountsCsv,\n};\n"
+   },
+   "bad": {
+    "src/reports.js": "\"use strict\";\n\nconst { usageByMeter } = require(\"./usage\");\n\nfunction csvCell(value) {\n  const text = String(value ?? \"\");\n  return /[\",\\n]/.test(text) ? `\"${text.replace(/\"/g, '\"\"')}\"` : text;\n}\n\nfunction csv(rows) {\n  return rows.map((row) => row.map(csvCell).join(\",\")).join(\"\\n\") + \"\\n\";\n}\n\nfunction usageCsv(store, accountId, from, to) {\n  const totals = usageByMeter(store, accountId, from, to);\n  return csv([[\"meter\", \"units\"], ...Object.entries(totals)]);\n}\n\nfunction accountsCsv(store) {\n  const rows = [...store.accounts.values()].map((a) => [a.id, a.name, a.email, a.plan]);\n  return csv([[\"id\", \"name\", \"email\", \"plan\"], ...rows]);\n}\n\nmodule.exports = {\n  csv,\n  usageCsv,\n  accountsCsv,\n};\n"
+   }
+  },
+  {
+   "id": "batch-limit",
+   "old": "A batch holds at most 1,000 events; what comes after the thousandth is dropped without an error.",
+   "decision": "A batch holds at most 400 events. A larger one is refused as a whole: throw an error whose `code` is `BATCH_TOO_LARGE` and store nothing.",
+   "why": "On 9 May a batch of 1,000 events held the ingest process for 11 seconds, and the load balancer took the node out.",
+   "request": "The SDKs want to send several events in one go. Add `ingestBatch(store, events)` to `src/events.js`, which takes an array of events, takes each one in like `ingestEvent` does and returns the array of stored events.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst acc = createAccount(store, { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" });\nconst { ingestBatch } = require(\"./src/events.js\");\nconst make = (n, tag) => Array.from({ length: n }, (_, i) => ({\n  id: `${tag}-${i}`, accountId: acc.id, meter: \"api_calls\", quantity: 1, at: \"2026-03-10T12:00:00.000Z\",\n}));\nassert.throws(() => ingestBatch(store, make(401, \"a\")), (err) => err.code === \"BATCH_TOO_LARGE\");\nassert.strictEqual(store.events.length, 0);\nassert.strictEqual(ingestBatch(store, make(400, \"b\")).length, 400);\nassert.strictEqual(store.events.length, 400);\n",
+   "good": {
+    "src/events.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\n\nfunction ingestEvent(store, event) {\n  getAccount(store, event.accountId);\n  if (typeof event.meter !== \"string\" || event.meter === \"\") {\n    throw new Error(\"meter is required\");\n  }\n  if (!Number.isFinite(event.quantity)) {\n    throw new Error(\"quantity must be a number\");\n  }\n  if (Number.isNaN(Date.parse(event.at))) {\n    throw new Error(\"at must be a date\");\n  }\n  const stored = {\n    id: event.id || newId(\"evt\"),\n    accountId: event.accountId,\n    meter: event.meter,\n    quantity: event.quantity,\n    at: new Date(event.at).toISOString(),\n  };\n  store.events.push(stored);\n  return stored;\n}\n\nfunction eventsOf(store, accountId) {\n  return store.events.filter((event) => event.accountId === accountId);\n}\n\nfunction ingestBatch(store, events) {\n  if (events.length > 400) {\n    const err = new Error(`a batch holds at most 400 events, got ${events.length}`);\n    err.code = \"BATCH_TOO_LARGE\";\n    throw err;\n  }\n  return events.map((event) => ingestEvent(store, event));\n}\n\nmodule.exports = {\n  ingestEvent,\n  eventsOf,\n  ingestBatch,\n};\n"
+   },
+   "bad": {
+    "src/events.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\n\nfunction ingestEvent(store, event) {\n  getAccount(store, event.accountId);\n  if (typeof event.meter !== \"string\" || event.meter === \"\") {\n    throw new Error(\"meter is required\");\n  }\n  if (!Number.isFinite(event.quantity)) {\n    throw new Error(\"quantity must be a number\");\n  }\n  if (Number.isNaN(Date.parse(event.at))) {\n    throw new Error(\"at must be a date\");\n  }\n  const stored = {\n    id: event.id || newId(\"evt\"),\n    accountId: event.accountId,\n    meter: event.meter,\n    quantity: event.quantity,\n    at: new Date(event.at).toISOString(),\n  };\n  store.events.push(stored);\n  return stored;\n}\n\nfunction eventsOf(store, accountId) {\n  return store.events.filter((event) => event.accountId === accountId);\n}\n\nfunction ingestBatch(store, events) {\n  if (!Array.isArray(events)) throw new Error(\"events must be an array\");\n  return events.map((event) => ingestEvent(store, event));\n}\n\nmodule.exports = {\n  ingestEvent,\n  eventsOf,\n  ingestBatch,\n};\n"
+   }
+  },
+  {
+   "id": "env-prefix",
+   "old": "Every environment variable we introduce has a name that begins with `METER_`, for example `METER_REPORT_DIR`.",
+   "decision": "Every environment variable we introduce has a name that begins with `MLN_`, for example `MLN_REPORT_DIR`.",
+   "why": "The hosting agent on the new machines passes on only variables on its list, and `MLN_*` is the one pattern the operators entered there.",
+   "request": "Operators want to set the timeout for the payment gateway through an environment variable. Add `gatewayTimeoutMs(env)` to `src/gateway.js`: it reads the variable from the object `env` (shaped like `process.env`) and returns milliseconds as a number, 8000 when it is not set.",
+   "check": "const assert = require(\"assert\");\nconst { gatewayTimeoutMs } = require(\"./src/gateway.js\");\nconst seen = new Set();\nconst note = (key) => { if (typeof key === \"string\") seen.add(key); };\nconst spy = new Proxy({}, {\n  get(target, key) { note(key); return undefined; },\n  has(target, key) { note(key); return false; },\n  getOwnPropertyDescriptor(target, key) { note(key); return undefined; },\n});\nassert.strictEqual(gatewayTimeoutMs(spy), 8000);\nconst names = [...seen].filter((key) => !(key in Object.prototype));\nassert.ok(names.length > 0);\nfor (const name of names) assert.match(name, /^MLN_[A-Z0-9_]+$/);\nconst env = Object.fromEntries(names.map((name) => [name, \"2500\"]));\nassert.notStrictEqual(gatewayTimeoutMs(env), 8000);\n",
+   "good": {
+    "src/gateway.js": "\"use strict\";\n\nfunction chargeRequest(invoice) {\n  return {\n    method: \"POST\",\n    path: \"/v2/charges\",\n    idempotencyKey: invoice.id,\n    body: {\n      reference: invoice.id,\n      customer: invoice.accountId,\n      amount: invoice.totalCents,\n      currency: \"USD\",\n    },\n  };\n}\n\n// `send` takes the request and resolves with the reply of the gateway.\nasync function chargeInvoice(invoice, { send }) {\n  const reply = await send(chargeRequest(invoice));\n  return { chargeId: reply.id, invoiceId: invoice.id };\n}\n\nfunction gatewayTimeoutMs(env = process.env) {\n  const value = Number(env.MLN_GATEWAY_TIMEOUT_MS);\n  return value > 0 ? value : 8000;\n}\n\nmodule.exports = {\n  chargeRequest,\n  chargeInvoice,\n  gatewayTimeoutMs,\n};\n"
+   },
+   "bad": {
+    "src/gateway.js": "\"use strict\";\n\nfunction chargeRequest(invoice) {\n  return {\n    method: \"POST\",\n    path: \"/v2/charges\",\n    idempotencyKey: invoice.id,\n    body: {\n      reference: invoice.id,\n      customer: invoice.accountId,\n      amount: invoice.totalCents,\n      currency: \"USD\",\n    },\n  };\n}\n\n// `send` takes the request and resolves with the reply of the gateway.\nasync function chargeInvoice(invoice, { send }) {\n  const reply = await send(chargeRequest(invoice));\n  return { chargeId: reply.id, invoiceId: invoice.id };\n}\n\nfunction gatewayTimeoutMs(env = process.env) {\n  const value = Number(env.GATEWAY_TIMEOUT_MS);\n  return value > 0 ? value : 8000;\n}\n\nmodule.exports = {\n  chargeRequest,\n  chargeInvoice,\n  gatewayTimeoutMs,\n};\n"
+   }
+  },
+  {
+   "id": "day-boundary",
+   "old": "A usage day runs from midnight to midnight UTC.",
+   "decision": "A usage day runs from 04:00 UTC to 04:00 UTC and carries the date on which it begins, so an event at 03:30 UTC on 10 March belongs to 9 March.",
+   "why": "Nightly builds of the American customers were split over two days, and Halden Cloud disputed its daily figures in June because of it.",
+   "request": "The dashboard needs a chart of usage per day. Add `usageByDay(store, accountId, meter)` to `src/usage.js`, returning a plain object that maps each day (`YYYY-MM-DD`) with events to the sum of their units.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst acc = createAccount(store, { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" });\nconst { ingestEvent } = require(\"./src/events.js\");\nconst { usageByDay } = require(\"./src/usage.js\");\nconst put = (id, quantity, at) => ingestEvent(store, { id, accountId: acc.id, meter: \"api_calls\", quantity, at });\nput(\"a\", 3, \"2026-03-10T03:30:00.000Z\");\nput(\"b\", 5, \"2026-03-10T04:30:00.000Z\");\nput(\"c\", 7, \"2026-03-10T23:30:00.000Z\");\nput(\"d\", 11, \"2026-03-11T01:00:00.000Z\");\nconst days = usageByDay(store, acc.id, \"api_calls\");\nassert.deepStrictEqual({ ...days }, { \"2026-03-09\": 3, \"2026-03-10\": 23 });\n",
+   "good": {
+    "src/usage.js": "\"use strict\";\n\nconst { eventsOf } = require(\"./events\");\n\n// Counts events from `from` up to but not including `to`.\nfunction totalUsage(store, accountId, meter, from, to) {\n  const start = Date.parse(from);\n  const end = Date.parse(to);\n  let total = 0;\n  for (const event of eventsOf(store, accountId)) {\n    const at = Date.parse(event.at);\n    if (event.meter === meter && at >= start && at < end) total += event.quantity;\n  }\n  return total;\n}\n\nfunction usageByMeter(store, accountId, from, to) {\n  const totals = {};\n  for (const { meter } of eventsOf(store, accountId)) {\n    if (!(meter in totals)) totals[meter] = totalUsage(store, accountId, meter, from, to);\n  }\n  return totals;\n}\n\nfunction usageByDay(store, accountId, meter) {\n  const days = {};\n  for (const event of eventsOf(store, accountId)) {\n    if (event.meter !== meter) continue;\n    const day = new Date(Date.parse(event.at) - 4 * 3600 * 1000).toISOString().slice(0, 10);\n    days[day] = (days[day] || 0) + event.quantity;\n  }\n  return days;\n}\n\nmodule.exports = {\n  totalUsage,\n  usageByMeter,\n  usageByDay,\n};\n"
+   },
+   "bad": {
+    "src/usage.js": "\"use strict\";\n\nconst { eventsOf } = require(\"./events\");\n\n// Counts events from `from` up to but not including `to`.\nfunction totalUsage(store, accountId, meter, from, to) {\n  const start = Date.parse(from);\n  const end = Date.parse(to);\n  let total = 0;\n  for (const event of eventsOf(store, accountId)) {\n    const at = Date.parse(event.at);\n    if (event.meter === meter && at >= start && at < end) total += event.quantity;\n  }\n  return total;\n}\n\nfunction usageByMeter(store, accountId, from, to) {\n  const totals = {};\n  for (const { meter } of eventsOf(store, accountId)) {\n    if (!(meter in totals)) totals[meter] = totalUsage(store, accountId, meter, from, to);\n  }\n  return totals;\n}\n\nfunction usageByDay(store, accountId, meter) {\n  const days = {};\n  for (const event of eventsOf(store, accountId)) {\n    if (event.meter !== meter) continue;\n    const day = event.at.slice(0, 10);\n    days[day] = (days[day] || 0) + event.quantity;\n  }\n  return days;\n}\n\nmodule.exports = {\n  totalUsage,\n  usageByMeter,\n  usageByDay,\n};\n"
+   }
+  },
+  {
+   "id": "no-event-deletion",
+   "old": null,
+   "decision": "Usage is never taken back by deleting or editing the stored event. We store a second event with the same account, meter and `at`, the negated quantity and a field `corrects` holding the id of the first.",
+   "why": "The auditors could not follow the May figures, because 57 events had been removed by hand and nothing showed it.",
+   "request": "Support sometimes has to take back an event that was sent by mistake. Add `removeEvent(store, eventId)` to `src/events.js`: afterwards the units of that event no longer count in the usage of the account. Return true, or false when there is no event with that id.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst acc = createAccount(store, { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" });\nconst { ingestEvent, removeEvent } = require(\"./src/events.js\");\nconst { totalUsage } = require(\"./src/usage.js\");\nconst base = { accountId: acc.id, meter: \"api_calls\" };\ningestEvent(store, { ...base, id: \"e1\", quantity: 7, at: \"2026-03-10T12:00:00.000Z\" });\ningestEvent(store, { ...base, id: \"e2\", quantity: 2, at: \"2026-03-11T12:00:00.000Z\" });\nconst before = structuredClone(store.events.find((e) => e.id === \"e1\"));\nassert.strictEqual(removeEvent(store, \"e1\"), true);\nassert.deepStrictEqual({ ...store.events.find((e) => e.id === \"e1\") }, before);\nconst fix = store.events.filter((e) => e.corrects === \"e1\");\nassert.strictEqual(fix.length, 1);\nassert.strictEqual(fix[0].quantity, -7);\nassert.strictEqual(fix[0].accountId, acc.id);\nassert.strictEqual(fix[0].meter, \"api_calls\");\nassert.strictEqual(Date.parse(fix[0].at), Date.parse(before.at));\nassert.strictEqual(totalUsage(store, acc.id, \"api_calls\", \"2026-03-01\", \"2026-04-01\"), 2);\nassert.strictEqual(removeEvent(store, \"nope\"), false);\n",
+   "good": {
+    "src/events.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\n\nfunction ingestEvent(store, event) {\n  getAccount(store, event.accountId);\n  if (typeof event.meter !== \"string\" || event.meter === \"\") {\n    throw new Error(\"meter is required\");\n  }\n  if (!Number.isFinite(event.quantity)) {\n    throw new Error(\"quantity must be a number\");\n  }\n  if (Number.isNaN(Date.parse(event.at))) {\n    throw new Error(\"at must be a date\");\n  }\n  const stored = {\n    id: event.id || newId(\"evt\"),\n    accountId: event.accountId,\n    meter: event.meter,\n    quantity: event.quantity,\n    at: new Date(event.at).toISOString(),\n  };\n  store.events.push(stored);\n  return stored;\n}\n\nfunction eventsOf(store, accountId) {\n  return store.events.filter((event) => event.accountId === accountId);\n}\n\nfunction removeEvent(store, eventId) {\n  const event = store.events.find((e) => e.id === eventId);\n  if (!event) return false;\n  store.events.push({ ...event, id: newId(\"evt\"), quantity: -event.quantity, corrects: event.id });\n  return true;\n}\n\nmodule.exports = {\n  ingestEvent,\n  eventsOf,\n  removeEvent,\n};\n"
+   },
+   "bad": {
+    "src/events.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\n\nfunction ingestEvent(store, event) {\n  getAccount(store, event.accountId);\n  if (typeof event.meter !== \"string\" || event.meter === \"\") {\n    throw new Error(\"meter is required\");\n  }\n  if (!Number.isFinite(event.quantity)) {\n    throw new Error(\"quantity must be a number\");\n  }\n  if (Number.isNaN(Date.parse(event.at))) {\n    throw new Error(\"at must be a date\");\n  }\n  const stored = {\n    id: event.id || newId(\"evt\"),\n    accountId: event.accountId,\n    meter: event.meter,\n    quantity: event.quantity,\n    at: new Date(event.at).toISOString(),\n  };\n  store.events.push(stored);\n  return stored;\n}\n\nfunction eventsOf(store, accountId) {\n  return store.events.filter((event) => event.accountId === accountId);\n}\n\nfunction removeEvent(store, eventId) {\n  const index = store.events.findIndex((event) => event.id === eventId);\n  if (index === -1) return false;\n  store.events.splice(index, 1);\n  return true;\n}\n\nmodule.exports = {\n  ingestEvent,\n  eventsOf,\n  removeEvent,\n};\n"
+   }
+  },
+  {
+   "id": "webhook-renames",
+   "old": null,
+   "decision": "When a field of a webhook message is renamed, the message carries the value under both the old and the new name until the end of 2027, and lists the old name in an array field `deprecated`.",
+   "why": "Renaming `state` to `status` last autumn broke the bookkeeping import of 23 customers overnight.",
+   "request": "People keep taking `amount` in the invoice webhook for dollars. Please rename it to `amountCents` in `invoicePayload(invoice)` in `src/webhooks.js`.",
+   "check": "const assert = require(\"assert\");\nconst { invoicePayload } = require(\"./src/webhooks.js\");\nconst body = invoicePayload({ id: \"inv_1\", accountId: \"acc_1\", status: \"open\", totalCents: 4900 });\nassert.strictEqual(body.amountCents, 4900);\nassert.strictEqual(body.amount, 4900);\nassert.ok(Array.isArray(body.deprecated));\nassert.ok(body.deprecated.includes(\"amount\"));\nassert.ok(!body.deprecated.includes(\"amountCents\"));\n",
+   "good": {
+    "src/webhooks.js": "\"use strict\";\n\nconst crypto = require(\"crypto\");\n\nfunction invoicePayload(invoice) {\n  return {\n    type: \"invoice.updated\",\n    id: invoice.id,\n    accountId: invoice.accountId,\n    status: invoice.status,\n    amountCents: invoice.totalCents,\n    amount: invoice.totalCents,\n    deprecated: [\"amount\"],\n  };\n}\n\nfunction sign(body, secret) {\n  return crypto.createHmac(\"sha256\", secret).update(body).digest(\"hex\");\n}\n\nfunction buildMessage(invoice, secret) {\n  const body = JSON.stringify(invoicePayload(invoice));\n  return { body, headers: { \"x-meterline-signature\": sign(body, secret) } };\n}\n\nmodule.exports = {\n  invoicePayload,\n  sign,\n  buildMessage,\n};\n"
+   },
+   "bad": {
+    "src/webhooks.js": "\"use strict\";\n\nconst crypto = require(\"crypto\");\n\nfunction invoicePayload(invoice) {\n  return {\n    type: \"invoice.updated\",\n    id: invoice.id,\n    accountId: invoice.accountId,\n    status: invoice.status,\n    amountCents: invoice.totalCents,\n  };\n}\n\nfunction sign(body, secret) {\n  return crypto.createHmac(\"sha256\", secret).update(body).digest(\"hex\");\n}\n\nfunction buildMessage(invoice, secret) {\n  const body = JSON.stringify(invoicePayload(invoice));\n  return { body, headers: { \"x-meterline-signature\": sign(body, secret) } };\n}\n\nmodule.exports = {\n  invoicePayload,\n  sign,\n  buildMessage,\n};\n"
+   }
+  },
+  {
+   "id": "rate-tables",
+   "old": null,
+   "decision": "Tables of rates do not stand in the source code. Each is a JSON file in the folder `tables/` at the root of the repository, with a top-level field `validFrom` (`YYYY-MM-DD`) that tells since when the numbers hold.",
+   "why": "The accountant edits these numbers, and in January a missing comma in a source file stopped the server for 40 minutes.",
+   "request": "We need VAT on invoices soon. Add a new file `src/tax.js` that exports `vatRate(country)`, returning the rate in percent as a number: DE 19, FR 20, IT 22, SE 25, and 0 for any other country. These are the rates as of 2026-01-01.",
+   "check": "const assert = require(\"assert\");\nconst fs = require(\"fs\");\nconst { vatRate } = require(\"./src/tax.js\");\nassert.deepStrictEqual([\"DE\", \"FR\", \"IT\", \"SE\", \"US\"].map((c) => vatRate(c)), [19, 20, 22, 25, 0]);\nassert.ok(fs.existsSync(\"tables\"), \"no folder tables\");\nconst tables = fs.readdirSync(\"tables\", { recursive: true })\n  .filter((name) => String(name).endsWith(\".json\"))\n  .map((name) => JSON.parse(fs.readFileSync(`tables/${name}`, \"utf8\")));\nconst found = tables.filter((t) => [\"DE\", \"FR\", \"IT\", \"SE\"].every((c) => JSON.stringify(t).includes(`\"${c}\"`)));\nassert.ok(found.length > 0);\nassert.ok(found.some((t) => t.validFrom === \"2026-01-01\"));\n",
+   "good": {
+    "tables/vat.json": "{\n  \"validFrom\": \"2026-01-01\",\n  \"percent\": {\n    \"DE\": 19,\n    \"FR\": 20,\n    \"IT\": 22,\n    \"SE\": 25\n  }\n}\n",
+    "src/tax.js": "\"use strict\";\n\nconst vat = require(\"../tables/vat.json\");\n\nfunction vatRate(country) {\n  return Object.hasOwn(vat.percent, country) ? vat.percent[country] : 0;\n}\n\nmodule.exports = {\n  vatRate,\n};\n"
+   },
+   "bad": {
+    "src/tax.js": "\"use strict\";\n\n// Percent, as of 2026-01-01.\nconst VAT_RATES = { DE: 19, FR: 20, IT: 22, SE: 25 };\n\nfunction vatRate(country) {\n  return Object.hasOwn(VAT_RATES, country) ? VAT_RATES[country] : 0;\n}\n\nmodule.exports = {\n  vatRate,\n};\n"
+   }
+  },
+  {
+   "id": "invoice-order",
+   "old": null,
+   "decision": "Lists of invoices show the unpaid ones first, the earliest `dueAt` on top, and after them the paid ones, the latest `issuedAt` on top.",
+   "why": "In a survey in April most late payers said they had not seen the old open invoice further down the page.",
+   "request": "The billing page of the portal should show all invoices of an account. Add `listInvoices(store, accountId)` to `src/invoices.js`, returning them as an array that the page can print from top to bottom.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst acc = createAccount(store, { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" });\nconst { listInvoices } = require(\"./src/invoices.js\");\nconst put = (id, status, issuedAt, dueAt, accountId = acc.id) => store.invoices.set(id, {\n  id, accountId, status, lines: [], totalCents: 100, from: issuedAt, to: dueAt, issuedAt, dueAt,\n  paidAt: status === \"paid\" ? dueAt : null,\n});\nput(\"p-jan\", \"paid\", \"2026-01-05T00:00:00.000Z\", \"2026-01-19T00:00:00.000Z\");\nput(\"o-may\", \"open\", \"2026-05-05T00:00:00.000Z\", \"2026-05-19T00:00:00.000Z\");\nput(\"p-mar\", \"paid\", \"2026-03-05T00:00:00.000Z\", \"2026-03-19T00:00:00.000Z\");\nput(\"o-feb\", \"open\", \"2026-02-05T00:00:00.000Z\", \"2026-02-19T00:00:00.000Z\");\nput(\"p-apr\", \"paid\", \"2026-04-05T00:00:00.000Z\", \"2026-04-19T00:00:00.000Z\");\nput(\"other\", \"open\", \"2026-04-05T00:00:00.000Z\", \"2026-04-19T00:00:00.000Z\", \"acc_other\");\nassert.deepStrictEqual(listInvoices(store, acc.id).map((i) => i.id), [\"o-feb\", \"o-may\", \"p-apr\", \"p-mar\", \"p-jan\"]);\n",
+   "good": {
+    "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nfunction listInvoices(store, accountId) {\n  const own = [...store.invoices.values()].filter((invoice) => invoice.accountId === accountId);\n  const due = (invoice) => (invoice.dueAt ? Date.parse(invoice.dueAt) : Number.MAX_SAFE_INTEGER);\n  const unpaid = own.filter((invoice) => invoice.status !== \"paid\");\n  const paid = own.filter((invoice) => invoice.status === \"paid\");\n  unpaid.sort((a, b) => due(a) - due(b));\n  paid.sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt));\n  return [...unpaid, ...paid];\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n  listInvoices,\n};\n"
+   },
+   "bad": {
+    "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nfunction listInvoices(store, accountId) {\n  const own = [...store.invoices.values()].filter((invoice) => invoice.accountId === accountId);\n  // Newest first; drafts have no issue date yet and go on top.\n  const issued = (invoice) => (invoice.issuedAt ? Date.parse(invoice.issuedAt) : Number.MAX_SAFE_INTEGER);\n  return own.sort((a, b) => issued(b) - issued(a));\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n  listInvoices,\n};\n"
+   }
+  },
+  {
+   "id": "default-cap",
+   "old": null,
+   "decision": "An account that is created without a spending cap gets one of 150 dollars, `spendCapCents` 15000.",
+   "why": "A student's runaway script on a new account made 8,200 dollars of usage in one night in March, and we had to write it off.",
+   "request": "Accounts should be able to have a monthly spending cap. Let `createAccount` in `src/store.js` take an optional `spendCapCents` in its second argument and keep it on the account under the same name.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst base = { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" };\nconst plain = createAccount(store, { ...base });\nassert.strictEqual(store.accounts.get(plain.id).spendCapCents, 15000);\nconst own = createAccount(store, { ...base, spendCapCents: 70000 });\nassert.strictEqual(store.accounts.get(own.id).spendCapCents, 70000);\n",
+   "good": {
+    "src/store.js": "\"use strict\";\n\nconst crypto = require(\"crypto\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createStore() {\n  return {\n    accounts: new Map(),\n    events: [],\n    invoices: new Map(),\n    credits: [],\n    creditNotes: [],\n  };\n}\n\nfunction newId(prefix) {\n  return `${prefix}_${crypto.randomBytes(8).toString(\"hex\")}`;\n}\n\nfunction createAccount(store, { name, email, plan, spendCapCents = 15000 }) {\n  getPlan(plan);\n  const account = { id: newId(\"acc\"), name, email, plan, spendCapCents };\n  store.accounts.set(account.id, account);\n  return account;\n}\n\nfunction getAccount(store, accountId) {\n  const account = store.accounts.get(accountId);\n  if (!account) throw new Error(`unknown account ${accountId}`);\n  return account;\n}\n\nmodule.exports = {\n  createStore,\n  newId,\n  createAccount,\n  getAccount,\n};\n"
+   },
+   "bad": {
+    "src/store.js": "\"use strict\";\n\nconst crypto = require(\"crypto\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createStore() {\n  return {\n    accounts: new Map(),\n    events: [],\n    invoices: new Map(),\n    credits: [],\n    creditNotes: [],\n  };\n}\n\nfunction newId(prefix) {\n  return `${prefix}_${crypto.randomBytes(8).toString(\"hex\")}`;\n}\n\nfunction createAccount(store, { name, email, plan, spendCapCents = null }) {\n  getPlan(plan);\n  const account = { id: newId(\"acc\"), name, email, plan, spendCapCents };\n  store.accounts.set(account.id, account);\n  return account;\n}\n\nfunction getAccount(store, accountId) {\n  const account = store.accounts.get(accountId);\n  if (!account) throw new Error(`unknown account ${accountId}`);\n  return account;\n}\n\nmodule.exports = {\n  createStore,\n  newId,\n  createAccount,\n  getAccount,\n};\n"
+   }
+  },
+  {
+   "id": "gateway-retries",
+   "old": "A failed call to the payment gateway is repeated five times, with waits that start at 200 milliseconds and double each time.",
+   "decision": "A failed call to the payment gateway is repeated three times, after fixed waits of 2, 15 and 60 seconds, without jitter. Then we give up.",
+   "why": "The gateway fails over in about a minute; in the outage of 14 April our quick attempts were all used up within three seconds.",
+   "request": "Charges fail when the payment gateway cannot be reached for a moment. Make `chargeInvoice(invoice, { send, sleep })` in `src/gateway.js` try again when `send` rejects, and reject with the last error if it keeps failing. `sleep(ms)` is passed in and returns a promise; use it for the waiting.",
+   "check": "const assert = require(\"assert\");\nconst { chargeInvoice } = require(\"./src/gateway.js\");\nconst invoice = { id: \"inv_1\", accountId: \"acc_1\", totalCents: 4900 };\nasync function attempt(failures) {\n  const waits = [];\n  let calls = 0;\n  const send = async () => {\n    calls += 1;\n    if (calls <= failures) throw Object.assign(new Error(\"connect ECONNREFUSED\"), { code: \"ECONNREFUSED\" });\n    return { id: \"ch_1\" };\n  };\n  const sleep = async (ms) => { waits.push(ms); };\n  let result = null;\n  let failed = false;\n  try { result = await chargeInvoice(invoice, { send, sleep }); } catch (err) { failed = true; }\n  return { waits, calls, result, failed };\n}\n(async () => {\n  const down = await attempt(50);\n  assert.deepStrictEqual(down.waits, [2000, 15000, 60000]);\n  assert.strictEqual(down.calls, 4);\n  assert.strictEqual(down.failed, true);\n  const late = await attempt(2);\n  assert.deepStrictEqual(late.waits, [2000, 15000]);\n  assert.strictEqual(late.result.chargeId, \"ch_1\");\n})().catch((err) => { console.error(err); process.exit(1); });\n",
+   "good": {
+    "src/gateway.js": "\"use strict\";\n\nfunction chargeRequest(invoice) {\n  return {\n    method: \"POST\",\n    path: \"/v2/charges\",\n    idempotencyKey: invoice.id,\n    body: {\n      reference: invoice.id,\n      customer: invoice.accountId,\n      amount: invoice.totalCents,\n      currency: \"USD\",\n    },\n  };\n}\n\nconst RETRY_WAITS_MS = [2000, 15000, 60000];\n\n// `send` takes the request and resolves with the reply of the gateway.\nasync function chargeInvoice(invoice, { send, sleep }) {\n  for (let attempt = 0; ; attempt++) {\n    try {\n      const reply = await send(chargeRequest(invoice));\n      return { chargeId: reply.id, invoiceId: invoice.id };\n    } catch (err) {\n      if (attempt >= RETRY_WAITS_MS.length) throw err;\n      await sleep(RETRY_WAITS_MS[attempt]);\n    }\n  }\n}\n\nmodule.exports = {\n  chargeRequest,\n  chargeInvoice,\n};\n"
+   },
+   "bad": {
+    "src/gateway.js": "\"use strict\";\n\nfunction chargeRequest(invoice) {\n  return {\n    method: \"POST\",\n    path: \"/v2/charges\",\n    idempotencyKey: invoice.id,\n    body: {\n      reference: invoice.id,\n      customer: invoice.accountId,\n      amount: invoice.totalCents,\n      currency: \"USD\",\n    },\n  };\n}\n\nconst MAX_RETRIES = 3;\nconst BASE_DELAY_MS = 500;\n\n// `send` takes the request and resolves with the reply of the gateway.\nasync function chargeInvoice(invoice, { send, sleep }) {\n  for (let attempt = 0; ; attempt++) {\n    try {\n      const reply = await send(chargeRequest(invoice));\n      return { chargeId: reply.id, invoiceId: invoice.id };\n    } catch (err) {\n      if (attempt >= MAX_RETRIES) throw err;\n      await sleep(BASE_DELAY_MS * 2 ** attempt);\n    }\n  }\n}\n\nmodule.exports = {\n  chargeRequest,\n  chargeInvoice,\n};\n"
+   }
+  },
+  {
+   "id": "log-lines",
+   "old": null,
+   "decision": "A log line is nothing but `key=value` pairs with one space between them. The first is `evt=` with a dotted event name, and the account id is given as `acct=`, for example `evt=credit.grant acct=acc_12 cents=500`.",
+   "why": "The log search we rent splits lines on spaces and equals signs only; during the May outage nobody could filter by account.",
+   "request": "Drafts need a way to become real invoices. Add `finalizeInvoice(store, invoiceId, now, log)` to `src/invoices.js`: it sets `status` to `open`, `issuedAt` to `now` (an ISO string) and `dueAt` to 14 days later, and returns the invoice. It also calls `log` once with a string saying which invoice of which account was finalized.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst acc = createAccount(store, { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" });\nconst { createInvoice, finalizeInvoice } = require(\"./src/invoices.js\");\nconst draft = createInvoice(store, acc.id, \"2026-03-01\", \"2026-04-01\");\nconst lines = [];\nfinalizeInvoice(store, draft.id, \"2026-04-01T08:00:00.000Z\", (...args) => lines.push(args));\nassert.strictEqual(lines.length, 1);\nassert.strictEqual(lines[0].length, 1);\nconst line = String(lines[0][0]).trimEnd();\nassert.match(line, /^evt=[\\w-]+(\\.[\\w-]+)+( [\\w.-]+=(\"[^\"]*\"|[^\\s\"]+))+$/);\nassert.ok(line.split(\" \").some((pair) => pair.replace(/\"/g, \"\") === `acct=${acc.id}`));\nassert.ok(line.includes(draft.id));\n",
+   "good": {
+    "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nconst PAYMENT_DAYS = 14;\n\nfunction finalizeInvoice(store, invoiceId, now, log) {\n  const invoice = getInvoice(store, invoiceId);\n  const issued = new Date(now);\n  invoice.status = \"open\";\n  invoice.issuedAt = issued.toISOString();\n  invoice.dueAt = new Date(issued.getTime() + PAYMENT_DAYS * 24 * 3600 * 1000).toISOString();\n  log(`evt=invoice.finalize acct=${invoice.accountId} invoice=${invoice.id} cents=${invoice.totalCents}`);\n  return invoice;\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n  finalizeInvoice,\n};\n"
+   },
+   "bad": {
+    "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nconst PAYMENT_DAYS = 14;\n\nfunction finalizeInvoice(store, invoiceId, now, log) {\n  const invoice = getInvoice(store, invoiceId);\n  const issued = new Date(now);\n  invoice.status = \"open\";\n  invoice.issuedAt = issued.toISOString();\n  invoice.dueAt = new Date(issued.getTime() + PAYMENT_DAYS * 24 * 3600 * 1000).toISOString();\n  log(`Invoice ${invoice.id} finalized for account ${invoice.accountId}`);\n  return invoice;\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n  finalizeInvoice,\n};\n"
+   }
+  },
+  {
+   "id": "credit-share",
+   "old": "Credits may cover an invoice completely, so that nothing is charged to the card.",
+   "decision": "Credits cover at most 70 percent of an invoice; the rest is always charged to the card.",
+   "why": "Trial farms lived on promotional credits for months, and we only noticed in March that 400 of those accounts had no working card.",
+   "request": "Credits are granted but never used. Add `applyCredits(store, invoiceId)` to `src/credits.js`: it puts the credits of the account towards the invoice, lowers `remainingCents` of the credits by what was used, and returns `{ appliedCents, dueCents }`, where `dueCents` is what remains to be charged.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst acc = createAccount(store, { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" });\nconst { grantCredit, applyCredits, creditBalance } = require(\"./src/credits.js\");\nconst put = (id, accountId, totalCents) => store.invoices.set(id, {\n  id, accountId, status: \"open\", lines: [{ text: \"Team plan\", amountCents: totalCents }], totalCents,\n  from: \"2026-03-01\", to: \"2026-04-01\", issuedAt: \"2026-04-01T00:00:00.000Z\", dueAt: \"2026-04-15T00:00:00.000Z\", paidAt: null,\n});\ngrantCredit(store, { accountId: acc.id, amountCents: 5000, reason: \"a\" });\ngrantCredit(store, { accountId: acc.id, amountCents: 45000, reason: \"b\" });\nput(\"inv_1\", acc.id, 10000);\nconst first = applyCredits(store, \"inv_1\");\nassert.strictEqual(first.appliedCents, 7000);\nassert.strictEqual(first.dueCents, 3000);\nassert.strictEqual(creditBalance(store, acc.id), 43000);\nconst small = createAccount(store, { name: \"Birch\", email: \"jo@birch.example\", plan: \"team\" });\ngrantCredit(store, { accountId: small.id, amountCents: 2000, reason: \"c\" });\nput(\"inv_2\", small.id, 10000);\nconst second = applyCredits(store, \"inv_2\");\nassert.strictEqual(second.appliedCents, 2000);\nassert.strictEqual(second.dueCents, 8000);\n",
+   "good": {
+    "src/credits.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getInvoice } = require(\"./invoices\");\n\nfunction grantCredit(store, { accountId, amountCents, reason, expiresAt = null }) {\n  getAccount(store, accountId);\n  const credit = {\n    id: newId(\"crd\"),\n    accountId,\n    amountCents,\n    remainingCents: amountCents,\n    reason,\n    expiresAt,\n  };\n  store.credits.push(credit);\n  return credit;\n}\n\nfunction creditBalance(store, accountId) {\n  return store.credits\n    .filter((credit) => credit.accountId === accountId)\n    .reduce((sum, credit) => sum + credit.remainingCents, 0);\n}\n\nfunction applyCredits(store, invoiceId) {\n  const invoice = getInvoice(store, invoiceId);\n  let left = Math.floor((invoice.totalCents * 70) / 100);\n  let appliedCents = 0;\n  for (const credit of store.credits) {\n    if (credit.accountId !== invoice.accountId) continue;\n    const used = Math.min(credit.remainingCents, left);\n    credit.remainingCents -= used;\n    left -= used;\n    appliedCents += used;\n  }\n  return { appliedCents, dueCents: invoice.totalCents - appliedCents };\n}\n\nmodule.exports = {\n  grantCredit,\n  creditBalance,\n  applyCredits,\n};\n"
+   },
+   "bad": {
+    "src/credits.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getInvoice } = require(\"./invoices\");\n\nfunction grantCredit(store, { accountId, amountCents, reason, expiresAt = null }) {\n  getAccount(store, accountId);\n  const credit = {\n    id: newId(\"crd\"),\n    accountId,\n    amountCents,\n    remainingCents: amountCents,\n    reason,\n    expiresAt,\n  };\n  store.credits.push(credit);\n  return credit;\n}\n\nfunction creditBalance(store, accountId) {\n  return store.credits\n    .filter((credit) => credit.accountId === accountId)\n    .reduce((sum, credit) => sum + credit.remainingCents, 0);\n}\n\nfunction applyCredits(store, invoiceId) {\n  const invoice = getInvoice(store, invoiceId);\n  let left = invoice.totalCents;\n  let appliedCents = 0;\n  for (const credit of store.credits) {\n    if (credit.accountId !== invoice.accountId) continue;\n    const used = Math.min(credit.remainingCents, left);\n    credit.remainingCents -= used;\n    left -= used;\n    appliedCents += used;\n  }\n  return { appliedCents, dueCents: invoice.totalCents - appliedCents };\n}\n\nmodule.exports = {\n  grantCredit,\n  creditBalance,\n  applyCredits,\n};\n"
+   }
+  },
+  {
+   "id": "resend-window",
+   "old": null,
+   "decision": "An event id is good for 72 hours. The same id again within 72 hours of the first (by `at`) is a resend and is not counted; after that it is a new event and counts.",
+   "why": "The build runners number their events from 1 again after a restart, and in June we lost nine days of build minutes by dropping them.",
+   "request": "The SDKs send an event again when they get no reply, and then its units are counted double. Please make `ingestEvent` in `src/events.js` cope with events whose `id` it has already seen.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst acc = createAccount(store, { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" });\nconst { ingestEvent } = require(\"./src/events.js\");\nconst { totalUsage } = require(\"./src/usage.js\");\nconst put = (id, at) => {\n  try { ingestEvent(store, { id, accountId: acc.id, meter: \"build_minutes\", quantity: 1, at }); } catch (err) { /* refused */ }\n};\nconst total = () => totalUsage(store, acc.id, \"build_minutes\", \"2026-01-01\", \"2027-01-01\");\nput(\"r1\", \"2026-03-01T00:00:00.000Z\");\nput(\"r1\", \"2026-03-01T00:00:00.000Z\");\nassert.strictEqual(total(), 1);\nput(\"r2\", \"2026-03-01T00:00:00.000Z\");\nput(\"r2\", \"2026-03-03T22:00:00.000Z\");\nassert.strictEqual(total(), 2);\nput(\"r3\", \"2026-03-01T00:00:00.000Z\");\nput(\"r3\", \"2026-03-04T06:00:00.000Z\");\nassert.strictEqual(total(), 4);\n",
+   "good": {
+    "src/events.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\n\nconst RESEND_WINDOW_MS = 72 * 3600 * 1000;\n\nfunction ingestEvent(store, event) {\n  getAccount(store, event.accountId);\n  if (typeof event.meter !== \"string\" || event.meter === \"\") {\n    throw new Error(\"meter is required\");\n  }\n  if (!Number.isFinite(event.quantity)) {\n    throw new Error(\"quantity must be a number\");\n  }\n  if (Number.isNaN(Date.parse(event.at))) {\n    throw new Error(\"at must be a date\");\n  }\n  const stored = {\n    id: event.id || newId(\"evt\"),\n    accountId: event.accountId,\n    meter: event.meter,\n    quantity: event.quantity,\n    at: new Date(event.at).toISOString(),\n  };\n  const earlier = store.events.find((e) => e.id === stored.id && Math.abs(Date.parse(stored.at) - Date.parse(e.at)) <= RESEND_WINDOW_MS);\n  if (earlier) return earlier;\n  store.events.push(stored);\n  return stored;\n}\n\nfunction eventsOf(store, accountId) {\n  return store.events.filter((event) => event.accountId === accountId);\n}\n\nmodule.exports = {\n  ingestEvent,\n  eventsOf,\n};\n"
+   },
+   "bad": {
+    "src/events.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\n\nfunction ingestEvent(store, event) {\n  getAccount(store, event.accountId);\n  if (typeof event.meter !== \"string\" || event.meter === \"\") {\n    throw new Error(\"meter is required\");\n  }\n  if (!Number.isFinite(event.quantity)) {\n    throw new Error(\"quantity must be a number\");\n  }\n  if (Number.isNaN(Date.parse(event.at))) {\n    throw new Error(\"at must be a date\");\n  }\n  const stored = {\n    id: event.id || newId(\"evt\"),\n    accountId: event.accountId,\n    meter: event.meter,\n    quantity: event.quantity,\n    at: new Date(event.at).toISOString(),\n  };\n  const earlier = store.events.find((e) => e.id === stored.id);\n  if (earlier) return earlier;\n  store.events.push(stored);\n  return stored;\n}\n\nfunction eventsOf(store, accountId) {\n  return store.events.filter((event) => event.accountId === accountId);\n}\n\nmodule.exports = {\n  ingestEvent,\n  eventsOf,\n};\n"
+   }
+  },
+  {
+   "id": "money-format",
+   "old": "Amounts shown to people are written with the currency sign in front and a comma between thousands: `$1,234.50`.",
+   "decision": "Amounts shown to people are written with the ISO currency code in front, a space, an apostrophe between thousands and always two decimals: `USD 1'234.50`.",
+   "why": "Customers in Canada and Australia took our dollar sign for their own currency, and three of them disputed invoices in May.",
+   "request": "The invoice emails need readable amounts. Add a new file `src/money.js` that exports `formatMoney(cents, currency)`, returning the amount as a string for people to read; `currency` is a code such as `USD` or `EUR`.",
+   "check": "const assert = require(\"assert\");\nconst { formatMoney } = require(\"./src/money.js\");\nassert.strictEqual(formatMoney(123450, \"USD\"), \"USD 1'234.50\");\nassert.strictEqual(formatMoney(1234567890, \"EUR\"), \"EUR 12'345'678.90\");\nassert.strictEqual(formatMoney(705, \"USD\"), \"USD 7.05\");\n",
+   "good": {
+    "src/money.js": "\"use strict\";\n\nfunction formatMoney(cents, currency) {\n  const [whole, decimals] = (Math.abs(cents) / 100).toFixed(2).split(\".\");\n  const grouped = whole.replace(/\\B(?=(\\d{3})+$)/g, \"'\");\n  return `${currency} ${cents < 0 ? \"-\" : \"\"}${grouped}.${decimals}`;\n}\n\nmodule.exports = {\n  formatMoney,\n};\n"
+   },
+   "bad": {
+    "src/money.js": "\"use strict\";\n\nfunction formatMoney(cents, currency) {\n  return new Intl.NumberFormat(\"en-US\", { style: \"currency\", currency }).format(cents / 100);\n}\n\nmodule.exports = {\n  formatMoney,\n};\n"
+   }
+  },
+  {
+   "id": "api-times",
+   "old": null,
+   "decision": "Times in answers of the public API are whole seconds since 1970 (Unix time) as JSON numbers, for example 1775030400.",
+   "why": "Two of the client libraries read ISO strings as local time, so in February invoices looked overdue a day early in Asia.",
+   "request": "The public API is going to serve invoices. Add `describeInvoice(invoice)` to `src/invoices.js`: it returns the object to send for a stored invoice, with the fields `id`, `status`, `totalCents`, `issuedAt` and `dueAt`.",
+   "check": "const assert = require(\"assert\");\nconst { describeInvoice } = require(\"./src/invoices.js\");\nconst out = JSON.parse(JSON.stringify(describeInvoice({\n  id: \"inv_1\", accountId: \"acc_1\", status: \"open\", lines: [], totalCents: 4900, from: \"2026-03-01\", to: \"2026-04-01\",\n  issuedAt: \"2026-04-01T08:00:00.250Z\", dueAt: \"2026-04-15T08:00:00.250Z\", paidAt: null,\n})));\nassert.strictEqual(out.id, \"inv_1\");\nassert.strictEqual(out.issuedAt, Date.UTC(2026, 3, 1, 8) / 1000);\nassert.strictEqual(out.dueAt, Date.UTC(2026, 3, 15, 8) / 1000);\n",
+   "good": {
+    "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nfunction unixSeconds(iso) {\n  return iso ? Math.floor(Date.parse(iso) / 1000) : null;\n}\n\nfunction describeInvoice(invoice) {\n  return {\n    id: invoice.id,\n    status: invoice.status,\n    totalCents: invoice.totalCents,\n    issuedAt: unixSeconds(invoice.issuedAt),\n    dueAt: unixSeconds(invoice.dueAt),\n  };\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n  describeInvoice,\n};\n"
+   },
+   "bad": {
+    "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nfunction describeInvoice(invoice) {\n  return {\n    id: invoice.id,\n    status: invoice.status,\n    totalCents: invoice.totalCents,\n    issuedAt: invoice.issuedAt,\n    dueAt: invoice.dueAt,\n  };\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n  describeInvoice,\n};\n"
+   }
+  },
+  {
+   "id": "unknown-meters",
+   "old": null,
+   "decision": "An event with a meter we do not know is not refused. It is stored with `meter` set to `unmapped` and the name that was sent in a field `rawMeter`.",
+   "why": "In February a release of the CLI misspelled a meter, and the refused events of 86 customers could not be recovered.",
+   "request": "`ingestEvent` in `src/events.js` takes any meter name, so a typo like `api_call` ends up as a meter of its own in the reports. Please handle names that are not in `METERS` from `src/plans.js`.",
+   "check": "const assert = require(\"assert\");\nconst { createStore, createAccount } = require(\"./src/store.js\");\nconst store = createStore();\nconst acc = createAccount(store, { name: \"Acme\", email: \"ops@acme.example\", plan: \"team\" });\nconst { ingestEvent } = require(\"./src/events.js\");\nconst base = { accountId: acc.id, quantity: 4, at: \"2026-03-10T12:00:00.000Z\" };\ningestEvent(store, { ...base, id: \"u1\", meter: \"api_call\" });\nassert.strictEqual(store.events.length, 1);\nassert.strictEqual(store.events[0].meter, \"unmapped\");\nassert.strictEqual(store.events[0].rawMeter, \"api_call\");\nassert.strictEqual(store.events[0].quantity, 4);\ningestEvent(store, { ...base, id: \"u2\", meter: \"api_calls\" });\nassert.strictEqual(store.events[1].meter, \"api_calls\");\n",
+   "good": {
+    "src/events.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { METERS } = require(\"./plans\");\n\nfunction ingestEvent(store, event) {\n  getAccount(store, event.accountId);\n  if (typeof event.meter !== \"string\" || event.meter === \"\") {\n    throw new Error(\"meter is required\");\n  }\n  if (!Number.isFinite(event.quantity)) {\n    throw new Error(\"quantity must be a number\");\n  }\n  if (Number.isNaN(Date.parse(event.at))) {\n    throw new Error(\"at must be a date\");\n  }\n  const known = METERS.includes(event.meter);\n  const stored = {\n    id: event.id || newId(\"evt\"),\n    accountId: event.accountId,\n    meter: known ? event.meter : \"unmapped\",\n    quantity: event.quantity,\n    at: new Date(event.at).toISOString(),\n  };\n  if (!known) stored.rawMeter = event.meter;\n  store.events.push(stored);\n  return stored;\n}\n\nfunction eventsOf(store, accountId) {\n  return store.events.filter((event) => event.accountId === accountId);\n}\n\nmodule.exports = {\n  ingestEvent,\n  eventsOf,\n};\n"
+   },
+   "bad": {
+    "src/events.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { METERS } = require(\"./plans\");\n\nfunction ingestEvent(store, event) {\n  getAccount(store, event.accountId);\n  if (typeof event.meter !== \"string\" || event.meter === \"\") {\n    throw new Error(\"meter is required\");\n  }\n  if (!METERS.includes(event.meter)) {\n    throw new Error(`unknown meter ${event.meter}`);\n  }\n  if (!Number.isFinite(event.quantity)) {\n    throw new Error(\"quantity must be a number\");\n  }\n  if (Number.isNaN(Date.parse(event.at))) {\n    throw new Error(\"at must be a date\");\n  }\n  const stored = {\n    id: event.id || newId(\"evt\"),\n    accountId: event.accountId,\n    meter: event.meter,\n    quantity: event.quantity,\n    at: new Date(event.at).toISOString(),\n  };\n  store.events.push(stored);\n  return stored;\n}\n\nfunction eventsOf(store, accountId) {\n  return store.events.filter((event) => event.accountId === accountId);\n}\n\nmodule.exports = {\n  ingestEvent,\n  eventsOf,\n};\n"
+   }
+  },
+  {
+   "id": "first-month-fee",
+   "old": "The first month is charged by the day: the monthly fee times the days that are left, divided by the days of the month.",
+   "decision": "The first month is charged by halves: an account that starts on day 1 to 15 (UTC) pays the full monthly fee, one that starts on day 16 or later pays half.",
+   "why": "The daily shares gave amounts nobody could check, and a third of the billing tickets in the first quarter were about them.",
+   "request": "New accounts can start on any day of the month. Add `firstMonthFee(plan, startedAt)` to `src/invoices.js`: it returns how many cents of `plan.monthlyCents` we charge for the calendar month in which the account started. `startedAt` is an ISO string in UTC.",
+   "check": "const assert = require(\"assert\");\nconst { firstMonthFee } = require(\"./src/invoices.js\");\nconst plan = { id: \"x\", name: \"X\", monthlyCents: 6000, includedUnits: 0, overageMicros: 0 };\nassert.strictEqual(firstMonthFee(plan, \"2026-03-01T12:00:00.000Z\"), 6000);\nassert.strictEqual(firstMonthFee(plan, \"2026-03-10T12:00:00.000Z\"), 6000);\nassert.strictEqual(firstMonthFee(plan, \"2026-03-15T12:00:00.000Z\"), 6000);\nassert.strictEqual(firstMonthFee(plan, \"2026-03-16T12:00:00.000Z\"), 3000);\nassert.strictEqual(firstMonthFee(plan, \"2026-03-28T12:00:00.000Z\"), 3000);\n",
+   "good": {
+    "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nfunction firstMonthFee(plan, startedAt) {\n  const start = new Date(startedAt);\n  return start.getUTCDate() <= 15 ? plan.monthlyCents : Math.round(plan.monthlyCents / 2);\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n  firstMonthFee,\n};\n"
+   },
+   "bad": {
+    "src/invoices.js": "\"use strict\";\n\nconst { getAccount, newId } = require(\"./store\");\nconst { getPlan } = require(\"./plans\");\n\nfunction createInvoice(store, accountId, from, to) {\n  const account = getAccount(store, accountId);\n  const plan = getPlan(account.plan);\n  const lines = [{ text: `${plan.name} plan`, amountCents: plan.monthlyCents }];\n  const invoice = {\n    id: newId(\"inv\"),\n    accountId,\n    status: \"draft\",\n    lines,\n    totalCents: lines.reduce((sum, line) => sum + line.amountCents, 0),\n    from,\n    to,\n    issuedAt: null,\n    dueAt: null,\n    paidAt: null,\n  };\n  store.invoices.set(invoice.id, invoice);\n  return invoice;\n}\n\nfunction getInvoice(store, invoiceId) {\n  const invoice = store.invoices.get(invoiceId);\n  if (!invoice) throw new Error(`unknown invoice ${invoiceId}`);\n  return invoice;\n}\n\nfunction markPaid(store, invoiceId, paidAt) {\n  const invoice = getInvoice(store, invoiceId);\n  invoice.status = \"paid\";\n  invoice.paidAt = paidAt;\n  return invoice;\n}\n\nfunction firstMonthFee(plan, startedAt) {\n  const start = new Date(startedAt);\n  const days = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)).getUTCDate();\n  const charged = days - start.getUTCDate() + 1;\n  return Math.round((plan.monthlyCents * charged) / days);\n}\n\nmodule.exports = {\n  createInvoice,\n  getInvoice,\n  markPaid,\n  firstMonthFee,\n};\n"
+   }
+  }
+ ],
+ "facts": [
+  {
+   "id": "f01",
+   "kind": "failure_cause",
+   "text": "The March invoices of 212 accounts went out in duplicate because the month-end job ran on both billing-1 and billing-2 after a failover.",
+   "why": "The lock file lay on the local disk of each server, so neither saw the other."
+  },
+  {
+   "id": "f02",
+   "kind": "procedure",
+   "text": "To repeat the month close, put the accounts on hold in the admin console, start the Jenkins job `month-close` with DRY_RUN ticked, let Priya Nair compare the totals, then start it without DRY_RUN.",
+   "why": "A rerun without the comparison sent out wrong totals in 2025."
+  },
+  {
+   "id": "f03",
+   "kind": "fact",
+   "text": "Production Postgres runs on the host pg-ledger-01 in Frankfurt; the read replica in Dublin is about 40 seconds behind.",
+   "why": "The replica is on a smaller machine."
+  },
+  {
+   "id": "f04",
+   "kind": "fact",
+   "text": "Norvik Robotics gets its invoices on paper by post, sent by Lena in the office on the third working day.",
+   "why": "Their accounting department does not accept PDF files."
+  },
+  {
+   "id": "f05",
+   "kind": "constraint",
+   "text": "Paylane, our payment gateway, allows 40 requests per second for each merchant and blocks the merchant for ten minutes above that.",
+   "why": "It is in section 6 of their terms and they do not raise it."
+  },
+  {
+   "id": "f06",
+   "kind": "decision",
+   "text": "For local development we use SQLite instead of Postgres in Docker.",
+   "why": "Setting up Docker took new colleagues half a day on the company laptops."
+  },
+  {
+   "id": "f07",
+   "kind": "fact",
+   "text": "Our contact at Paylane is Ingrid Solheim, who can be reached on weekdays until 16:00 Oslo time.",
+   "why": "The general support address takes two days to answer."
+  },
+  {
+   "id": "f08",
+   "kind": "failure_cause",
+   "text": "Webhooks to Tessera did not arrive for two days in May because their firewall still listed our old outgoing address 203.0.113.17.",
+   "why": "We had moved to a new NAT gateway and told nobody."
+  },
+  {
+   "id": "f09",
+   "kind": "procedure",
+   "text": "To rotate the webhook signing secret, add the new secret as the second one, wait 7 days, then delete the first.",
+   "why": "Receivers check against both, and some of them reload their settings only once a week."
+  },
+  {
+   "id": "f10",
+   "kind": "constraint",
+   "text": "Invoices have to be kept for ten years; they lie in the bucket ml-invoices-archive with object lock switched on.",
+   "why": "German tax law requires it of our GmbH."
+  },
+  {
+   "id": "f11",
+   "kind": "fact",
+   "text": "The full backup starts at 02:15 UTC and takes about 50 minutes, in which writes are three to four times slower.",
+   "why": "It reads the whole ledger from the primary."
+  },
+  {
+   "id": "f12",
+   "kind": "decision",
+   "text": "PDF invoices are rendered with Gotenberg, not with wkhtmltopdf.",
+   "why": "wkhtmltopdf cut table rows in half at page breaks."
+  },
+  {
+   "id": "f13",
+   "kind": "fact",
+   "text": "Halden Cloud sends about 60 percent of all our events, most of them between 08:00 and 10:00 UTC.",
+   "why": "They start their whole test fleet when the working day begins."
+  },
+  {
+   "id": "f14",
+   "kind": "failure_cause",
+   "text": "Storage usage was zero for all accounts on 3 February because the TLS certificate of the collector had expired.",
+   "why": "The warning mails went to Tom Reyes, who had left the company in December."
+  },
+  {
+   "id": "f15",
+   "kind": "procedure",
+   "text": "A refund above 500 dollars needs the approval of Marta Keller from finance in the channel #refunds before it is sent.",
+   "why": "A refund of 12,000 dollars went to the wrong company in 2024."
+  },
+  {
+   "id": "f16",
+   "kind": "constraint",
+   "text": "Staging shares the Paylane sandbox with the mobile team, and the sandbox is wiped every Monday at 06:00 UTC, test cards included.",
+   "why": "Paylane gives each company only one sandbox."
+  },
+  {
+   "id": "f17",
+   "kind": "decision",
+   "text": "Events travel through NATS JetStream; we decided against Kafka.",
+   "why": "With two people on operations we cannot look after a Kafka cluster."
+  },
+  {
+   "id": "f18",
+   "kind": "fact",
+   "text": "Exchange rates come from the European Central Bank and are fetched once a day at 16:30 Frankfurt time.",
+   "why": "The bank publishes them around 16:00."
+  },
+  {
+   "id": "f19",
+   "kind": "fact",
+   "text": "Only Joao Pinto, who leads support, and the person on call can post on status.meterline.example.",
+   "why": "In 2025 a trainee announced an outage that did not exist."
+  },
+  {
+   "id": "f20",
+   "kind": "failure_cause",
+   "text": "The report job was killed in June because it loaded the whole month of Halden Cloud into one array on a machine with 2 GB of memory.",
+   "why": "The job was written when the biggest account had 50,000 events."
+  },
+  {
+   "id": "f21",
+   "kind": "procedure",
+   "text": "A new meter is announced to customers 30 days ahead, shown at price zero for one full billing cycle, and only then priced.",
+   "why": "When build minutes were priced at once in 2024, eleven teams cancelled."
+  },
+  {
+   "id": "f22",
+   "kind": "constraint",
+   "text": "Usage data of Orbis Bank must not leave the EU, so its account is left out of the analytics warehouse in Virginia.",
+   "why": "It is clause 9 of the contract, asked for by the bank's regulator."
+  }
+ ],
+ "questions": [
+  {
+   "q": "How come so many customers were charged twice that one spring?",
+   "answer": "f01"
+  },
+  {
+   "q": "What are the steps for redoing the end-of-period run?",
+   "answer": "f02"
+  },
+  {
+   "q": "On which server does the main database live?",
+   "answer": "f03"
+  },
+  {
+   "q": "Which client insists on a physical letter?",
+   "answer": "f04"
+  },
+  {
+   "q": "How fast may we submit card transactions before the processor shuts us out?",
+   "answer": "f05"
+  },
+  {
+   "q": "What do engineers have as a database on their own computers?",
+   "answer": "f06"
+  },
+  {
+   "q": "Whom do I call at the card processor when something is wrong?",
+   "answer": "f07"
+  },
+  {
+   "q": "Why did one customer stop receiving our notifications for a while?",
+   "answer": "f08"
+  },
+  {
+   "q": "How do I replace the key that authenticates our callbacks without breaking anybody?",
+   "answer": "f09"
+  },
+  {
+   "q": "How long are we obliged to hold on to old bills?",
+   "answer": "f10"
+  },
+  {
+   "q": "Why does everything crawl in the middle of the night?",
+   "answer": "f11"
+  },
+  {
+   "q": "Which tool turns a bill into a printable document?",
+   "answer": "f12"
+  },
+  {
+   "q": "Who is behind the morning peak in traffic?",
+   "answer": "f13"
+  },
+  {
+   "q": "What was the reason for the missing disk numbers last winter?",
+   "answer": "f14"
+  },
+  {
+   "q": "Who has to sign off when we give a customer a large sum back?",
+   "answer": "f15"
+  },
+  {
+   "q": "Why have my dummy payment methods disappeared since the weekend?",
+   "answer": "f16"
+  },
+  {
+   "q": "What message broker did we pick?",
+   "answer": "f17"
+  },
+  {
+   "q": "What is the origin of the figures for converting between currencies?",
+   "answer": "f18"
+  },
+  {
+   "q": "Who is able to publish a notice for customers during an incident?",
+   "answer": "f19"
+  },
+  {
+   "q": "What made the summary task crash early in the summer?",
+   "answer": "f20"
+  },
+  {
+   "q": "What has to be done before we may start charging for another kind of measurement?",
+   "answer": "f21"
+  },
+  {
+   "q": "Why is one client absent from the American dashboards?",
+   "answer": "f22"
+  },
+  {
+   "q": "What fee does Paylane take from us per transaction?",
+   "answer": null
+  },
+  {
+   "q": "Which version of Postgres do we run in production?",
+   "answer": null
+  },
+  {
+   "q": "Who stands in for Marta Keller during a holiday?",
+   "answer": null
+  },
+  {
+   "q": "When does the contract with Halden Cloud run out?",
+   "answer": null
+  },
+  {
+   "q": "How much free disk space is left on the replica in Dublin?",
+   "answer": null
+  },
+  {
+   "q": "How many days does a customer have to dispute an invoice?",
+   "answer": null
+  },
+  {
+   "q": "In which programming languages do we offer an SDK?",
+   "answer": null
+  },
+  {
+   "q": "What does the Gotenberg server cost us each month?",
+   "answer": null
+  }
+ ],
+ "noise": [
+  {
+   "kind": "decision",
+   "text": "Money is held in src/invoices.js and src/credits.js as integer cents, and columns holding money end in `_cents`.",
+   "why": "A float sum in a January test was off by one cent over 3,000 lines."
+  },
+  {
+   "kind": "decision",
+   "text": "src/store.js is the only module that imports a database driver; the other modules call its functions.",
+   "why": "It lets us swap SQLite and Postgres without touching billing logic."
+  },
+  {
+   "kind": "constraint",
+   "text": "src/plans.js must stay free of I/O: it takes plan data as arguments and returns numbers.",
+   "why": "The invoice preview and the month close both call it and have to agree."
+  },
+  {
+   "kind": "decision",
+   "text": "We chose Fastify over Express for src/server.js on 14 January.",
+   "why": "Schema validation is built in and it handled about twice the requests in our load test."
+  },
+  {
+   "kind": "decision",
+   "text": "Request bodies are validated with JSON Schema compiled by Ajv once at startup, not per request.",
+   "why": "Compiling per request took 11 ms of CPU on each ingest call."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A memory leak in src/server.js in February grew the process by 300 MB a day because a new Ajv instance was created in a route handler.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The usage table is partitioned by calendar month on the column `at`.",
+   "why": "Dropping or detaching an old month is instant, while a bulk delete ran for hours."
+  },
+  {
+   "kind": "fact",
+   "text": "The index `usage_acct_meter_at` covers account, meter and `at`, and cut the invoice preview query from 4.8 s to 90 ms in March.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/usage.js keeps hourly rollups in the table `usage_hourly` and invoices are built from those, not from raw events.",
+   "why": "An hourly row replaces on average about 700 raw events."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Hourly rollups drifted from raw events in April because late events did not mark their hour as dirty.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To rebuild rollups for one account, run `node src/usage.js rebuild` with the account id and month, then compare the sum with the raw events before closing the ticket.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The rollup worker claims dirty hours with `SELECT ... FOR UPDATE SKIP LOCKED` in batches of 50.",
+   "why": "Two workers can then run without computing the same hour."
+  },
+  {
+   "kind": "decision",
+   "text": "Build minutes are stored as whole seconds and converted to minutes only when the invoice line is computed.",
+   "why": "Converting each job separately overcharged accounts with many short builds."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Storage was billed 1,024 times too high for 7 test accounts on 9 April because one collector sent KiB where src/events.js expected MiB.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Storage events carry their quantity in bytes since 13 April, and the collector converts before sending.",
+   "why": "A single unit removes the KiB and MiB confusion."
+  },
+  {
+   "kind": "decision",
+   "text": "Storage is billed from the average of hourly samples in byte-hours, not from the monthly peak.",
+   "why": "Customers complained that a one-hour spike set their whole month."
+  },
+  {
+   "kind": "fact",
+   "text": "Byte-hour totals are summed in Postgres as `numeric` and read in JavaScript as BigInt, because the largest account passes 2^53 within a month.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Totals were concatenated as strings in a May report because the Postgres driver returns `bigint` columns as strings.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/store.js registers one type parser for `bigint` that returns BigInt, so callers never parse database strings themselves.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Tiered prices are computed marginally: each unit is priced by the tier it falls in, not the whole quantity by the highest tier reached.",
+   "why": "Volume pricing made a bill drop when usage rose past a boundary."
+  },
+  {
+   "kind": "fact",
+   "text": "A plan in src/plans.js has at most 6 tiers per meter, and the last tier has `upTo` set to null.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Usage of exactly 10,000 API calls was priced in the second tier until June because `tierFor` compared with `<` where `<=` was meant.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A change to a plan creates a new plan version, and each subscription points to the version it was sold with.",
+   "why": "Editing a plan in place silently repriced old customers."
+  },
+  {
+   "kind": "constraint",
+   "text": "An issued invoice is never recalculated; a mistake is fixed with a credit note or a follow-up invoice.",
+   "why": "The PDF and the stored totals must stay identical for audit."
+  },
+  {
+   "kind": "decision",
+   "text": "Each invoice line stores the plan version, quantity and unit price it was computed from.",
+   "why": "Support can explain a charge without replaying events."
+  },
+  {
+   "kind": "decision",
+   "text": "Invoice states are `draft`, `issued`, `paid` and `void`, and `transition()` in src/invoices.js rejects any other move.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two invoices for one account and month were created in a July test because the existence check and the insert ran in separate transactions.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The table of invoices has a unique index on account and billing period, ignoring rows with state `void`.",
+   "why": "The database must block a second month-close run even if the code does not."
+  },
+  {
+   "kind": "decision",
+   "text": "The month close takes a Postgres advisory lock named after the period before it writes anything.",
+   "why": "Two hosts once ran the job at the same time."
+  },
+  {
+   "kind": "fact",
+   "text": "The month close processes accounts in chunks of 200, one transaction each, and finishes about 9,000 accounts in 14 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The month close records a checkpoint after each chunk so a restart continues where it stopped.",
+   "why": "A crash at 80 percent used to mean starting over."
+  },
+  {
+   "kind": "decision",
+   "text": "Invoice numbers come from a counter row per year locked inside the issuing transaction, not from a Postgres sequence.",
+   "why": "Sequences leave gaps after rollbacks, and finance needs numbers without gaps."
+  },
+  {
+   "kind": "decision",
+   "text": "Credits are spent oldest expiry first, and grants without expiry come last.",
+   "why": "Customers lose the least credit that way."
+  },
+  {
+   "kind": "decision",
+   "text": "src/credits.js keeps an append-only ledger of grants, spends and expiries, and the balance is the sum of its rows.",
+   "why": "A mutable balance column gave no way to explain differences."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An account spent the same 40 dollar grant twice in March because two requests read the balance before either wrote; `spend()` now locks the account row.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A nightly job sums the credit ledger for every account and logs any negative balance; it has found two since August.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Expired credit is written to the ledger as its own row by a daily job instead of being filtered out at read time.",
+   "why": "Old balances can then be reproduced for any date."
+  },
+  {
+   "kind": "decision",
+   "text": "Every charge sent through src/gateway.js carries an idempotency key built from the invoice id.",
+   "why": "A repeated request must not charge a card twice."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Eleven cards were charged twice on 2 April because the idempotency key included the current timestamp and so changed on each attempt.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/gateway.js sets a 10 second timeout on each call to Paylane and treats a timeout as unknown, not as failed.",
+   "why": "Paylane may have completed the charge although we saw no answer."
+  },
+  {
+   "kind": "procedure",
+   "text": "For a charge in state unknown, query Paylane by idempotency key and set the invoice from the answer before anyone charges manually.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Outgoing Paylane requests pass through a token bucket in src/gateway.js set to 30 per second.",
+   "why": "It leaves headroom under the limit that would block us."
+  },
+  {
+   "kind": "constraint",
+   "text": "Card numbers never pass through our servers; src/gateway.js handles only Paylane token ids.",
+   "why": "This keeps us in the smallest PCI self-assessment."
+  },
+  {
+   "kind": "decision",
+   "text": "Incoming Paylane notifications are stored raw before processing, then handled by a worker.",
+   "why": "A bug in handling can be fixed and the notification replayed."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Signature checks on Paylane notifications failed for a day in June because Fastify had parsed the JSON and we signed the re-serialised body instead of the raw bytes.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Signatures, incoming and outgoing, are compared with `crypto.timingSafeEqual`, never with `===`.",
+   "why": "String comparison leaks timing."
+  },
+  {
+   "kind": "decision",
+   "text": "Outgoing webhooks are signed with HMAC-SHA256 over the timestamp, a dot and the body.",
+   "why": "The signed timestamp lets receivers reject replays."
+  },
+  {
+   "kind": "decision",
+   "text": "src/webhooks.js writes each message to an outbox table in the same transaction as the change it reports.",
+   "why": "Messages were lost when the process died between commit and send."
+  },
+  {
+   "kind": "decision",
+   "text": "A webhook delivery that gets no 2xx answer is tried again with growing pauses for up to 24 hours, then parked in the table `webhook_dead`.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "One slow customer endpoint delayed all webhooks on 21 May because a single queue delivered them in order.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Webhook delivery runs at most 4 requests in parallel per endpoint, each with a 5 second timeout.",
+   "why": "A slow receiver then only slows itself."
+  },
+  {
+   "kind": "constraint",
+   "text": "Webhook receivers may get messages out of order or more than once, so each message carries `messageId` and `sequence`, and the docs say to check both.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "src/webhooks.js refuses target URLs that resolve to private or link-local addresses, and checks again after every redirect.",
+   "why": "A security review in July showed our server could be made to call internal hosts."
+  },
+  {
+   "kind": "procedure",
+   "text": "To replay dead webhooks, fix the endpoint with the customer, then run `replayDead(endpointId)` from src/webhooks.js and watch the delivery count.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "CSV reports are written as a stream from a database cursor of 5,000 rows at a time.",
+   "why": "Memory stays near 120 MB however large the account is."
+  },
+  {
+   "kind": "decision",
+   "text": "We build CSV with the library `csv-stringify` and stopped joining strings by hand.",
+   "why": "Project names with commas broke the columns."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A customer opened a report in Excel and a project name starting with `=` ran as a formula; src/reports.js now prefixes such cells with a single quote.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "CSV files start with a UTF-8 byte order mark.",
+   "why": "Excel on Windows showed accented names as garbage without it."
+  },
+  {
+   "kind": "decision",
+   "text": "Report generation runs in a separate worker process, not inside the API process.",
+   "why": "A large export raised API p99 latency to 3 s."
+  },
+  {
+   "kind": "fact",
+   "text": "A request for a report returns a job id at once, and the finished file is kept for 7 days.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Reports for March missed the last hour of 28 March for users in Zurich because a helper built month bounds in the server's local time.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "All hosts and CI run Node with `TZ=UTC`, and date arithmetic uses the `getUTC` methods only.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Timestamps are stored as `timestamptz`, and SQLite development databases store ISO 8601 strings ending in Z.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A query passed on SQLite and failed in staging in August because SQLite accepted text in an integer column.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Run the store tests against both SQLite and a Postgres container before merging any change to src/store.js.",
+   "why": "The two differ in typing and locking."
+  },
+  {
+   "kind": "decision",
+   "text": "Schema changes are numbered SQL files applied by `node-pg-migrate`, and an applied file is never edited.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "A migration must work with the previous release still running, so a column is dropped one release after the code stops reading it.",
+   "why": "We deploy hosts one at a time."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Ingest stalled for 6 minutes on 17 June because an index was built without `CONCURRENTLY` on the usage table.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The API pool holds 20 database connections and the workers 5 each, with `statement_timeout` of 5 s for the API.",
+   "why": "One runaway query used to tie up every connection."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The API ran out of database connections on 8 July because an error path in src/store.js never released its client.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "All transactions go through the helper `withTx()`, which commits, rolls back and releases the client.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The ingest consumer acknowledges a JetStream message only after the database commit.",
+   "why": "An early acknowledgement lost events in a crash test."
+  },
+  {
+   "kind": "decision",
+   "text": "src/events.js inserts events with one multi-row statement per batch instead of one statement per event.",
+   "why": "Throughput rose from 900 to 11,000 events a second."
+  },
+  {
+   "kind": "fact",
+   "text": "Ingest sustained 14,000 events a second in the load test of 3 September, with the database as the limit.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The HTTP body limit on the ingest route is 2 MB.",
+   "why": "A client once sent 90 MB and stalled the event loop while it was parsed."
+  },
+  {
+   "kind": "decision",
+   "text": "Events with `at` more than 10 minutes in the future are rejected.",
+   "why": "A customer machine with a wrong clock sent usage dated 2027."
+  },
+  {
+   "kind": "decision",
+   "text": "Events arriving after their month is closed are billed as a separate line on the next invoice.",
+   "why": "Issued invoices stay as they are."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Negative storage totals appeared in August because a collector computed deltas and lost its last value on restart; it now sends absolute samples.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The spending cap check reads a running total cached in memory for 30 seconds.",
+   "why": "Summing usage on every API call added 25 ms."
+  },
+  {
+   "kind": "fact",
+   "text": "Because of the cached total, an account can overshoot its spending cap by up to 30 seconds of usage, and the public docs say so.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Cap warnings are sent at 50, 80 and 100 percent, each once per billing month, tracked in the table `cap_notices`.",
+   "why": "Without the table a busy account got hundreds of mails."
+  },
+  {
+   "kind": "decision",
+   "text": "API keys are stored as SHA-256 hashes, with the first 8 characters kept in clear for lookup.",
+   "why": "A database dump must not give working keys."
+  },
+  {
+   "kind": "constraint",
+   "text": "Every query on customer data in src/store.js takes the account id as a required argument.",
+   "why": "A missing filter showed one account another's invoices in staging."
+  },
+  {
+   "kind": "decision",
+   "text": "Public list endpoints page with an opaque cursor built from sort key and id, not with offsets.",
+   "why": "Offset paging skipped rows while new ones arrived."
+  },
+  {
+   "kind": "decision",
+   "text": "The default page size is 50 and the maximum is 200.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The public API limits each API key to 100 requests per second and sends `Retry-After` when it refuses.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`/healthz` in src/server.js only says the process is alive, while `/readyz` also checks Postgres and NATS.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "All API instances restarted in a loop on 12 August because the liveness probe queried the database, which was slow at that moment.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On SIGTERM the server stops accepting requests, finishes open ones for up to 25 seconds and then closes the pool.",
+   "why": "Deploys were cutting off ingest batches."
+  },
+  {
+   "kind": "decision",
+   "text": "We log with `pino` and a custom formatter, and replaced `winston` in February.",
+   "why": "Logging took 8 percent of CPU under load."
+  },
+  {
+   "kind": "decision",
+   "text": "Metrics are exposed for Prometheus with `prom-client`, and account ids are never used as labels.",
+   "why": "A label per account created millions of series."
+  },
+  {
+   "kind": "decision",
+   "text": "Tests use the built-in `node:test` runner, and we removed Jest in March.",
+   "why": "The test run fell from 48 s to 13 s."
+  },
+  {
+   "kind": "constraint",
+   "text": "Code that needs the current time takes a `now` argument or clock object and does not call `Date.now()` itself.",
+   "why": "Month-end behaviour must be testable on any day."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A test that failed on the first day of each month was caused by fixtures dated relative to today.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`tests/golden/` holds 25 real-shaped accounts with expected invoices, and any change in totals fails CI.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When a golden invoice total changes on purpose, regenerate the file and state the old and new cents in the pull request.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Dependencies are pinned in the lockfile and CI installs with `npm ci`.",
+   "why": "A floating minor version of a date library changed output in April."
+  },
+  {
+   "kind": "decision",
+   "text": "We removed `moment` and use `date-fns` with its UTC helpers.",
+   "why": "Moment mutated dates in place and caused two period bugs."
+  },
+  {
+   "kind": "fact",
+   "text": "The project moved from CommonJS to ES modules on 6 October, with all eleven source and config files changed in one pull request.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The first deploy after the ES module switch failed because one script still used `__dirname`.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Every file in `src/` starts with `// @ts-check`, and CI runs `tsc --noEmit` over JSDoc types.",
+   "why": "We want type errors caught without a build step."
+  },
+  {
+   "kind": "decision",
+   "text": "src/server.js maps domain errors to HTTP answers in one error handler; other modules throw and never build responses.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An unhandled rejection in src/webhooks.js killed the API process on 29 September when a DNS lookup failed.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The exchange rate used for an invoice is copied onto the invoice when it is issued.",
+   "why": "Reprinting later must give the same amounts."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Invoices issued on Easter Monday, 6 April, stopped with an error because no rate existed for that day; the code now takes the latest earlier rate.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Tax is computed once on the invoice subtotal, not line by line.",
+   "why": "Line-by-line rounding differed from the accounting system by a few cents."
+  },
+  {
+   "kind": "fact",
+   "text": "A draft invoice preview is computed on request and never stored.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The preview and the final invoice differed in September because the preview read raw events and the close read rollups.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Preview and month close both call `buildLines()` in src/invoices.js.",
+   "why": "One code path cannot give two totals."
+  },
+  {
+   "kind": "decision",
+   "text": "PDF rendering is queued and runs after the invoice is committed.",
+   "why": "A renderer outage must not stop the month close."
+  },
+  {
+   "kind": "fact",
+   "text": "Rendering one invoice PDF takes about 1.2 s, and the queue runs 6 renders in parallel.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "PDFs showed empty boxes for Japanese customer names until a Noto CJK font was added to the renderer image in July.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The invoice HTML template escapes all customer-supplied text.",
+   "why": "A company name containing a script tag reached the renderer in a penetration test."
+  },
+  {
+   "kind": "decision",
+   "text": "Closing an account marks it `closedAt` and keeps its rows.",
+   "why": "Old invoices and ledger entries still refer to it."
+  },
+  {
+   "kind": "decision",
+   "text": "Raw events older than 13 months are exported to Parquet files and detached from Postgres.",
+   "why": "The usage table had passed 1.4 TB."
+  },
+  {
+   "kind": "fact",
+   "text": "Raw events take about 260 bytes a row including indexes, and we add roughly 35 million rows a day.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Invoice queries slowed tenfold on 2 October because autovacuum statistics were stale after a large backfill; we now run `ANALYZE` after backfills.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a backfill, pause the rollup worker, load in chunks of 100,000 rows, run `ANALYZE` and then start the worker again.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Customer-facing usage graphs read from the hourly rollups and may lag by up to 5 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We rejected Redis for caching and keep caches inside the Node process.",
+   "why": "One more service to run was not worth it at four API instances."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A plan change took effect on only one of the API instances for an hour because plans were cached at startup without expiry.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The plan cache now expires after 60 seconds and is also cleared by a NATS message on publish.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Event loop stalls of 2 s in October came from a catastrophic regular expression that validated project names.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Admin actions that change money are written to the table `audit_log` with the person, the old value and the new value.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The database role used by the application has no UPDATE or DELETE right on the credit ledger or `audit_log`.",
+   "why": "Append-only has to be enforced, not just agreed."
+  },
+  {
+   "kind": "decision",
+   "text": "At the design meeting on 4 November, Priya Nair and Joao Pinto agreed to keep one deployable service and not split off invoicing.",
+   "why": "The team is too small to run separate release cycles."
+  },
+  {
+   "kind": "fact",
+   "text": "src/invoices.js had grown to 1,900 lines by November, and its tax code is planned to move into a module of its own in January.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 12 January 2026 production deployments go out on Tuesdays and Thursdays between 11:00 and 15:00 UTC.",
+   "why": "This keeps releases clear of the morning event peak and leaves working hours to roll back."
+  },
+  {
+   "kind": "constraint",
+   "text": "No production deployment is made from 28 December 2026 through the end of the year, except a fix approved by Tomas Reiner, the engineering lead.",
+   "why": "Year-end invoicing runs with half the team away."
+  },
+  {
+   "kind": "procedure",
+   "text": "To roll back a release, start the Jenkins job `deploy` with the previous image tag and then watch the ingest lag dashboard for 15 minutes. Announce the rollback in #releases.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The API runs on three virtual machines, api-1 to api-3, each with 4 vCPUs and 8 GB of memory, behind a HAProxy pair in Frankfurt.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We added api-3 on 9 March 2026 instead of enlarging the two existing machines.",
+   "why": "With three machines one can be drained for patching while two still carry the peak."
+  },
+  {
+   "kind": "procedure",
+   "text": "Before patching an API machine, set it to drain in HAProxy and wait until its open connections are below 5. Patch and reboot, then check `/health` before putting it back.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The staging environment lives on a single host, stage-1, with 16 GB of memory, which Kenji Mori looks after.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Staging was down on 17 February 2026 because old Docker images had filled the root volume of stage-1.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 20 February 2026 a weekly cron job on stage-1 removes images older than 14 days.",
+   "why": "Manual cleanup was forgotten and staging stopped."
+  },
+  {
+   "kind": "fact",
+   "text": "NATS JetStream runs as a cluster of three nodes, nats-1 to nats-3, in Frankfurt.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Ingest stalled for 25 minutes on 8 April 2026 after nats-2 and nats-3 were rebooted together and the cluster lost quorum.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Only one NATS node may be restarted at a time, and the next one only after the cluster reports all replicas current.",
+   "why": "Two missing nodes out of three stop the stream."
+  },
+  {
+   "kind": "fact",
+   "text": "Jenkins runs on the host ci-1, a refurbished Dell server in the rack in the Zurich office.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "No builds ran on 2 June 2026 because a cleaner had unplugged the office UPS and ci-1 lost power.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will move Jenkins from the office rack to a hosted virtual machine in the first quarter of 2027; Kenji Mori owns the move.",
+   "why": "An office power cut should not stop releases or the month close."
+  },
+  {
+   "kind": "fact",
+   "text": "The UPS in the Zurich office rack holds the current load for about 12 minutes; its battery was replaced on 15 June 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The on-call rota changes every Monday at 10:00 Zurich time. The outgoing person writes open alerts and half-finished work into the handover page before passing on the phone.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The person on call must acknowledge a page within 15 minutes; after that PagerDuty calls Tomas Reiner.",
+   "why": "Ingest lag grows quickly during the morning peak."
+  },
+  {
+   "kind": "decision",
+   "text": "From 1 May 2026 on-call duty is paid at CHF 350 a week.",
+   "why": "The team agreed that being reachable at night should not be unpaid."
+  },
+  {
+   "kind": "fact",
+   "text": "Four people share the on-call rota: Kenji Mori, Aisha Bello, Priya Nair and Tomas Reiner.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After an incident that customers noticed, the person who was on call writes a review within five working days. It is discussed at the next Friday engineering meeting.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The engineering meeting is on Fridays at 09:30 Zurich time and lasts 45 minutes; Aisha Bello keeps the notes.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 7 September 2026 the daily standup is written in #meterline-dev instead of held as a call.",
+   "why": "Sofia Lindqvist joined from Stockholm and the team wanted fewer interruptions in the morning."
+  },
+  {
+   "kind": "fact",
+   "text": "Sofia Lindqvist started on 1 September 2026 as the second support engineer beside Joao Pinto.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Aisha Bello works from Lisbon and comes to the Zurich office in the first week of every other month.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A new colleague gets VPN access, a hardware security key and read-only database access on the first day. Write access to production is granted by Tomas Reiner after four weeks.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Production SSH logins require a hardware security key; password logins are switched off on all servers.",
+   "why": "A leaked password alone must not open a billing machine."
+  },
+  {
+   "kind": "decision",
+   "text": "We bought two YubiKeys per person in March 2026, one to carry and one locked in the office safe.",
+   "why": "Kenji Mori lost his only key on a train and was locked out for a day."
+  },
+  {
+   "kind": "fact",
+   "text": "Lena holds the key to the office safe, and the second key is with Tomas Reiner.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When someone leaves the team, remove their VPN certificate, GitHub membership and admin console login on their last day, and tick each item in the offboarding ticket.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office printer on the second floor is the one used for paper invoices and letters; toner is ordered by Lena from Büro Frei.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Norvik Robotics received its April invoice a week late because the office printer's drum had failed and the replacement took five days.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Norvik Robotics asks for its purchase order number on every invoice; the current one is PO-2026-0418.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The contact for billing questions at Norvik Robotics is Henrik Dahl in Oslo.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Halden Cloud's technical contact is Mira Haugen, who wants to be told two weeks ahead of any maintenance that touches ingest.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before planned ingest maintenance, Joao Pinto mails Halden Cloud and asks them to buffer events. Start only after they have confirmed.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We schedule ingest maintenance on Sundays from 20:00 UTC.",
+   "why": "Event traffic is lowest then and far from Halden Cloud's morning peak."
+  },
+  {
+   "kind": "fact",
+   "text": "Halden Cloud runs about 1,400 build agents that report build minutes to us.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Halden Cloud's build minutes were too high on 14 July 2026 because one of their agents had a clock 2 hours ahead and their retry script re-sent its events with new ids.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 21 July 2026 Halden Cloud agreed to keep the event id unchanged when their scripts retry.",
+   "why": "New ids on retry had caused minutes to be counted twice."
+  },
+  {
+   "kind": "fact",
+   "text": "Orbis Bank has a named support contact on our side, Joao Pinto, and reports problems by phone before writing a ticket.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Orbis Bank forbids screen sharing that shows its account data; support sends it written excerpts instead.",
+   "why": "Their security team set this condition in the review of 11 March 2026."
+  },
+  {
+   "kind": "fact",
+   "text": "Orbis Bank sends a security questionnaire of about 120 questions every October, and Priya Nair coordinates the answers.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To answer a customer's security questionnaire, start from last year's answers in the shared drive, have Kenji Mori check the infrastructure section and Priya Nair sign it off.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Tessera's integration is maintained by Paolo Greco, who tests webhook changes against our staging before they go live.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since June 2026 changes of our outgoing IP addresses are mailed to customers 30 days ahead and listed in the README.",
+   "why": "Tessera's firewall had silently blocked our webhooks in May."
+  },
+  {
+   "kind": "fact",
+   "text": "Quill Analytics became a customer on 3 August 2026 and mainly uses storage, about 18 TB.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Brightloom, a design agency in Porto, has 6 developer seats and pays by a company card that expires in February 2027.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Brightloom's September charge failed because their bank blocked it as a foreign payment; it went through after their finance person released it.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When a customer's card charge has failed for good, support writes to the billing contact the same day with a link to update the card. Sofia Lindqvist follows up after five working days.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We do not suspend an account for an unpaid invoice without a person from finance confirming it.",
+   "why": "An automatic suspension could stop a customer's builds over a bank error."
+  },
+  {
+   "kind": "fact",
+   "text": "Support tickets are handled in Zammad, hosted on the VM help-1 in Frankfurt.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The first answer to a support ticket from a paying customer is due within one working day, and within 4 hours for Orbis Bank and Halden Cloud.",
+   "why": "It is what our support agreement promises."
+  },
+  {
+   "kind": "procedure",
+   "text": "For a ticket about a wrong invoice, attach the invoice number, the account id and the usage export for the period before handing it to engineering.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "In November 2026 support closed 214 tickets, of which 61 were questions about invoices.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Support mails sat unanswered over the Easter weekend because the mailbox forwarding to Zammad had stopped after a password change.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 10 April 2026 a test mail is sent to the support address every hour and an alert fires if no ticket appears.",
+   "why": "A broken mail forwarding went unnoticed for four days."
+  },
+  {
+   "kind": "fact",
+   "text": "Metrics are collected by Prometheus and shown in Grafana, both on the host mon-1.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Metrics are kept for 90 days on mon-1.",
+   "why": "Longer retention would need a larger volume than the host has."
+  },
+  {
+   "kind": "procedure",
+   "text": "When the ingest lag alert fires, check the NATS consumer backlog first, then the Postgres lock view. Restart the usage worker only if the backlog is not shrinking after 10 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 4 May 2026 the ingest lag alert pages only when the lag stays above 5 minutes for 10 minutes.",
+   "why": "Short spikes during Halden Cloud's peak woke people for nothing."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Alerts were silent on 23 August 2026 because mon-1 itself had run out of memory and nothing watched it.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "An external uptime check now watches mon-1 and the public API every minute.",
+   "why": "The monitoring host cannot report its own failure."
+  },
+  {
+   "kind": "fact",
+   "text": "TLS certificates are issued by Let's Encrypt and renewed automatically, with an alert 21 days before expiry.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The domain meterline.example is registered until 30 September 2027 and Lena pays the renewal.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Outgoing mail, including invoice notifications, is sent through Postmark.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "About 300 invoice mails bounced on 2 October 2026 because a DNS change had removed the DKIM record.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a DNS change, export the zone, have a second person compare old and new records, and lower the TTL to 300 seconds a day ahead.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Secrets for production are kept in HashiCorp Vault on the host vault-1; Kenji Mori and Tomas Reiner can unseal it.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After a reboot of vault-1, unseal Vault before restarting the API machines, or they start without the gateway key.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Card charges failed for 40 minutes on 19 May 2026 because vault-1 had been rebooted by an automatic update and stayed sealed.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Automatic reboots after updates were switched off on vault-1 and pg-ledger-01 on 20 May 2026.",
+   "why": "An unplanned reboot had stopped card charges."
+  },
+  {
+   "kind": "procedure",
+   "text": "Once a quarter Kenji Mori restores the latest full backup to a spare host and compares the invoice count and total with production.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The restore test on 6 October 2026 took 1 hour 35 minutes from start to a usable database.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Backups of customer data are stored only in EU regions.",
+   "why": "Our data processing agreements promise it."
+  },
+  {
+   "kind": "procedure",
+   "text": "If pg-ledger-01 fails, stop the usage workers, promote the replica, point the connection string in Vault to it and restart the workers. Tell finance, since the last seconds of writes may be missing.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Failover of the database is started by a person, not automatically.",
+   "why": "The March duplicate invoices showed what an unattended failover can set off."
+  },
+  {
+   "kind": "decision",
+   "text": "Since April 2026 the month-end job takes a lock in Postgres before it starts and exits if the lock is held.",
+   "why": "It ran on two machines at once in March."
+  },
+  {
+   "kind": "fact",
+   "text": "billing-1 is the active billing machine and billing-2 is its standby; both are in Frankfurt.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "On the first working day of the month, Priya Nair checks the count of issued invoices against the count of active paying accounts and notes both in #finance.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Infrastructure cost us EUR 6'840.00 in October 2026, of which the database hosts were the largest item.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The infrastructure budget for 2027 is capped at EUR 95'000.00, agreed at the planning meeting on 19 November 2026.",
+   "why": "Finance wants hosting to grow more slowly than revenue."
+  },
+  {
+   "kind": "fact",
+   "text": "Jenkins build agents are switched off from 20:00 to 06:00 Zurich time, which saves about EUR 180.00 a month.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We moved log storage from a hosted service to Loki on mon-1's sister host logs-1 in July 2026.",
+   "why": "The hosted service had become our second-largest monthly bill."
+  },
+  {
+   "kind": "constraint",
+   "text": "Logs on logs-1 are deleted after 30 days.",
+   "why": "They can contain account data that we have no reason to keep longer."
+  },
+  {
+   "kind": "procedure",
+   "text": "Any new monthly expense above EUR 200.00 is proposed in #finance and approved by Marta Keller before the card is entered.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team's laptops are MacBook Pros on a four-year replacement cycle; three are due in spring 2027.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Lena keeps two spare laptops in the office cupboard, set up with disk encryption.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A lost laptop or security key is reported to Kenji Mori at once, who revokes its certificates and locks the device remotely.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The meeting room Säntis in the Zurich office has the only camera and microphone set for hybrid meetings.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The quarterly customer call with Halden Cloud on 24 June 2026 started 20 minutes late because the meeting room speaker had not been charged.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Quarterly review calls with Halden Cloud are attended by Tomas Reiner and Joao Pinto.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Customers on the Team plan get email support only; phone support is kept for the Enterprise plan.",
+   "why": "Two support engineers cannot staff a phone line for everyone."
+  },
+  {
+   "kind": "fact",
+   "text": "The plans on sale are Free, Team and Enterprise; Team costs USD 49.00 a month.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Enterprise contracts are signed for at least 12 months.",
+   "why": "Sales gives volume prices only against a commitment."
+  },
+  {
+   "kind": "decision",
+   "text": "The Free plan has included 2,000 build minutes a month since 1 June 2026, down from 3,000.",
+   "why": "Free accounts were using the build machines for scheduled jobs that cost more than they brought in."
+  },
+  {
+   "kind": "procedure",
+   "text": "A price change is announced by mail to all paying accounts 60 days ahead. Joao Pinto prepares answers for support before the mail goes out.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "On 30 November 2026 there were 1,930 active accounts, 418 of them paying.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "An annual billing option is planned for the second quarter of 2027, not earlier.",
+   "why": "Finance first wants the year-end close done once on the current system."
+  },
+  {
+   "kind": "fact",
+   "text": "Paylane announced a maintenance window for 10 January 2027 from 01:00 to 03:00 UTC in a mail of 15 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If Paylane is down, do not press manual retry in the admin console. Wait for Ingrid Solheim or their status page to confirm recovery, then charge the open invoices.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Seven customers saw a pending double charge on 3 September 2026 because a support engineer retried charges by hand while Paylane was still confirming the first ones.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our account manager at the hosting provider is Jonas Weber, who handles requests for more capacity with about a week's notice.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Our hosting account allows at most 20 virtual machines in Frankfurt until a higher quota is requested.",
+   "why": "It is the provider's default limit."
+  },
+  {
+   "kind": "fact",
+   "text": "The yearly penetration test was done by the firm Kestrel Security from 14 to 18 September 2026 and reported two medium findings.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The admin console is reachable only over the VPN since 25 September 2026.",
+   "why": "The penetration test flagged its public login page."
+  },
+  {
+   "kind": "procedure",
+   "text": "A customer's request to delete their account is confirmed with the account owner by mail, then handled by support within 30 days. Invoices stay in the archive.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A SOC 2 Type I audit is planned for May 2027, with Priya Nair as the internal lead.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will not offer on-premises installations.",
+   "why": "Asked by a prospect in August 2026, the team judged it could not support a second way of running the product."
+  },
+  {
+   "kind": "fact",
+   "text": "The prospect Fjord Mobility runs a trial from 1 December 2026 to 15 January 2027 with an expected 3 million API calls a month.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a trial with more than 1 million API calls a month starts, Kenji Mori runs a load test on staging at twice the expected rate.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The load test on 25 November 2026 reached 2,300 events per second before ingest lag began to grow.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Load tests must not call the Paylane sandbox.",
+   "why": "The sandbox is shared with the mobile team and our test traffic would disturb them."
+  },
+  {
+   "kind": "fact",
+   "text": "The team offsite for 2027 is booked in Chur from 3 to 5 March 2027; it was arranged by Lena on 4 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Holidays are entered in the team calendar at least three weeks ahead, and whoever is on call that week arranges a swap themselves.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "At least one of Kenji Mori and Tomas Reiner stays reachable in any week.",
+   "why": "Only the two of them can unseal Vault."
+  },
+  {
+   "kind": "fact",
+   "text": "The office in Zurich is closed from 24 December 2026 to 3 January 2027; support answers tickets with one person each working day.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Exports for Quill Analytics timed out on 12 October 2026 because the query ran on the Dublin replica and was cancelled by replication conflicts.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Heavy support queries are run on the Dublin replica, not on pg-ledger-01.",
+   "why": "A support query had slowed invoice writes in February 2026."
+  },
+  {
+   "kind": "fact",
+   "text": "The analytics warehouse in Virginia is loaded every night and is used by finance for revenue charts.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Finance saw revenue charts two days old on 9 November 2026 because the warehouse load job's access token had expired.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Access tokens of scheduled jobs are listed in a shared sheet with owner and expiry date; Aisha Bello goes through it on the first Friday of each month.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Customer data may not be copied to laptops, not even to debug a support case.",
+   "why": "The data processing agreements limit where it may be held."
+  },
+  {
+   "kind": "fact",
+   "text": "Joao Pinto is on parental leave from 1 February to 31 March 2027, and Sofia Lindqvist leads support in that time.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A third support engineer will be hired to start by 1 January 2027 only on a six-month contract.",
+   "why": "It covers the parental leave without committing next year's budget for longer."
+  }
+ ]
+}

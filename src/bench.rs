@@ -987,7 +987,11 @@ fn walkdir_files(dir: &Path) -> Vec<PathBuf> {
 /// the paper. No model answers anything here: this says whether the evidence is found, not how it is used.
 fn longmem(file: &Path, work: &Path, n: usize, lexical: bool) -> Result<Value> {
     let ds: Vec<Value> = serde_json::from_str(&fs::read_to_string(file)?)?;
-    let qs: Vec<&Value> = ds.iter().filter(|q| !q["question_id"].as_str().unwrap_or("").ends_with("_abs")).take(n).collect();
+    // MEN_LONGMEM_OUT=<file>: all 500 questions, and which sessions were found for each (a reader answers from them)
+    let dump = std::env::var_os("MEN_LONGMEM_OUT");
+    let unanswerable = |q: &Value| q["question_id"].as_str().unwrap_or("").ends_with("_abs");
+    let qs: Vec<&Value> = ds.iter().filter(|q| dump.is_some() || !unanswerable(q)).take(n).collect();
+    let mut picked = vec![];
     let fresh = !work.join("men.db").exists();
     fs::create_dir_all(work)?;
     let mut st = crate::store::Store::open_at(work, 5000)?;
@@ -1046,6 +1050,12 @@ fn longmem(file: &Path, work: &Path, n: usize, lexical: bool) -> Result<Value> {
                 found.push(s);
             }
         }
+        if dump.is_some() {
+            picked.push(json!({"question_id": p, "sessions": found.iter().take(10).collect::<Vec<_>>()}));
+            if unanswerable(q) {
+                continue;
+            }
+        }
         let gold: Vec<&str> = q["answer_session_ids"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
         for k in ["all", q["question_type"].as_str().unwrap_or("")] {
             let e = per.entry(k.to_string()).or_default();
@@ -1057,6 +1067,9 @@ fn longmem(file: &Path, work: &Path, n: usize, lexical: bool) -> Result<Value> {
                 e[i] += gold.iter().all(|g| found.iter().take(n).any(|s| s == g)) as usize;
             }
         }
+    }
+    if let Some(f) = dump {
+        fs::write(f, serde_json::to_string(&picked)?)?;
     }
     let pct = |a: usize, n: usize| (1000.0 * a as f64 / n.max(1) as f64).round() / 10.0;
     Ok(json!({"dataset": "LongMemEval-S (cleaned), retrieval of answer sessions", "mode": if semantic { "hybrid" } else { "lexical" }, "questions": qs.len(), "prepare_s": prepared.round(),

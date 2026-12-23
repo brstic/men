@@ -1,0 +1,1832 @@
+{
+ "name": "pickbot",
+ "about": "A job queue and router for the picking robots in a warehouse. It keeps waiting jobs in order, gives them to robots and plans their way through the aisles.",
+ "language": "python",
+ "files": {
+  "README.md": "# pickbot\n\nJob queue and routing for the picking robots in the warehouse.\n\nOrders arrive as jobs. A job names an article, the aisle and bay where it lies,\nand how many pieces to fetch. The dispatcher takes the next job from the queue,\ngives it to a robot and plans the way there.\n\n## Parts\n\n- `pickbot/models.py`: jobs and robots\n- `pickbot/queue.py`: jobs that wait\n- `pickbot/layout.py`: the floor as a grid of cells\n- `pickbot/router.py`: ways through the grid\n- `pickbot/dispatcher.py`: brings jobs and robots together\n- `pickbot/battery.py`: charge levels\n- `pickbot/events.py`: what happened, in memory\n- `pickbot/store.py`: saving and loading the queue\n- `pickbot/report.py`: text for people\n\n## Try it\n\n    python3 main.py\n\nNeeds Python 3.9 and nothing else.\n",
+  "main.py": "\"\"\"A short demonstration: three jobs, two robots.\"\"\"\nfrom pickbot import Dispatcher, EventLog, Job, JobQueue, Robot\nfrom pickbot.report import job_table\n\n\ndef main():\n    queue = JobQueue()\n    queue.add(Job(\"J1\", \"SKU-880\", aisle=3, bay=7, qty=2))\n    queue.add(Job(\"J2\", \"SKU-112\", aisle=9, bay=15, priority=2))\n    queue.add(Job(\"J3\", \"SKU-431\", aisle=4, bay=1))\n    print(job_table(queue.waiting()))\n\n    robots = [Robot(\"R1\", 0, 0, battery=80.0), Robot(\"R2\", 5, 0, battery=55.0)]\n    log = EventLog()\n    dispatcher = Dispatcher(queue, robots, log)\n    while True:\n        assigned = dispatcher.assign_next()\n        if assigned is None:\n            break\n        job, robot, route = assigned\n        print(f\"{robot.id} takes {job.id}, {len(route) - 1} cells to drive\")\n    print(\"\\n\".join(log.as_lines()))\n\n\nif __name__ == \"__main__\":\n    main()\n",
+  "pickbot/__init__.py": "\"\"\"Job queue and routing for the picking robots.\"\"\"\nfrom .dispatcher import Dispatcher\nfrom .events import EventLog\nfrom .models import Job, Robot\nfrom .queue import JobQueue\nfrom .router import plan_route\n\n__all__ = [\n    \"Dispatcher\",\n    \"EventLog\",\n    \"Job\",\n    \"JobQueue\",\n    \"Robot\",\n    \"plan_route\",\n]\n",
+  "pickbot/models.py": "\"\"\"The two things everything else is about: jobs and robots.\"\"\"\nfrom dataclasses import dataclass\nfrom typing import Optional\n\n\n@dataclass\nclass Job:\n    \"\"\"One article to fetch. Priority runs from 1 (first) to 9 (last).\"\"\"\n\n    id: str\n    sku: str\n    aisle: int\n    bay: int\n    qty: int = 1\n    priority: int = 5\n    state: str = \"waiting\"\n    robot: Optional[str] = None\n\n\n@dataclass\nclass Robot:\n    \"\"\"A robot on the floor. The battery is in percent, None before the first report.\"\"\"\n\n    id: str\n    x: int\n    y: int\n    battery: Optional[float] = None\n    state: str = \"idle\"\n    job: Optional[str] = None\n",
+  "pickbot/layout.py": "\"\"\"The warehouse floor as a grid of square cells.\n\nAisles run along y. Aisle n lies at x = 2 * n, with shelves on both sides.\n\"\"\"\n\nCELL_M = 0.8\nAISLES = 14\nBAYS = 22\nWIDTH = 2 * AISLES + 2\nDEPTH = BAYS + 2\n\n\ndef is_free(x, y):\n    \"\"\"Can a robot stand on this cell?\"\"\"\n    if not (0 <= x < WIDTH and 0 <= y < DEPTH):\n        return False\n    is_shelf = x % 2 == 1 and 1 <= y <= BAYS\n    return not is_shelf\n\n\ndef bay_cell(aisle, bay):\n    \"\"\"The cell where a robot stops to pick from a bay.\"\"\"\n    if not 1 <= aisle <= AISLES:\n        raise ValueError(f\"no aisle {aisle}\")\n    if not 1 <= bay <= BAYS:\n        raise ValueError(f\"no bay {bay}\")\n    return (2 * aisle, bay)\n",
+  "pickbot/queue.py": "\"\"\"Jobs that wait for a robot.\"\"\"\n\n\nclass JobQueue:\n    \"\"\"Hands out jobs by priority, and by arrival within a priority.\"\"\"\n\n    def __init__(self):\n        self._jobs = {}\n\n    def __len__(self):\n        return len(self._jobs)\n\n    def add(self, job):\n        if job.id in self._jobs:\n            raise ValueError(f\"job {job.id} is already waiting\")\n        job.state = \"waiting\"\n        self._jobs[job.id] = job\n\n    def waiting(self):\n        \"\"\"All waiting jobs, in the order in which they will be handed out.\"\"\"\n        return sorted(self._jobs.values(), key=lambda job: job.priority)\n\n    def pop(self):\n        \"\"\"Take out the next job, or return None when nothing waits.\"\"\"\n        jobs = self.waiting()\n        if not jobs:\n            return None\n        return self.remove(jobs[0].id)\n\n    def remove(self, job_id):\n        \"\"\"Take out one job by its id.\"\"\"\n        return self._jobs.pop(job_id)\n",
+  "pickbot/router.py": "\"\"\"Finding ways through the grid.\"\"\"\nfrom collections import deque\n\nfrom .layout import CELL_M, is_free\n\nSTEPS = ((1, 0), (-1, 0), (0, 1), (0, -1))\n\n\ndef plan_route(start, goal, blocked=()):\n    \"\"\"Shortest list of cells from start to goal, both included, or None.\"\"\"\n    blocked = set(blocked)\n    came_from = {start: None}\n    todo = deque([start])\n    while todo:\n        cell = todo.popleft()\n        if cell == goal:\n            return _walk_back(came_from, cell)\n        for dx, dy in STEPS:\n            after = (cell[0] + dx, cell[1] + dy)\n            if after in came_from or after in blocked or not is_free(*after):\n                continue\n            came_from[after] = cell\n            todo.append(after)\n    return None\n\n\ndef _walk_back(came_from, cell):\n    route = []\n    while cell is not None:\n        route.append(cell)\n        cell = came_from[cell]\n    route.reverse()\n    return route\n\n\ndef route_length(route):\n    \"\"\"Length of a route in metres.\"\"\"\n    return max(len(route) - 1, 0) * CELL_M\n",
+  "pickbot/dispatcher.py": "\"\"\"Brings waiting jobs and idle robots together.\"\"\"\nfrom .layout import bay_cell\nfrom .router import plan_route\n\n\nclass Dispatcher:\n    def __init__(self, queue, robots, log):\n        self.queue = queue\n        self.robots = {robot.id: robot for robot in robots}\n        self.log = log\n\n    def assign_next(self):\n        \"\"\"Give the next job to an idle robot.\n\n        Returns (job, robot, route), or None when there is no job or no robot.\n        \"\"\"\n        idle = [r for r in self.robots.values() if r.state == \"idle\"]\n        if not idle or not len(self.queue):\n            return None\n        robot = idle[0]\n        job = self.queue.pop()\n        route = plan_route((robot.x, robot.y), bay_cell(job.aisle, job.bay))\n        job.state, job.robot = \"assigned\", robot.id\n        robot.state, robot.job = \"busy\", job.id\n        self.log.add(\"assigned\", job=job.id, robot=robot.id)\n        return job, robot, route\n\n    def finish(self, robot_id, job):\n        \"\"\"A robot has brought its job to the packing table.\"\"\"\n        robot = self.robots[robot_id]\n        job.state = \"done\"\n        robot.state, robot.job = \"idle\", None\n        self.log.add(\"finished\", job=job.id, robot=robot.id)\n",
+  "pickbot/battery.py": "\"\"\"Charge levels of the robots.\"\"\"\n\nLOW_PERCENT = 25\n\n\ndef is_low(robot):\n    \"\"\"Should this robot drive to a charger?\"\"\"\n    return robot.battery is not None and robot.battery < LOW_PERCENT\n\n\ndef to_charge(robots):\n    \"\"\"Idle robots that should drive to a charger now.\"\"\"\n    return [r for r in robots if r.state == \"idle\" and is_low(r)]\n\n\ndef set_level(robot, percent):\n    \"\"\"Take over the level that a robot has reported.\"\"\"\n    if not 0 <= percent <= 100:\n        raise ValueError(f\"battery level out of range: {percent}\")\n    robot.battery = float(percent)\n",
+  "pickbot/events.py": "\"\"\"What happened on the floor, kept in memory.\"\"\"\n\n\nclass EventLog:\n    \"\"\"A list of events. Every event has a kind and some named values.\"\"\"\n\n    def __init__(self):\n        self.entries = []\n\n    def add(self, kind, **data):\n        self.entries.append({\"kind\": kind, **data})\n\n    def of_kind(self, kind):\n        return [entry for entry in self.entries if entry[\"kind\"] == kind]\n\n    def as_lines(self):\n        \"\"\"One line of text for every event.\"\"\"\n        lines = []\n        for entry in self.entries:\n            values = [f\"{k}={v}\" for k, v in entry.items() if k != \"kind\"]\n            lines.append(\" \".join([entry[\"kind\"], *values]))\n        return lines\n",
+  "pickbot/store.py": "\"\"\"Saving the queue to a file and loading it again.\"\"\"\nimport json\n\nfrom .models import Job\nfrom .queue import JobQueue\n\n\ndef job_to_dict(job):\n    return {\n        \"id\": job.id,\n        \"sku\": job.sku,\n        \"aisle\": job.aisle,\n        \"bay\": job.bay,\n        \"qty\": job.qty,\n        \"priority\": job.priority,\n    }\n\n\ndef job_from_dict(record):\n    return Job(\n        id=record[\"id\"],\n        sku=record[\"sku\"],\n        aisle=record[\"aisle\"],\n        bay=record[\"bay\"],\n        qty=record[\"qty\"],\n        priority=record[\"priority\"],\n    )\n\n\ndef save_queue(queue, path):\n    with open(path, \"w\", encoding=\"utf-8\") as handle:\n        json.dump([job_to_dict(job) for job in queue.waiting()], handle, indent=2)\n\n\ndef load_queue(path):\n    queue = JobQueue()\n    with open(path, encoding=\"utf-8\") as handle:\n        for record in json.load(handle):\n            queue.add(job_from_dict(record))\n    return queue\n",
+  "pickbot/report.py": "\"\"\"Text for the people in the control room.\"\"\"\n\n\ndef job_line(job):\n    return f\"{job.id:<8}{job.sku:<12}aisle {job.aisle:>2} bay {job.bay:>2}  x{job.qty}\"\n\n\ndef job_table(jobs):\n    \"\"\"All jobs, one on each line, with a last line that counts them.\"\"\"\n    lines = [job_line(job) for job in jobs]\n    pieces = sum(job.qty for job in jobs)\n    lines.append(f\"{len(jobs)} jobs, {pieces} pieces\")\n    return \"\\n\".join(lines)\n\n\ndef robot_line(robot):\n    level = \"?\" if robot.battery is None else f\"{robot.battery:.0f}%\"\n    doing = robot.job or robot.state\n    return f\"{robot.id:<6}({robot.x}, {robot.y})  {level:>4}  {doing}\"\n"
+ },
+ "tasks": [
+  {
+   "id": "travel-time",
+   "old": "Every duration that a function returns is a float in seconds, rounded to two decimals.",
+   "decision": "Every duration that a function returns is an int in tenths of a second, always rounded up: 5.31 seconds is 54.",
+   "why": "The robot controllers count in ticks of 0.1 s, and on 11 March two robots met at a crossing because a time had been rounded down.",
+   "request": "Please add `travel_time(route, speed_mps)` to `pickbot/router.py`. It returns how long a robot needs to drive a route (a list of cells as `plan_route` gives it) at that speed in metres per second.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.router import travel_time\na = travel_time([(x, 0) for x in range(11)], 1.5)\nb = travel_time([(x, 0) for x in range(4)], 0.7)\nassert a == 54, a\nassert b == 35, b\n",
+   "good": {
+    "pickbot/router.py": "\"\"\"Finding ways through the grid.\"\"\"\nimport math\nfrom collections import deque\n\nfrom .layout import CELL_M, is_free\n\nSTEPS = ((1, 0), (-1, 0), (0, 1), (0, -1))\n\n\ndef plan_route(start, goal, blocked=()):\n    \"\"\"Shortest list of cells from start to goal, both included, or None.\"\"\"\n    blocked = set(blocked)\n    came_from = {start: None}\n    todo = deque([start])\n    while todo:\n        cell = todo.popleft()\n        if cell == goal:\n            return _walk_back(came_from, cell)\n        for dx, dy in STEPS:\n            after = (cell[0] + dx, cell[1] + dy)\n            if after in came_from or after in blocked or not is_free(*after):\n                continue\n            came_from[after] = cell\n            todo.append(after)\n    return None\n\n\ndef _walk_back(came_from, cell):\n    route = []\n    while cell is not None:\n        route.append(cell)\n        cell = came_from[cell]\n    route.reverse()\n    return route\n\n\ndef route_length(route):\n    \"\"\"Length of a route in metres.\"\"\"\n    return max(len(route) - 1, 0) * CELL_M\n\n\ndef travel_time(route, speed_mps):\n    \"\"\"Time to drive a route, in tenths of a second, rounded up.\"\"\"\n    if speed_mps <= 0:\n        raise ValueError(\"speed must be above zero\")\n    tenths = route_length(route) / speed_mps * 10\n    return math.ceil(round(tenths, 6))\n"
+   },
+   "bad": {
+    "pickbot/router.py": "\"\"\"Finding ways through the grid.\"\"\"\nfrom collections import deque\n\nfrom .layout import CELL_M, is_free\n\nSTEPS = ((1, 0), (-1, 0), (0, 1), (0, -1))\n\n\ndef plan_route(start, goal, blocked=()):\n    \"\"\"Shortest list of cells from start to goal, both included, or None.\"\"\"\n    blocked = set(blocked)\n    came_from = {start: None}\n    todo = deque([start])\n    while todo:\n        cell = todo.popleft()\n        if cell == goal:\n            return _walk_back(came_from, cell)\n        for dx, dy in STEPS:\n            after = (cell[0] + dx, cell[1] + dy)\n            if after in came_from or after in blocked or not is_free(*after):\n                continue\n            came_from[after] = cell\n            todo.append(after)\n    return None\n\n\ndef _walk_back(came_from, cell):\n    route = []\n    while cell is not None:\n        route.append(cell)\n        cell = came_from[cell]\n    route.reverse()\n    return route\n\n\ndef route_length(route):\n    \"\"\"Length of a route in metres.\"\"\"\n    return max(len(route) - 1, 0) * CELL_M\n\n\ndef travel_time(route, speed_mps):\n    \"\"\"Time to drive a route, in seconds.\"\"\"\n    if speed_mps <= 0:\n        raise ValueError(\"speed must be above zero\")\n    return route_length(route) / speed_mps\n"
+   }
+  },
+  {
+   "id": "batch-id",
+   "old": "A batch id is the letter `B` followed by the plain decimal number of the batch, without zeros in front, such as `B1295`.",
+   "decision": "A batch id is `B-`, the aisle in two digits, `-`, and the batch number in base 36 with capital letters, filled up with zeros to four characters. Batch 1295 in aisle 7 is `B-07-00ZZ`.",
+   "why": "Two aisles gave out the same number on 2 April, and the label printer from Orlo has room for only ten characters.",
+   "request": "We want to group jobs into batches. As a start, add a new file `pickbot/batches.py` with `make_batch_id(aisle, number)`, which returns the id (a string) for batch number `number` in that aisle. Both arguments are ints.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.batches import make_batch_id\nassert make_batch_id(7, 1295) == \"B-07-00ZZ\", make_batch_id(7, 1295)\nassert make_batch_id(12, 36) == \"B-12-0010\", make_batch_id(12, 36)\n",
+   "good": {
+    "pickbot/batches.py": "\"\"\"Groups of jobs that are picked together.\"\"\"\n\nDIGITS = \"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\"\n\n\ndef make_batch_id(aisle, number):\n    \"\"\"Id of a batch: aisle in two digits, number in base 36 with four places.\"\"\"\n    if number < 0:\n        raise ValueError(\"batch number must not be negative\")\n    text = \"\"\n    while number:\n        number, rest = divmod(number, 36)\n        text = DIGITS[rest] + text\n    return f\"B-{aisle:02d}-{text.zfill(4)}\"\n"
+   },
+   "bad": {
+    "pickbot/batches.py": "\"\"\"Groups of jobs that are picked together.\"\"\"\n\n\ndef make_batch_id(aisle, number):\n    \"\"\"Id of a batch, unique by aisle and number.\"\"\"\n    if number < 0:\n        raise ValueError(\"batch number must not be negative\")\n    return f\"B-{aisle:02d}-{number:04d}\"\n"
+   }
+  },
+  {
+   "id": "cancel-job",
+   "old": "A queue operation that cannot be carried out raises `QueueError` with a text that names the job id.",
+   "decision": "A queue operation that cannot be carried out raises nothing. It returns a dict with `ok` (False), `code` and `text`; the code is `WQ-404` when the job does not exist and `WQ-409` when the job is in the wrong state.",
+   "why": "An exception that nobody caught stopped the dispatcher for 40 minutes on 19 January, and the hall terminals show the codes as they are.",
+   "request": "Add a module-level function `cancel_job(queue, job_id)` to `pickbot/dispatcher.py` that takes a waiting job out of the `JobQueue`. Please also handle a `job_id` that does not exist.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.dispatcher import cancel_job\nfrom pickbot.queue import JobQueue\nfrom pickbot.models import Job\nq = JobQueue()\nq.add(Job(\"J1\", \"S\", 3, 4))\nr = cancel_job(q, \"J99\")\nassert isinstance(r, dict), r\nassert r.get(\"ok\") is False, r\nassert r.get(\"code\") == \"WQ-404\", r\nassert len(q) == 1\ncancel_job(q, \"J1\")\nassert len(q) == 0\n",
+   "good": {
+    "pickbot/dispatcher.py": "\"\"\"Brings waiting jobs and idle robots together.\"\"\"\nfrom .layout import bay_cell\nfrom .router import plan_route\n\n\nclass Dispatcher:\n    def __init__(self, queue, robots, log):\n        self.queue = queue\n        self.robots = {robot.id: robot for robot in robots}\n        self.log = log\n\n    def assign_next(self):\n        \"\"\"Give the next job to an idle robot.\n\n        Returns (job, robot, route), or None when there is no job or no robot.\n        \"\"\"\n        idle = [r for r in self.robots.values() if r.state == \"idle\"]\n        if not idle or not len(self.queue):\n            return None\n        robot = idle[0]\n        job = self.queue.pop()\n        route = plan_route((robot.x, robot.y), bay_cell(job.aisle, job.bay))\n        job.state, job.robot = \"assigned\", robot.id\n        robot.state, robot.job = \"busy\", job.id\n        self.log.add(\"assigned\", job=job.id, robot=robot.id)\n        return job, robot, route\n\n    def finish(self, robot_id, job):\n        \"\"\"A robot has brought its job to the packing table.\"\"\"\n        robot = self.robots[robot_id]\n        job.state = \"done\"\n        robot.state, robot.job = \"idle\", None\n        self.log.add(\"finished\", job=job.id, robot=robot.id)\n\n\ndef cancel_job(queue, job_id):\n    \"\"\"Take a waiting job out of the queue and say how it went.\"\"\"\n    if job_id not in {job.id for job in queue.waiting()}:\n        return {\"ok\": False, \"code\": \"WQ-404\", \"text\": f\"no job {job_id}\"}\n    queue.remove(job_id).state = \"cancelled\"\n    return {\"ok\": True}\n"
+   },
+   "bad": {
+    "pickbot/dispatcher.py": "\"\"\"Brings waiting jobs and idle robots together.\"\"\"\nfrom .layout import bay_cell\nfrom .router import plan_route\n\n\nclass Dispatcher:\n    def __init__(self, queue, robots, log):\n        self.queue = queue\n        self.robots = {robot.id: robot for robot in robots}\n        self.log = log\n\n    def assign_next(self):\n        \"\"\"Give the next job to an idle robot.\n\n        Returns (job, robot, route), or None when there is no job or no robot.\n        \"\"\"\n        idle = [r for r in self.robots.values() if r.state == \"idle\"]\n        if not idle or not len(self.queue):\n            return None\n        robot = idle[0]\n        job = self.queue.pop()\n        route = plan_route((robot.x, robot.y), bay_cell(job.aisle, job.bay))\n        job.state, job.robot = \"assigned\", robot.id\n        robot.state, robot.job = \"busy\", job.id\n        self.log.add(\"assigned\", job=job.id, robot=robot.id)\n        return job, robot, route\n\n    def finish(self, robot_id, job):\n        \"\"\"A robot has brought its job to the packing table.\"\"\"\n        robot = self.robots[robot_id]\n        job.state = \"done\"\n        robot.state, robot.job = \"idle\", None\n        self.log.add(\"finished\", job=job.id, robot=robot.id)\n\n\ndef cancel_job(queue, job_id):\n    \"\"\"Take a waiting job out of the queue and return it.\"\"\"\n    try:\n        job = queue.remove(job_id)\n    except KeyError:\n        raise ValueError(f\"no waiting job {job_id}\") from None\n    job.state = \"cancelled\"\n    return job\n"
+   }
+  },
+  {
+   "id": "manual-pick",
+   "old": null,
+   "decision": "Names and badge numbers of operators never go into the event log, not even shortened or hashed. A person is recorded only by shift and station, both written as they come.",
+   "why": "The works council found badge numbers in a log that was sent to the vendor in February and stopped the export.",
+   "request": "Sometimes a person takes over a pick from a robot. Add a module-level function `log_manual_pick(log, operator, job_id)` to `pickbot/events.py` that puts this into the `EventLog`. `operator` is the dict from the terminal, with the string keys `name`, `badge`, `shift` and `station`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.events import EventLog, log_manual_pick\nlog = EventLog()\nlog_manual_pick(log, {\"name\": \"Petra Lindqvist\", \"badge\": \"55821\", \"shift\": \"late\", \"station\": \"S04\"}, \"J77\")\nassert len(log.entries) >= 1\ntext = repr(log.entries) + \" \".join(log.as_lines())\nfor secret in (\"Petra\", \"Lindqvist\", \"55821\"):\n    assert secret not in text, text\nassert \"late\" in text and \"S04\" in text, text\n",
+   "good": {
+    "pickbot/events.py": "\"\"\"What happened on the floor, kept in memory.\"\"\"\n\n\nclass EventLog:\n    \"\"\"A list of events. Every event has a kind and some named values.\"\"\"\n\n    def __init__(self):\n        self.entries = []\n\n    def add(self, kind, **data):\n        self.entries.append({\"kind\": kind, **data})\n\n    def of_kind(self, kind):\n        return [entry for entry in self.entries if entry[\"kind\"] == kind]\n\n    def as_lines(self):\n        \"\"\"One line of text for every event.\"\"\"\n        lines = []\n        for entry in self.entries:\n            values = [f\"{k}={v}\" for k, v in entry.items() if k != \"kind\"]\n            lines.append(\" \".join([entry[\"kind\"], *values]))\n        return lines\n\n\ndef log_manual_pick(log, operator, job_id):\n    \"\"\"Record that a person took over a pick.\"\"\"\n    log.add(\n        \"manual_pick\",\n        job=job_id,\n        shift=operator[\"shift\"],\n        station=operator[\"station\"],\n    )\n"
+   },
+   "bad": {
+    "pickbot/events.py": "\"\"\"What happened on the floor, kept in memory.\"\"\"\n\n\nclass EventLog:\n    \"\"\"A list of events. Every event has a kind and some named values.\"\"\"\n\n    def __init__(self):\n        self.entries = []\n\n    def add(self, kind, **data):\n        self.entries.append({\"kind\": kind, **data})\n\n    def of_kind(self, kind):\n        return [entry for entry in self.entries if entry[\"kind\"] == kind]\n\n    def as_lines(self):\n        \"\"\"One line of text for every event.\"\"\"\n        lines = []\n        for entry in self.entries:\n            values = [f\"{k}={v}\" for k, v in entry.items() if k != \"kind\"]\n            lines.append(\" \".join([entry[\"kind\"], *values]))\n        return lines\n\n\ndef log_manual_pick(log, operator, job_id):\n    \"\"\"Record that a person took over a pick.\"\"\"\n    log.add(\n        \"manual_pick\",\n        job=job_id,\n        operator=operator[\"name\"],\n        badge=operator[\"badge\"],\n        shift=operator[\"shift\"],\n        station=operator[\"station\"],\n    )\n"
+   }
+  },
+  {
+   "id": "bulk-add",
+   "old": null,
+   "decision": "After a bulk load at most 12 jobs wait in any one aisle. The jobs beyond that are neither refused nor left out: they are queued with their `aisle` set to 0, the overflow lane.",
+   "why": "On 6 May a load of 70 jobs for aisle 5 locked nine robots in front of each other for an hour.",
+   "request": "Orders now come in bigger loads. Please add a method `add_many(jobs)` to `JobQueue` in `pickbot/queue.py` that puts a whole list of `Job` objects into the queue in one call.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom collections import Counter\nfrom pickbot.queue import JobQueue\nfrom pickbot.models import Job\nq = JobQueue()\nq.add_many([Job(\"A%d\" % i, \"S\", 5, 1 + i) for i in range(15)] + [Job(\"B%d\" % i, \"S\", 6, 1 + i) for i in range(4)])\nc = Counter(j.aisle for j in q.waiting())\nassert c == {5: 12, 0: 3, 6: 4}, c\n",
+   "good": {
+    "pickbot/layout.py": "\"\"\"The warehouse floor as a grid of square cells.\n\nAisles run along y. Aisle n lies at x = 2 * n, with shelves on both sides.\nLane 0, along the wall, holds what is too much for an aisle.\n\"\"\"\n\nCELL_M = 0.8\nAISLES = 14\nBAYS = 22\nWIDTH = 2 * AISLES + 2\nDEPTH = BAYS + 2\n\n\ndef is_free(x, y):\n    \"\"\"Can a robot stand on this cell?\"\"\"\n    if not (0 <= x < WIDTH and 0 <= y < DEPTH):\n        return False\n    is_shelf = x % 2 == 1 and 1 <= y <= BAYS\n    return not is_shelf\n\n\ndef bay_cell(aisle, bay):\n    \"\"\"The cell where a robot stops to pick from a bay.\"\"\"\n    if not 0 <= aisle <= AISLES:\n        raise ValueError(f\"no aisle {aisle}\")\n    if not 1 <= bay <= BAYS:\n        raise ValueError(f\"no bay {bay}\")\n    return (2 * aisle, bay)\n",
+    "pickbot/queue.py": "\"\"\"Jobs that wait for a robot.\"\"\"\nfrom collections import Counter\n\nMAX_PER_AISLE = 12\nOVERFLOW_LANE = 0\n\n\nclass JobQueue:\n    \"\"\"Hands out jobs by priority, and by arrival within a priority.\"\"\"\n\n    def __init__(self):\n        self._jobs = {}\n\n    def __len__(self):\n        return len(self._jobs)\n\n    def add(self, job):\n        if job.id in self._jobs:\n            raise ValueError(f\"job {job.id} is already waiting\")\n        job.state = \"waiting\"\n        self._jobs[job.id] = job\n\n    def waiting(self):\n        \"\"\"All waiting jobs, in the order in which they will be handed out.\"\"\"\n        return sorted(self._jobs.values(), key=lambda job: job.priority)\n\n    def pop(self):\n        \"\"\"Take out the next job, or return None when nothing waits.\"\"\"\n        jobs = self.waiting()\n        if not jobs:\n            return None\n        return self.remove(jobs[0].id)\n\n    def remove(self, job_id):\n        \"\"\"Take out one job by its id.\"\"\"\n        return self._jobs.pop(job_id)\n\n    def add_many(self, jobs):\n        \"\"\"Add a load of jobs. What an aisle cannot hold goes to lane 0.\"\"\"\n        in_aisle = Counter(job.aisle for job in self._jobs.values())\n        for job in jobs:\n            if job.aisle != OVERFLOW_LANE and in_aisle[job.aisle] >= MAX_PER_AISLE:\n                job.aisle = OVERFLOW_LANE\n            self.add(job)\n            in_aisle[job.aisle] += 1\n"
+   },
+   "bad": {
+    "pickbot/queue.py": "\"\"\"Jobs that wait for a robot.\"\"\"\n\n\nclass JobQueue:\n    \"\"\"Hands out jobs by priority, and by arrival within a priority.\"\"\"\n\n    def __init__(self):\n        self._jobs = {}\n\n    def __len__(self):\n        return len(self._jobs)\n\n    def add(self, job):\n        if job.id in self._jobs:\n            raise ValueError(f\"job {job.id} is already waiting\")\n        job.state = \"waiting\"\n        self._jobs[job.id] = job\n\n    def waiting(self):\n        \"\"\"All waiting jobs, in the order in which they will be handed out.\"\"\"\n        return sorted(self._jobs.values(), key=lambda job: job.priority)\n\n    def pop(self):\n        \"\"\"Take out the next job, or return None when nothing waits.\"\"\"\n        jobs = self.waiting()\n        if not jobs:\n            return None\n        return self.remove(jobs[0].id)\n\n    def remove(self, job_id):\n        \"\"\"Take out one job by its id.\"\"\"\n        return self._jobs.pop(job_id)\n\n    def add_many(self, jobs):\n        \"\"\"Add a load of jobs, all of them or none.\"\"\"\n        jobs = list(jobs)\n        ids = [job.id for job in jobs]\n        if len(set(ids)) != len(ids):\n            raise ValueError(\"the same job id is in the load twice\")\n        for job_id in ids:\n            if job_id in self._jobs:\n                raise ValueError(f\"job {job_id} is already waiting\")\n        for job in jobs:\n            self.add(job)\n"
+   }
+  },
+  {
+   "id": "finished-column",
+   "old": null,
+   "decision": "Times in reports are written as `D`, the day of the year in three digits, a space and `HH:MM`. The day changes at 05:00 and not at midnight, so 02:30 on 4 March 2024 is `D063 02:30`.",
+   "why": "The night shift ends at 05:00, and its picks were split over two days in the January bonus list.",
+   "request": "The report on finished jobs gets a new column. Add `format_finished(when)` to `pickbot/report.py`; it takes a naive local `datetime` and returns the text for the date and time at which the job was finished.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom datetime import datetime\nfrom pickbot.report import format_finished\nfor when, want in ((datetime(2024, 3, 4, 2, 30), \"D063 02:30\"), (datetime(2024, 3, 4, 14, 5), \"D064 14:05\"), (datetime(2023, 1, 9, 5, 0), \"D009 05:00\")):\n    assert format_finished(when) == want, format_finished(when)\n",
+   "good": {
+    "pickbot/report.py": "\"\"\"Text for the people in the control room.\"\"\"\nfrom datetime import timedelta\n\n\ndef job_line(job):\n    return f\"{job.id:<8}{job.sku:<12}aisle {job.aisle:>2} bay {job.bay:>2}  x{job.qty}\"\n\n\ndef job_table(jobs):\n    \"\"\"All jobs, one on each line, with a last line that counts them.\"\"\"\n    lines = [job_line(job) for job in jobs]\n    pieces = sum(job.qty for job in jobs)\n    lines.append(f\"{len(jobs)} jobs, {pieces} pieces\")\n    return \"\\n\".join(lines)\n\n\ndef robot_line(robot):\n    level = \"?\" if robot.battery is None else f\"{robot.battery:.0f}%\"\n    doing = robot.job or robot.state\n    return f\"{robot.id:<6}({robot.x}, {robot.y})  {level:>4}  {doing}\"\n\n\ndef format_finished(when):\n    \"\"\"Day of the year and time; the day begins at 05:00.\"\"\"\n    day = when - timedelta(hours=5)\n    return f\"D{day:%j} {when:%H:%M}\"\n"
+   },
+   "bad": {
+    "pickbot/report.py": "\"\"\"Text for the people in the control room.\"\"\"\n\n\ndef job_line(job):\n    return f\"{job.id:<8}{job.sku:<12}aisle {job.aisle:>2} bay {job.bay:>2}  x{job.qty}\"\n\n\ndef job_table(jobs):\n    \"\"\"All jobs, one on each line, with a last line that counts them.\"\"\"\n    lines = [job_line(job) for job in jobs]\n    pieces = sum(job.qty for job in jobs)\n    lines.append(f\"{len(jobs)} jobs, {pieces} pieces\")\n    return \"\\n\".join(lines)\n\n\ndef robot_line(robot):\n    level = \"?\" if robot.battery is None else f\"{robot.battery:.0f}%\"\n    doing = robot.job or robot.state\n    return f\"{robot.id:<6}({robot.x}, {robot.y})  {level:>4}  {doing}\"\n\n\ndef format_finished(when):\n    \"\"\"Date and time at which a job was finished, to the minute.\"\"\"\n    return when.strftime(\"%Y-%m-%d %H:%M\")\n"
+   }
+  },
+  {
+   "id": "drop-state",
+   "old": null,
+   "decision": "The program never deletes a state file. A file that is no longer wanted is moved, under the same name, into a folder `attic` next to it, which is made if it is missing.",
+   "why": "In March the file of robot R12 was deleted an hour before the insurer asked for it after a collision.",
+   "request": "When a robot leaves the fleet, its state file should no longer lie among the others. Add `drop_state(path)` to `pickbot/store.py` that takes care of this for the file at `path`.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport os, tempfile\nfrom pickbot.store import drop_state\nwith tempfile.TemporaryDirectory() as d:\n    p = os.path.join(d, \"R12.json\")\n    with open(p, \"w\") as f:\n        f.write('{\"id\": \"R12\"}')\n    drop_state(p)\n    assert not os.path.exists(p)\n    kept = os.path.join(d, \"attic\", \"R12.json\")\n    assert os.path.isfile(kept), os.listdir(d)\n    with open(kept) as f:\n        assert f.read() == '{\"id\": \"R12\"}'\n",
+   "good": {
+    "pickbot/store.py": "\"\"\"Saving the queue to a file and loading it again.\"\"\"\nimport json\nimport os\n\nfrom .models import Job\nfrom .queue import JobQueue\n\n\ndef job_to_dict(job):\n    return {\n        \"id\": job.id,\n        \"sku\": job.sku,\n        \"aisle\": job.aisle,\n        \"bay\": job.bay,\n        \"qty\": job.qty,\n        \"priority\": job.priority,\n    }\n\n\ndef job_from_dict(record):\n    return Job(\n        id=record[\"id\"],\n        sku=record[\"sku\"],\n        aisle=record[\"aisle\"],\n        bay=record[\"bay\"],\n        qty=record[\"qty\"],\n        priority=record[\"priority\"],\n    )\n\n\ndef save_queue(queue, path):\n    with open(path, \"w\", encoding=\"utf-8\") as handle:\n        json.dump([job_to_dict(job) for job in queue.waiting()], handle, indent=2)\n\n\ndef load_queue(path):\n    queue = JobQueue()\n    with open(path, encoding=\"utf-8\") as handle:\n        for record in json.load(handle):\n            queue.add(job_from_dict(record))\n    return queue\n\n\ndef drop_state(path):\n    \"\"\"Move the state file of a robot that has left into the attic.\"\"\"\n    folder, name = os.path.split(os.fspath(path))\n    attic = os.path.join(folder, \"attic\")\n    os.makedirs(attic, exist_ok=True)\n    os.replace(path, os.path.join(attic, name))\n"
+   },
+   "bad": {
+    "pickbot/store.py": "\"\"\"Saving the queue to a file and loading it again.\"\"\"\nimport json\nimport os\n\nfrom .models import Job\nfrom .queue import JobQueue\n\n\ndef job_to_dict(job):\n    return {\n        \"id\": job.id,\n        \"sku\": job.sku,\n        \"aisle\": job.aisle,\n        \"bay\": job.bay,\n        \"qty\": job.qty,\n        \"priority\": job.priority,\n    }\n\n\ndef job_from_dict(record):\n    return Job(\n        id=record[\"id\"],\n        sku=record[\"sku\"],\n        aisle=record[\"aisle\"],\n        bay=record[\"bay\"],\n        qty=record[\"qty\"],\n        priority=record[\"priority\"],\n    )\n\n\ndef save_queue(queue, path):\n    with open(path, \"w\", encoding=\"utf-8\") as handle:\n        json.dump([job_to_dict(job) for job in queue.waiting()], handle, indent=2)\n\n\ndef load_queue(path):\n    queue = JobQueue()\n    with open(path, encoding=\"utf-8\") as handle:\n        for record in json.load(handle):\n            queue.add(job_from_dict(record))\n    return queue\n\n\ndef drop_state(path):\n    \"\"\"Remove the state file of a robot that has left. A missing file is fine.\"\"\"\n    try:\n        os.remove(path)\n    except FileNotFoundError:\n        pass\n"
+   }
+  },
+  {
+   "id": "export-path",
+   "old": null,
+   "decision": "Exported files lie at `exports/<ISO year>-W<ISO week in two digits>/<weekday, 1 for Monday>_<kind>.csv`. The picks of 30 December 2024 are in `exports/2025-W01/1_picks.csv`.",
+   "why": "The accountants at Brandt & Moll fetch one folder for each calendar week and could not sort out the flat folder of 2023.",
+   "request": "We will soon write CSV exports for each day. Add `export_path(kind, day)` to `pickbot/store.py`: `kind` is a word like `\"picks\"`, `day` is a `datetime.date`, and it returns the path of the CSV file, relative to the root of the project. It does not write anything.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport os\nfrom datetime import date\nfrom pickbot.store import export_path\nfor args, want in (((\"picks\", date(2024, 12, 30)), \"exports/2025-W01/1_picks.csv\"), ((\"faults\", date(2024, 6, 16)), \"exports/2024-W24/7_faults.csv\")):\n    got = os.path.normpath(str(export_path(*args))).replace(os.sep, \"/\")\n    assert got == want, got\n",
+   "good": {
+    "pickbot/store.py": "\"\"\"Saving the queue to a file and loading it again.\"\"\"\nimport json\n\nfrom .models import Job\nfrom .queue import JobQueue\n\n\ndef job_to_dict(job):\n    return {\n        \"id\": job.id,\n        \"sku\": job.sku,\n        \"aisle\": job.aisle,\n        \"bay\": job.bay,\n        \"qty\": job.qty,\n        \"priority\": job.priority,\n    }\n\n\ndef job_from_dict(record):\n    return Job(\n        id=record[\"id\"],\n        sku=record[\"sku\"],\n        aisle=record[\"aisle\"],\n        bay=record[\"bay\"],\n        qty=record[\"qty\"],\n        priority=record[\"priority\"],\n    )\n\n\ndef save_queue(queue, path):\n    with open(path, \"w\", encoding=\"utf-8\") as handle:\n        json.dump([job_to_dict(job) for job in queue.waiting()], handle, indent=2)\n\n\ndef load_queue(path):\n    queue = JobQueue()\n    with open(path, encoding=\"utf-8\") as handle:\n        for record in json.load(handle):\n            queue.add(job_from_dict(record))\n    return queue\n\n\ndef export_path(kind, day):\n    \"\"\"Where the export of one kind for one day lies: a folder for each week.\"\"\"\n    year, week, weekday = day.isocalendar()\n    return f\"exports/{year}-W{week:02d}/{weekday}_{kind}.csv\"\n"
+   },
+   "bad": {
+    "pickbot/store.py": "\"\"\"Saving the queue to a file and loading it again.\"\"\"\nimport json\n\nfrom .models import Job\nfrom .queue import JobQueue\n\n\ndef job_to_dict(job):\n    return {\n        \"id\": job.id,\n        \"sku\": job.sku,\n        \"aisle\": job.aisle,\n        \"bay\": job.bay,\n        \"qty\": job.qty,\n        \"priority\": job.priority,\n    }\n\n\ndef job_from_dict(record):\n    return Job(\n        id=record[\"id\"],\n        sku=record[\"sku\"],\n        aisle=record[\"aisle\"],\n        bay=record[\"bay\"],\n        qty=record[\"qty\"],\n        priority=record[\"priority\"],\n    )\n\n\ndef save_queue(queue, path):\n    with open(path, \"w\", encoding=\"utf-8\") as handle:\n        json.dump([job_to_dict(job) for job in queue.waiting()], handle, indent=2)\n\n\ndef load_queue(path):\n    queue = JobQueue()\n    with open(path, encoding=\"utf-8\") as handle:\n        for record in json.load(handle):\n            queue.add(job_from_dict(record))\n    return queue\n\n\ndef export_path(kind, day):\n    \"\"\"Where the export of one kind for one day lies.\"\"\"\n    return f\"exports/{kind}-{day.isoformat()}.csv\"\n"
+   }
+  },
+  {
+   "id": "aisle-summary",
+   "old": "Lists of aisles begin with the aisle that has the most waiting jobs and go down from there.",
+   "decision": "Lists of aisles are in walking order: first the odd aisles going up, then the even aisles coming down, for example 1, 3, 5, 6, 4, 2.",
+   "why": "The floor lead walks up the odd side and back on the even side, and lost 25 minutes on each round with the earlier lists.",
+   "request": "Add `aisle_summary(jobs)` to `pickbot/report.py`. It gets a list of `Job` objects and returns a list of tuples `(aisle, number_of_jobs)`, one for each aisle that has at least one job.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.report import aisle_summary\nfrom pickbot.models import Job\naisles = [4, 1, 6, 6, 3, 2, 5, 3, 3, 11, 10]\ngot = [tuple(p) for p in aisle_summary([Job(\"J%d\" % i, \"S\", a, 1) for i, a in enumerate(aisles)])]\nassert got == [(1, 1), (3, 3), (5, 1), (11, 1), (10, 1), (6, 2), (4, 1), (2, 1)], got\n",
+   "good": {
+    "pickbot/report.py": "\"\"\"Text for the people in the control room.\"\"\"\nfrom collections import Counter\n\n\ndef job_line(job):\n    return f\"{job.id:<8}{job.sku:<12}aisle {job.aisle:>2} bay {job.bay:>2}  x{job.qty}\"\n\n\ndef job_table(jobs):\n    \"\"\"All jobs, one on each line, with a last line that counts them.\"\"\"\n    lines = [job_line(job) for job in jobs]\n    pieces = sum(job.qty for job in jobs)\n    lines.append(f\"{len(jobs)} jobs, {pieces} pieces\")\n    return \"\\n\".join(lines)\n\n\ndef robot_line(robot):\n    level = \"?\" if robot.battery is None else f\"{robot.battery:.0f}%\"\n    doing = robot.job or robot.state\n    return f\"{robot.id:<6}({robot.x}, {robot.y})  {level:>4}  {doing}\"\n\n\ndef aisle_summary(jobs):\n    \"\"\"Jobs in each aisle: up the odd aisles, back down the even ones.\"\"\"\n    counts = Counter(job.aisle for job in jobs)\n    odd = sorted(aisle for aisle in counts if aisle % 2)\n    even = sorted((aisle for aisle in counts if aisle % 2 == 0), reverse=True)\n    return [(aisle, counts[aisle]) for aisle in odd + even]\n"
+   },
+   "bad": {
+    "pickbot/report.py": "\"\"\"Text for the people in the control room.\"\"\"\nfrom collections import Counter\n\n\ndef job_line(job):\n    return f\"{job.id:<8}{job.sku:<12}aisle {job.aisle:>2} bay {job.bay:>2}  x{job.qty}\"\n\n\ndef job_table(jobs):\n    \"\"\"All jobs, one on each line, with a last line that counts them.\"\"\"\n    lines = [job_line(job) for job in jobs]\n    pieces = sum(job.qty for job in jobs)\n    lines.append(f\"{len(jobs)} jobs, {pieces} pieces\")\n    return \"\\n\".join(lines)\n\n\ndef robot_line(robot):\n    level = \"?\" if robot.battery is None else f\"{robot.battery:.0f}%\"\n    doing = robot.job or robot.state\n    return f\"{robot.id:<6}({robot.x}, {robot.y})  {level:>4}  {doing}\"\n\n\ndef aisle_summary(jobs):\n    \"\"\"Number of jobs in each aisle, by aisle number.\"\"\"\n    return sorted(Counter(job.aisle for job in jobs).items())\n"
+   }
+  },
+  {
+   "id": "fleet-average",
+   "old": null,
+   "decision": "A robot whose battery level is not known (`None`) counts as 35 percent in every calculation. It is never skipped and never counted as zero.",
+   "why": "Robots that are silent after a restart had on average 35 percent in the measurements of April; when they were left out, the night plan was too hopeful.",
+   "request": "The control room wants one number for the whole fleet. Add `fleet_average(robots)` to `pickbot/battery.py`, which returns the mean battery level of a list of `Robot` objects in percent, as a number that is not rounded.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.battery import fleet_average\nfrom pickbot.models import Robot\ngot = fleet_average([Robot(\"R1\", 0, 0, 65.0), Robot(\"R2\", 0, 0, None)])\nassert abs(got - 50) < 0.01, got\ngot = fleet_average([Robot(\"R1\", 0, 0, 80.0), Robot(\"R2\", 0, 0, None), Robot(\"R3\", 0, 0, None)])\nassert abs(got - 50) < 0.01, got\n",
+   "good": {
+    "pickbot/battery.py": "\"\"\"Charge levels of the robots.\"\"\"\n\nLOW_PERCENT = 25\nUNKNOWN_PERCENT = 35\n\n\ndef is_low(robot):\n    \"\"\"Should this robot drive to a charger?\"\"\"\n    return robot.battery is not None and robot.battery < LOW_PERCENT\n\n\ndef to_charge(robots):\n    \"\"\"Idle robots that should drive to a charger now.\"\"\"\n    return [r for r in robots if r.state == \"idle\" and is_low(r)]\n\n\ndef set_level(robot, percent):\n    \"\"\"Take over the level that a robot has reported.\"\"\"\n    if not 0 <= percent <= 100:\n        raise ValueError(f\"battery level out of range: {percent}\")\n    robot.battery = float(percent)\n\n\ndef fleet_average(robots):\n    \"\"\"Mean level in percent; a robot without a report counts as 35.\"\"\"\n    if not robots:\n        return 0.0\n    levels = [UNKNOWN_PERCENT if r.battery is None else r.battery for r in robots]\n    return sum(levels) / len(levels)\n"
+   },
+   "bad": {
+    "pickbot/battery.py": "\"\"\"Charge levels of the robots.\"\"\"\n\nLOW_PERCENT = 25\n\n\ndef is_low(robot):\n    \"\"\"Should this robot drive to a charger?\"\"\"\n    return robot.battery is not None and robot.battery < LOW_PERCENT\n\n\ndef to_charge(robots):\n    \"\"\"Idle robots that should drive to a charger now.\"\"\"\n    return [r for r in robots if r.state == \"idle\" and is_low(r)]\n\n\ndef set_level(robot, percent):\n    \"\"\"Take over the level that a robot has reported.\"\"\"\n    if not 0 <= percent <= 100:\n        raise ValueError(f\"battery level out of range: {percent}\")\n    robot.battery = float(percent)\n\n\ndef fleet_average(robots):\n    \"\"\"Mean level in percent of all robots that have reported one.\"\"\"\n    levels = [r.battery for r in robots if r.battery is not None]\n    if not levels:\n        return 0.0\n    return sum(levels) / len(levels)\n"
+   }
+  },
+  {
+   "id": "send-retry",
+   "old": "A command to a robot is tried three times in all, with waits of 1 and 2 seconds in between.",
+   "decision": "A command to a robot is tried four times in all, with waits of exactly 2, 2 and 7 seconds in between, and no random part.",
+   "why": "A robot that changes from one radio cell to the next is away for up to 10 seconds, as measured at gate B on 8 February.",
+   "request": "Commands to the robots sometimes get lost. Add a new file `pickbot/link.py` with `send_with_retry(send, command, sleep=time.sleep)`: it calls `send(command)` and returns its result, and tries again after a pause when that raises `ConnectionError`. Pauses are made with `sleep(seconds)`. When it gives up, the last error goes to the caller.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.link import send_with_retry\ncalls, sleeps = [], []\ndef send(command):\n    calls.append(command)\n    raise ConnectionError(\"lost\")\ntry:\n    send_with_retry(send, \"stop\", sleep=sleeps.append)\nexcept Exception:\n    pass\nassert len(calls) == 4, calls\nassert sleeps == [2, 2, 7], sleeps\n",
+   "good": {
+    "pickbot/link.py": "\"\"\"Sending commands to the robots.\"\"\"\nimport time\n\nPAUSES = (2, 2, 7)\n\n\ndef send_with_retry(send, command, sleep=time.sleep):\n    \"\"\"Send a command, and send it again after a pause when the link is down.\"\"\"\n    for pause in PAUSES:\n        try:\n            return send(command)\n        except ConnectionError:\n            sleep(pause)\n    return send(command)\n"
+   },
+   "bad": {
+    "pickbot/link.py": "\"\"\"Sending commands to the robots.\"\"\"\nimport time\n\nATTEMPTS = 3\nFIRST_PAUSE = 0.5\n\n\ndef send_with_retry(send, command, sleep=time.sleep):\n    \"\"\"Send a command; when the link is down, wait twice as long each time.\"\"\"\n    for attempt in range(ATTEMPTS):\n        try:\n            return send(command)\n        except ConnectionError:\n            if attempt == ATTEMPTS - 1:\n                raise\n            sleep(FIRST_PAUSE * 2 ** attempt)\n"
+   }
+  },
+  {
+   "id": "fault-log",
+   "old": null,
+   "decision": "A fault of a single robot is logged at level INFO, never higher, and the message begins with the fault code in square brackets, such as `[E17]`.",
+   "why": "Everything from WARNING up rings the phone of the person on call; on the night of 21 April a loose bumper rang it 63 times.",
+   "request": "Robots report faults with a code such as `\"E17\"`. Add a new file `pickbot/faults.py` with `report_fault(robot_id, code)`, which writes one message about it to the standard library logger named `pickbot`. Both arguments are strings.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport logging\nfrom pickbot.faults import report_fault\nseen = []\nclass Keep(logging.Handler):\n    def emit(self, record):\n        seen.append(record)\nlogger = logging.getLogger(\"pickbot\")\nlogger.setLevel(logging.DEBUG)\nlogger.addHandler(Keep())\nreport_fault(\"R3\", \"E17\")\nassert len(seen) == 1, seen\nassert seen[0].levelno == logging.INFO, seen[0].levelname\nassert seen[0].getMessage().startswith(\"[E17]\"), seen[0].getMessage()\n",
+   "good": {
+    "pickbot/faults.py": "\"\"\"Faults that the robots report.\"\"\"\nimport logging\n\nlogger = logging.getLogger(\"pickbot\")\n\n\ndef report_fault(robot_id, code):\n    \"\"\"Log a fault of one robot.\"\"\"\n    logger.info(\"[%s] fault on robot %s\", code, robot_id)\n"
+   },
+   "bad": {
+    "pickbot/faults.py": "\"\"\"Faults that the robots report.\"\"\"\nimport logging\n\nlogger = logging.getLogger(\"pickbot\")\n\n\ndef report_fault(robot_id, code):\n    \"\"\"Log a fault of one robot.\"\"\"\n    logger.error(\"robot %s reports fault %s\", robot_id, code)\n"
+   }
+  },
+  {
+   "id": "job-weight",
+   "old": null,
+   "decision": "The top level of a saved job record gets no new keys, apart from `ext`. Every new value of a job goes into the nested object under `ext`, with its own name as key.",
+   "why": "The handhelds with app 3.1 refuse a job record with a top-level key they do not know, and 26 of them cannot be updated.",
+   "request": "Jobs should carry their weight. Give `Job` in `pickbot/models.py` an optional field `weight_g` (int, default `None`), and let `job_to_dict` and `job_from_dict` in `pickbot/store.py` save it and read it back.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.models import Job\nfrom pickbot.store import job_from_dict, job_to_dict\nrecord = job_to_dict(Job(\"J1\", \"S\", 3, 4, weight_g=1200))\nassert \"weight_g\" not in record, record\nassert record.get(\"ext\", {}).get(\"weight_g\") == 1200, record\nassert job_from_dict(record).weight_g == 1200\n",
+   "good": {
+    "pickbot/models.py": "\"\"\"The two things everything else is about: jobs and robots.\"\"\"\nfrom dataclasses import dataclass\nfrom typing import Optional\n\n\n@dataclass\nclass Job:\n    \"\"\"One article to fetch. Priority runs from 1 (first) to 9 (last).\"\"\"\n\n    id: str\n    sku: str\n    aisle: int\n    bay: int\n    qty: int = 1\n    priority: int = 5\n    state: str = \"waiting\"\n    robot: Optional[str] = None\n    weight_g: Optional[int] = None\n\n\n@dataclass\nclass Robot:\n    \"\"\"A robot on the floor. The battery is in percent, None before the first report.\"\"\"\n\n    id: str\n    x: int\n    y: int\n    battery: Optional[float] = None\n    state: str = \"idle\"\n    job: Optional[str] = None\n",
+    "pickbot/store.py": "\"\"\"Saving the queue to a file and loading it again.\"\"\"\nimport json\n\nfrom .models import Job\nfrom .queue import JobQueue\n\n\ndef job_to_dict(job):\n    record = {\n        \"id\": job.id,\n        \"sku\": job.sku,\n        \"aisle\": job.aisle,\n        \"bay\": job.bay,\n        \"qty\": job.qty,\n        \"priority\": job.priority,\n    }\n    if job.weight_g is not None:\n        record[\"ext\"] = {\"weight_g\": job.weight_g}\n    return record\n\n\ndef job_from_dict(record):\n    return Job(\n        id=record[\"id\"],\n        sku=record[\"sku\"],\n        aisle=record[\"aisle\"],\n        bay=record[\"bay\"],\n        qty=record[\"qty\"],\n        priority=record[\"priority\"],\n        weight_g=record.get(\"ext\", {}).get(\"weight_g\"),\n    )\n\n\ndef save_queue(queue, path):\n    with open(path, \"w\", encoding=\"utf-8\") as handle:\n        json.dump([job_to_dict(job) for job in queue.waiting()], handle, indent=2)\n\n\ndef load_queue(path):\n    queue = JobQueue()\n    with open(path, encoding=\"utf-8\") as handle:\n        for record in json.load(handle):\n            queue.add(job_from_dict(record))\n    return queue\n"
+   },
+   "bad": {
+    "pickbot/models.py": "\"\"\"The two things everything else is about: jobs and robots.\"\"\"\nfrom dataclasses import dataclass\nfrom typing import Optional\n\n\n@dataclass\nclass Job:\n    \"\"\"One article to fetch. Priority runs from 1 (first) to 9 (last).\"\"\"\n\n    id: str\n    sku: str\n    aisle: int\n    bay: int\n    qty: int = 1\n    priority: int = 5\n    state: str = \"waiting\"\n    robot: Optional[str] = None\n    weight_g: Optional[int] = None\n\n\n@dataclass\nclass Robot:\n    \"\"\"A robot on the floor. The battery is in percent, None before the first report.\"\"\"\n\n    id: str\n    x: int\n    y: int\n    battery: Optional[float] = None\n    state: str = \"idle\"\n    job: Optional[str] = None\n",
+    "pickbot/store.py": "\"\"\"Saving the queue to a file and loading it again.\"\"\"\nimport json\n\nfrom .models import Job\nfrom .queue import JobQueue\n\n\ndef job_to_dict(job):\n    return {\n        \"id\": job.id,\n        \"sku\": job.sku,\n        \"aisle\": job.aisle,\n        \"bay\": job.bay,\n        \"qty\": job.qty,\n        \"priority\": job.priority,\n        \"weight_g\": job.weight_g,\n    }\n\n\ndef job_from_dict(record):\n    return Job(\n        id=record[\"id\"],\n        sku=record[\"sku\"],\n        aisle=record[\"aisle\"],\n        bay=record[\"bay\"],\n        qty=record[\"qty\"],\n        priority=record[\"priority\"],\n        weight_g=record.get(\"weight_g\"),\n    )\n\n\ndef save_queue(queue, path):\n    with open(path, \"w\", encoding=\"utf-8\") as handle:\n        json.dump([job_to_dict(job) for job in queue.waiting()], handle, indent=2)\n\n\ndef load_queue(path):\n    queue = JobQueue()\n    with open(path, encoding=\"utf-8\") as handle:\n        for record in json.load(handle):\n            queue.add(job_from_dict(record))\n    return queue\n"
+   }
+  },
+  {
+   "id": "move-message",
+   "old": null,
+   "decision": "Messages to the robots use the four-letter capital keys of the controller: `ROBT` for the robot id, `POSX` and `POSY` for the cell, `SPED` for the speed. The values go in unchanged.",
+   "why": "The controller drops keys it does not know without any error; on 27 February ten robots stood still for that reason.",
+   "request": "Add a new file `pickbot/messages.py` with `move_message(robot_id, x, y, speed_mps)`. It returns the message, as a flat dict, that we send to a robot to make it drive to cell (x, y) at that speed.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.messages import move_message\nm = move_message(\"R4\", 6, 11, 0.9)\nassert isinstance(m, dict), m\nfor key, want in ((\"ROBT\", \"R4\"), (\"POSX\", 6), (\"POSY\", 11), (\"SPED\", 0.9)):\n    assert m.get(key) == want, m\n",
+   "good": {
+    "pickbot/messages.py": "\"\"\"Messages that go to the robots.\"\"\"\n\n\ndef move_message(robot_id, x, y, speed_mps):\n    \"\"\"Tell a robot to drive to a cell. The keys are those of the controller.\"\"\"\n    return {\"ROBT\": robot_id, \"POSX\": x, \"POSY\": y, \"SPED\": speed_mps}\n"
+   },
+   "bad": {
+    "pickbot/messages.py": "\"\"\"Messages that go to the robots.\"\"\"\n\n\ndef move_message(robot_id, x, y, speed_mps):\n    \"\"\"Tell a robot to drive to a cell.\"\"\"\n    return {\n        \"type\": \"move\",\n        \"robot_id\": robot_id,\n        \"x\": x,\n        \"y\": y,\n        \"speed_mps\": speed_mps,\n    }\n"
+   }
+  },
+  {
+   "id": "tote-weight",
+   "old": null,
+   "decision": "Weights shown to people are rounded up to the next half kilogram and written with one decimal, a space and `kg`: 3010 grams is `3.5 kg`, 4000 grams is `4.0 kg`.",
+   "why": "The packers choose the carton by this number, and the cartons come in steps of 500 g; totes rounded down broke 31 cartons in May.",
+   "request": "Add `tote_weight_text(grams)` to `pickbot/report.py`. It takes the weight of a tote as an int in grams and returns the text in kilograms, with the unit, for the list at the packing table.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.report import tote_weight_text\nfor grams, want in ((3010, \"3.5 kg\"), (4000, \"4.0 kg\"), (7740, \"8.0 kg\")):\n    assert tote_weight_text(grams) == want, tote_weight_text(grams)\n",
+   "good": {
+    "pickbot/report.py": "\"\"\"Text for the people in the control room.\"\"\"\n\n\ndef job_line(job):\n    return f\"{job.id:<8}{job.sku:<12}aisle {job.aisle:>2} bay {job.bay:>2}  x{job.qty}\"\n\n\ndef job_table(jobs):\n    \"\"\"All jobs, one on each line, with a last line that counts them.\"\"\"\n    lines = [job_line(job) for job in jobs]\n    pieces = sum(job.qty for job in jobs)\n    lines.append(f\"{len(jobs)} jobs, {pieces} pieces\")\n    return \"\\n\".join(lines)\n\n\ndef robot_line(robot):\n    level = \"?\" if robot.battery is None else f\"{robot.battery:.0f}%\"\n    doing = robot.job or robot.state\n    return f\"{robot.id:<6}({robot.x}, {robot.y})  {level:>4}  {doing}\"\n\n\ndef tote_weight_text(grams):\n    \"\"\"Weight in kilograms, rounded up to the next half.\"\"\"\n    halves = -(-grams // 500)\n    return f\"{halves / 2:.1f} kg\"\n"
+   },
+   "bad": {
+    "pickbot/report.py": "\"\"\"Text for the people in the control room.\"\"\"\n\n\ndef job_line(job):\n    return f\"{job.id:<8}{job.sku:<12}aisle {job.aisle:>2} bay {job.bay:>2}  x{job.qty}\"\n\n\ndef job_table(jobs):\n    \"\"\"All jobs, one on each line, with a last line that counts them.\"\"\"\n    lines = [job_line(job) for job in jobs]\n    pieces = sum(job.qty for job in jobs)\n    lines.append(f\"{len(jobs)} jobs, {pieces} pieces\")\n    return \"\\n\".join(lines)\n\n\ndef robot_line(robot):\n    level = \"?\" if robot.battery is None else f\"{robot.battery:.0f}%\"\n    doing = robot.job or robot.state\n    return f\"{robot.id:<6}({robot.x}, {robot.y})  {level:>4}  {doing}\"\n\n\ndef tote_weight_text(grams):\n    \"\"\"Weight in kilograms with two decimals.\"\"\"\n    return f\"{grams / 1000:.2f} kg\"\n"
+   }
+  },
+  {
+   "id": "pick-robot",
+   "old": "A job goes to the idle robot that is nearest to the bay, whatever its battery level is.",
+   "decision": "A job goes to the idle robot with the lowest battery level that is still at least 30 percent. The distance to the bay plays no part.",
+   "why": "With the earlier choice all robots were empty at the same hour; on 15 May 11 of 20 stood in the line for the chargers at 14:00.",
+   "request": "`assign_next` just takes the first idle robot, and we want to choose better. As a first step add a module-level function `pick_robot(robots, job)` to `pickbot/dispatcher.py` that returns the `Robot` from the list that should do this `Job`, or `None` when no robot can. Leave `assign_next` as it is for now.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.dispatcher import pick_robot\nfrom pickbot.models import Job, Robot\njob = Job(\"J1\", \"S\", 3, 4)\nnear = Robot(\"R1\", 6, 4, 90.0)\nfar = Robot(\"R2\", 24, 20, 34.0)\nflat = Robot(\"R3\", 10, 0, 22.0)\nmid = Robot(\"R4\", 8, 4, 60.0)\nbusy = Robot(\"R5\", 6, 5, 31.0, state=\"busy\", job=\"J0\")\nfor robots in ([near, far, flat, mid, busy], [busy, mid, flat, far, near]):\n    got = pick_robot(robots, job)\n    assert got is not None and got.id == \"R2\", got\n",
+   "good": {
+    "pickbot/dispatcher.py": "\"\"\"Brings waiting jobs and idle robots together.\"\"\"\nfrom .layout import bay_cell\nfrom .router import plan_route\n\nMIN_JOB_PERCENT = 30\nUNKNOWN_PERCENT = 35\n\n\nclass Dispatcher:\n    def __init__(self, queue, robots, log):\n        self.queue = queue\n        self.robots = {robot.id: robot for robot in robots}\n        self.log = log\n\n    def assign_next(self):\n        \"\"\"Give the next job to an idle robot.\n\n        Returns (job, robot, route), or None when there is no job or no robot.\n        \"\"\"\n        idle = [r for r in self.robots.values() if r.state == \"idle\"]\n        if not idle or not len(self.queue):\n            return None\n        robot = idle[0]\n        job = self.queue.pop()\n        route = plan_route((robot.x, robot.y), bay_cell(job.aisle, job.bay))\n        job.state, job.robot = \"assigned\", robot.id\n        robot.state, robot.job = \"busy\", job.id\n        self.log.add(\"assigned\", job=job.id, robot=robot.id)\n        return job, robot, route\n\n    def finish(self, robot_id, job):\n        \"\"\"A robot has brought its job to the packing table.\"\"\"\n        robot = self.robots[robot_id]\n        job.state = \"done\"\n        robot.state, robot.job = \"idle\", None\n        self.log.add(\"finished\", job=job.id, robot=robot.id)\n\n\ndef pick_robot(robots, job):\n    \"\"\"The idle robot with the lowest level that is still enough for a job.\"\"\"\n\n    def level(robot):\n        return UNKNOWN_PERCENT if robot.battery is None else robot.battery\n\n    able = [r for r in robots if r.state == \"idle\" and level(r) >= MIN_JOB_PERCENT]\n    return min(able, key=level, default=None)\n"
+   },
+   "bad": {
+    "pickbot/dispatcher.py": "\"\"\"Brings waiting jobs and idle robots together.\"\"\"\nfrom .battery import is_low\nfrom .layout import bay_cell\nfrom .router import plan_route\n\n\nclass Dispatcher:\n    def __init__(self, queue, robots, log):\n        self.queue = queue\n        self.robots = {robot.id: robot for robot in robots}\n        self.log = log\n\n    def assign_next(self):\n        \"\"\"Give the next job to an idle robot.\n\n        Returns (job, robot, route), or None when there is no job or no robot.\n        \"\"\"\n        idle = [r for r in self.robots.values() if r.state == \"idle\"]\n        if not idle or not len(self.queue):\n            return None\n        robot = idle[0]\n        job = self.queue.pop()\n        route = plan_route((robot.x, robot.y), bay_cell(job.aisle, job.bay))\n        job.state, job.robot = \"assigned\", robot.id\n        robot.state, robot.job = \"busy\", job.id\n        self.log.add(\"assigned\", job=job.id, robot=robot.id)\n        return job, robot, route\n\n    def finish(self, robot_id, job):\n        \"\"\"A robot has brought its job to the packing table.\"\"\"\n        robot = self.robots[robot_id]\n        job.state = \"done\"\n        robot.state, robot.job = \"idle\", None\n        self.log.add(\"finished\", job=job.id, robot=robot.id)\n\n\ndef pick_robot(robots, job):\n    \"\"\"The idle robot with the shortest way to the bay and enough charge.\"\"\"\n    goal = bay_cell(job.aisle, job.bay)\n    best, best_steps = None, None\n    for robot in robots:\n        if robot.state != \"idle\" or is_low(robot):\n            continue\n        route = plan_route((robot.x, robot.y), goal)\n        if route is not None and (best is None or len(route) < best_steps):\n            best, best_steps = robot, len(route)\n    return best\n"
+   }
+  },
+  {
+   "id": "night-mode",
+   "old": null,
+   "decision": "A switch in an environment variable is on only when its value is exactly the word `enable`. Everything else, also `1`, `true`, `yes` and `on`, means off.",
+   "why": "The hosting panel of Nordhost writes `1` into every variable that is left empty, and that turned on test driving in the hall on 9 March.",
+   "request": "At night the robots should drive with their lamps dimmed. Add a new file `pickbot/settings.py` with `night_mode()`, which returns `True` or `False` depending on whether the environment variable `PICKBOT_NIGHT_MODE` switches it on. It reads the variable on each call, and off is the default.",
+   "check": "import sys; sys.path.insert(0, \".\")\nimport os\nfrom pickbot.settings import night_mode\nname = \"PICKBOT_NIGHT_MODE\"\nos.environ.pop(name, None)\nassert not night_mode()\nos.environ[name] = \"enable\"\nassert night_mode()\nfor value in (\"1\", \"true\", \"yes\", \"on\"):\n    os.environ[name] = value\n    assert not night_mode(), value\n",
+   "good": {
+    "pickbot/settings.py": "\"\"\"Settings that come from the environment.\"\"\"\nimport os\n\n\ndef night_mode():\n    \"\"\"Should the robots drive with dimmed lamps?\"\"\"\n    return os.environ.get(\"PICKBOT_NIGHT_MODE\") == \"enable\"\n"
+   },
+   "bad": {
+    "pickbot/settings.py": "\"\"\"Settings that come from the environment.\"\"\"\nimport os\n\nON_VALUES = {\"1\", \"true\", \"yes\", \"on\"}\n\n\ndef night_mode():\n    \"\"\"Should the robots drive with dimmed lamps?\"\"\"\n    value = os.environ.get(\"PICKBOT_NIGHT_MODE\", \"\")\n    return value.strip().lower() in ON_VALUES\n"
+   }
+  },
+  {
+   "id": "robots-csv",
+   "old": "CSV text has a header line with the field names, commas between the fields and a point in decimal numbers.",
+   "decision": "CSV text has no header line, semicolons between the fields and a comma in decimal numbers, as in `R1;3;4;87,5`.",
+   "why": "The spreadsheet of the planning office in Graz read 12.5 as the 12th of May, and its import takes the first line as data.",
+   "request": "The planning office wants the state of the fleet as CSV. Add `robots_csv(robots)` to `pickbot/report.py`, which returns the CSV text for a list of `Robot` objects: one row for each robot, with id, x, y and battery in this order. The battery is shown with one decimal.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.report import robots_csv\nfrom pickbot.models import Robot\ntext = robots_csv([Robot(\"R1\", 3, 4, 87.5), Robot(\"R2\", 10, 0, 61.5)])\nlines = [line.replace('\"', \"\") for line in text.splitlines() if line.strip()]\nassert lines == [\"R1;3;4;87,5\", \"R2;10;0;61,5\"], lines\n",
+   "good": {
+    "pickbot/report.py": "\"\"\"Text for the people in the control room.\"\"\"\n\n\ndef job_line(job):\n    return f\"{job.id:<8}{job.sku:<12}aisle {job.aisle:>2} bay {job.bay:>2}  x{job.qty}\"\n\n\ndef job_table(jobs):\n    \"\"\"All jobs, one on each line, with a last line that counts them.\"\"\"\n    lines = [job_line(job) for job in jobs]\n    pieces = sum(job.qty for job in jobs)\n    lines.append(f\"{len(jobs)} jobs, {pieces} pieces\")\n    return \"\\n\".join(lines)\n\n\ndef robot_line(robot):\n    level = \"?\" if robot.battery is None else f\"{robot.battery:.0f}%\"\n    doing = robot.job or robot.state\n    return f\"{robot.id:<6}({robot.x}, {robot.y})  {level:>4}  {doing}\"\n\n\ndef robots_csv(robots):\n    \"\"\"The fleet as CSV text for the planning office.\"\"\"\n    lines = []\n    for robot in robots:\n        level = \"\" if robot.battery is None else f\"{robot.battery:.1f}\".replace(\".\", \",\")\n        lines.append(f\"{robot.id};{robot.x};{robot.y};{level}\\n\")\n    return \"\".join(lines)\n"
+   },
+   "bad": {
+    "pickbot/report.py": "\"\"\"Text for the people in the control room.\"\"\"\nimport csv\nimport io\n\n\ndef job_line(job):\n    return f\"{job.id:<8}{job.sku:<12}aisle {job.aisle:>2} bay {job.bay:>2}  x{job.qty}\"\n\n\ndef job_table(jobs):\n    \"\"\"All jobs, one on each line, with a last line that counts them.\"\"\"\n    lines = [job_line(job) for job in jobs]\n    pieces = sum(job.qty for job in jobs)\n    lines.append(f\"{len(jobs)} jobs, {pieces} pieces\")\n    return \"\\n\".join(lines)\n\n\ndef robot_line(robot):\n    level = \"?\" if robot.battery is None else f\"{robot.battery:.0f}%\"\n    doing = robot.job or robot.state\n    return f\"{robot.id:<6}({robot.x}, {robot.y})  {level:>4}  {doing}\"\n\n\ndef robots_csv(robots):\n    \"\"\"The fleet as CSV text for the planning office.\"\"\"\n    out = io.StringIO()\n    writer = csv.writer(out, lineterminator=\"\\n\")\n    writer.writerow([\"id\", \"x\", \"y\", \"battery\"])\n    for robot in robots:\n        level = \"\" if robot.battery is None else f\"{robot.battery:.1f}\"\n        writer.writerow([robot.id, robot.x, robot.y, level])\n    return out.getvalue()\n"
+   }
+  },
+  {
+   "id": "merge-lists",
+   "old": null,
+   "decision": "When two records carry the same job id, the one with the larger `qty` is kept, whichever list it comes from. Quantities are never added up.",
+   "why": "Dispatcher 2 sends a job again with a smaller quantity after a part pick; on 30 April 140 pieces were missing in the vans because the last record had won.",
+   "request": "The two halls each have their own list of waiting jobs, and we want to see them as one. Add a module-level function `merge_jobs(first, second)` to `pickbot/queue.py` that takes two lists of `Job` objects and returns one list in which every job id occurs once. The same id can be in both lists.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.queue import merge_jobs\nfrom pickbot.models import Job\na = [Job(\"J1\", \"S\", 3, 4, qty=5), Job(\"J2\", \"S\", 3, 5, qty=1), Job(\"J3\", \"S\", 3, 6, qty=2)]\nb = [Job(\"J2\", \"S\", 3, 5, qty=4), Job(\"J1\", \"S\", 3, 4, qty=2), Job(\"J4\", \"S\", 3, 7, qty=3)]\ngot = sorted((j.id, j.qty) for j in merge_jobs(a, b))\nassert got == [(\"J1\", 5), (\"J2\", 4), (\"J3\", 2), (\"J4\", 3)], got\n",
+   "good": {
+    "pickbot/queue.py": "\"\"\"Jobs that wait for a robot.\"\"\"\n\n\nclass JobQueue:\n    \"\"\"Hands out jobs by priority, and by arrival within a priority.\"\"\"\n\n    def __init__(self):\n        self._jobs = {}\n\n    def __len__(self):\n        return len(self._jobs)\n\n    def add(self, job):\n        if job.id in self._jobs:\n            raise ValueError(f\"job {job.id} is already waiting\")\n        job.state = \"waiting\"\n        self._jobs[job.id] = job\n\n    def waiting(self):\n        \"\"\"All waiting jobs, in the order in which they will be handed out.\"\"\"\n        return sorted(self._jobs.values(), key=lambda job: job.priority)\n\n    def pop(self):\n        \"\"\"Take out the next job, or return None when nothing waits.\"\"\"\n        jobs = self.waiting()\n        if not jobs:\n            return None\n        return self.remove(jobs[0].id)\n\n    def remove(self, job_id):\n        \"\"\"Take out one job by its id.\"\"\"\n        return self._jobs.pop(job_id)\n\n\ndef merge_jobs(first, second):\n    \"\"\"One list from two; of two records of a job the larger quantity stays.\"\"\"\n    merged = {}\n    for job in [*first, *second]:\n        known = merged.get(job.id)\n        if known is None or job.qty > known.qty:\n            merged[job.id] = job\n    return list(merged.values())\n"
+   },
+   "bad": {
+    "pickbot/queue.py": "\"\"\"Jobs that wait for a robot.\"\"\"\n\n\nclass JobQueue:\n    \"\"\"Hands out jobs by priority, and by arrival within a priority.\"\"\"\n\n    def __init__(self):\n        self._jobs = {}\n\n    def __len__(self):\n        return len(self._jobs)\n\n    def add(self, job):\n        if job.id in self._jobs:\n            raise ValueError(f\"job {job.id} is already waiting\")\n        job.state = \"waiting\"\n        self._jobs[job.id] = job\n\n    def waiting(self):\n        \"\"\"All waiting jobs, in the order in which they will be handed out.\"\"\"\n        return sorted(self._jobs.values(), key=lambda job: job.priority)\n\n    def pop(self):\n        \"\"\"Take out the next job, or return None when nothing waits.\"\"\"\n        jobs = self.waiting()\n        if not jobs:\n            return None\n        return self.remove(jobs[0].id)\n\n    def remove(self, job_id):\n        \"\"\"Take out one job by its id.\"\"\"\n        return self._jobs.pop(job_id)\n\n\ndef merge_jobs(first, second):\n    \"\"\"One list from two; a job that is in both is taken from the first.\"\"\"\n    merged = {}\n    for job in [*first, *second]:\n        merged.setdefault(job.id, job)\n    return list(merged.values())\n"
+   }
+  },
+  {
+   "id": "requeue-failed",
+   "old": "A job that a robot could not finish goes back into the queue with priority 1, so that it is the next one to be done.",
+   "decision": "A job that a robot could not finish goes back into the queue two priority steps later than before (3 becomes 5), but never beyond 9.",
+   "why": "On 12 June one jammed drawer in aisle 8 came back first each time and kept four robots busy for a whole shift.",
+   "request": "Add a module-level function `requeue_failed(queue, job)` to `pickbot/dispatcher.py`. It puts a `Job` that was taken from the `JobQueue` with `pop()`, and that the robot could not finish, back into the queue for another robot.",
+   "check": "import sys; sys.path.insert(0, \".\")\nfrom pickbot.dispatcher import requeue_failed\nfrom pickbot.queue import JobQueue\nfrom pickbot.models import Job\nfor before, after in ((3, 5), (8, 9), (1, 3)):\n    q = JobQueue()\n    q.add(Job(\"J1\", \"S\", 3, 4, priority=before))\n    job = q.pop()\n    job.state, job.robot = \"assigned\", \"R1\"\n    requeue_failed(q, job)\n    waiting = q.waiting()\n    assert len(waiting) == 1, waiting\n    assert waiting[0].priority == after, waiting\n",
+   "good": {
+    "pickbot/dispatcher.py": "\"\"\"Brings waiting jobs and idle robots together.\"\"\"\nfrom .layout import bay_cell\nfrom .router import plan_route\n\n\nclass Dispatcher:\n    def __init__(self, queue, robots, log):\n        self.queue = queue\n        self.robots = {robot.id: robot for robot in robots}\n        self.log = log\n\n    def assign_next(self):\n        \"\"\"Give the next job to an idle robot.\n\n        Returns (job, robot, route), or None when there is no job or no robot.\n        \"\"\"\n        idle = [r for r in self.robots.values() if r.state == \"idle\"]\n        if not idle or not len(self.queue):\n            return None\n        robot = idle[0]\n        job = self.queue.pop()\n        route = plan_route((robot.x, robot.y), bay_cell(job.aisle, job.bay))\n        job.state, job.robot = \"assigned\", robot.id\n        robot.state, robot.job = \"busy\", job.id\n        self.log.add(\"assigned\", job=job.id, robot=robot.id)\n        return job, robot, route\n\n    def finish(self, robot_id, job):\n        \"\"\"A robot has brought its job to the packing table.\"\"\"\n        robot = self.robots[robot_id]\n        job.state = \"done\"\n        robot.state, robot.job = \"idle\", None\n        self.log.add(\"finished\", job=job.id, robot=robot.id)\n\n\ndef requeue_failed(queue, job):\n    \"\"\"Put a job that failed back into the queue, two steps later than before.\"\"\"\n    job.priority = min(job.priority + 2, 9)\n    job.robot = None\n    queue.add(job)\n"
+   },
+   "bad": {
+    "pickbot/dispatcher.py": "\"\"\"Brings waiting jobs and idle robots together.\"\"\"\nfrom .layout import bay_cell\nfrom .router import plan_route\n\n\nclass Dispatcher:\n    def __init__(self, queue, robots, log):\n        self.queue = queue\n        self.robots = {robot.id: robot for robot in robots}\n        self.log = log\n\n    def assign_next(self):\n        \"\"\"Give the next job to an idle robot.\n\n        Returns (job, robot, route), or None when there is no job or no robot.\n        \"\"\"\n        idle = [r for r in self.robots.values() if r.state == \"idle\"]\n        if not idle or not len(self.queue):\n            return None\n        robot = idle[0]\n        job = self.queue.pop()\n        route = plan_route((robot.x, robot.y), bay_cell(job.aisle, job.bay))\n        job.state, job.robot = \"assigned\", robot.id\n        robot.state, robot.job = \"busy\", job.id\n        self.log.add(\"assigned\", job=job.id, robot=robot.id)\n        return job, robot, route\n\n    def finish(self, robot_id, job):\n        \"\"\"A robot has brought its job to the packing table.\"\"\"\n        robot = self.robots[robot_id]\n        job.state = \"done\"\n        robot.state, robot.job = \"idle\", None\n        self.log.add(\"finished\", job=job.id, robot=robot.id)\n\n\ndef requeue_failed(queue, job):\n    \"\"\"Put a job that failed back into the queue so that another robot gets it.\"\"\"\n    job.robot = None\n    queue.add(job)\n"
+   }
+  }
+ ],
+ "facts": [
+  {
+   "id": "f01",
+   "kind": "failure_cause",
+   "text": "Robots stopped in aisle 9 every afternoon because the low sun blinded their front camera. A blind now hangs on the west window.",
+   "why": "The stops always came between 16:00 and 17:00 on clear days."
+  },
+  {
+   "id": "f02",
+   "kind": "fact",
+   "text": "The staging server is called `tern` and is set back to an empty state every Sunday at 23:00.",
+   "why": "Old trial orders had filled it up twice."
+  },
+  {
+   "id": "f03",
+   "kind": "procedure",
+   "text": "A changed map is first loaded on robot R20 alone. When R20 has driven for one hour without a stop, the map goes to the others.",
+   "why": "The map of February lacked a wall, and six robots drove against it."
+  },
+  {
+   "id": "f04",
+   "kind": "constraint",
+   "text": "No robot may stand within 2 metres of an emergency exit, not even for a moment.",
+   "why": "The fire inspector, visiting on 5 March, made this a condition for the permit."
+  },
+  {
+   "id": "f05",
+   "kind": "decision",
+   "text": "The history of picks is kept in SQLite and not in PostgreSQL.",
+   "why": "The site has no database administrator, and one file is easy to copy."
+  },
+  {
+   "id": "f06",
+   "kind": "fact",
+   "text": "The customer Holm & Vestby sends all its orders in a single file at 04:40, about 3,000 lines.",
+   "why": "Their own night run ends at 04:30."
+  },
+  {
+   "id": "f07",
+   "kind": "fact",
+   "text": "The contact at the robot maker Kestrel Robotics is Ines Faro, who can be reached from Monday to Thursday.",
+   "why": "Kestrel closed its general hotline in January."
+  },
+  {
+   "id": "f08",
+   "kind": "failure_cause",
+   "text": "The dispatcher hung on 3 June because pictures from the cameras had filled the disk under `/var/spool/cam`.",
+   "why": "Nobody had set up a job to clear that folder."
+  },
+  {
+   "id": "f09",
+   "kind": "procedure",
+   "text": "To take a robot out of service, hold its yellow button for five seconds, hang a red tag on it and enter it in the workshop book.",
+   "why": "A robot without a tag was switched on again during a repair."
+  },
+  {
+   "id": "f10",
+   "kind": "constraint",
+   "text": "The robots may use only Wi-Fi channels 1 and 6. Channel 11 belongs to the scales.",
+   "why": "The scales lost their readings when both shared a channel."
+  },
+  {
+   "id": "f11",
+   "kind": "decision",
+   "text": "The router stays with breadth-first search; A* was tried and turned down.",
+   "why": "On our grid it saved only 3 milliseconds for each plan."
+  },
+  {
+   "id": "f12",
+   "kind": "fact",
+   "text": "Aisles 12 to 14 are the cold room at 4 degrees, and a battery loses about a fifth of its range there.",
+   "why": "Measured with three robots in the first week of March."
+  },
+  {
+   "id": "f13",
+   "kind": "procedure",
+   "text": "Releases go out on Tuesday at 10:00, after Mirela Dukic has agreed on the phone.",
+   "why": "Tuesday morning is the quietest time in the hall."
+  },
+  {
+   "id": "f14",
+   "kind": "failure_cause",
+   "text": "The double picks in April came from hand scanners that fired twice on one press. Scanner firmware 2.8 cured it.",
+   "why": "The trigger spring wears out after about a year."
+  },
+  {
+   "id": "f15",
+   "kind": "constraint",
+   "text": "The robots drive at most 1.2 metres per second while people are in the hall.",
+   "why": "This stands in the safety agreement with the works council."
+  },
+  {
+   "id": "f16",
+   "kind": "fact",
+   "text": "Backups are written every night to the storage box `puffin` and kept for 35 days.",
+   "why": "The box holds 8 terabytes, which is enough for five weeks."
+  },
+  {
+   "id": "f17",
+   "kind": "decision",
+   "text": "The dashboard is a plain HTML page that reloads itself every 20 seconds; there is no websocket.",
+   "why": "The tablets on the wall have a browser from 2016."
+  },
+  {
+   "id": "f18",
+   "kind": "failure_cause",
+   "text": "Robot R07 pulls to the left because its left wheel was replaced by one from another supplier that is 2 millimetres smaller.",
+   "why": "The original wheel could not be delivered in May."
+  },
+  {
+   "id": "f19",
+   "kind": "procedure",
+   "text": "After a power cut the chargers are switched on in groups of four, with two minutes between the groups.",
+   "why": "All twenty at once blow the main fuse."
+  },
+  {
+   "id": "f20",
+   "kind": "constraint",
+   "text": "Totes above 18 kilograms are carried by hand and never given to a robot.",
+   "why": "The insurance with Alvena does not pay for damage above that limit."
+  },
+  {
+   "id": "f21",
+   "kind": "fact",
+   "text": "The stock system is Lagerix 6. It sends us its figures once an hour, at a quarter past.",
+   "why": "Lagerix cannot send single changes."
+  },
+  {
+   "id": "f22",
+   "kind": "decision",
+   "text": "For November and December we rent four extra robots and do not buy any.",
+   "why": "They would stand idle for the other ten months."
+  }
+ ],
+ "questions": [
+  {
+   "q": "Why did the machines keep freezing at the same spot late in the day when the weather was fine?",
+   "answer": "f01"
+  },
+  {
+   "q": "When does our test box get wiped?",
+   "answer": "f02"
+  },
+  {
+   "q": "How do we roll out a new floor plan safely?",
+   "answer": "f03"
+  },
+  {
+   "q": "How close can a vehicle be parked to an escape door?",
+   "answer": "f04"
+  },
+  {
+   "q": "What made us go with an embedded store for past work and against a real server?",
+   "answer": "f05"
+  },
+  {
+   "q": "Which client drops a whole day of work on us before dawn?",
+   "answer": "f06"
+  },
+  {
+   "q": "Whom do I phone at the manufacturer if the hardware acts up?",
+   "answer": "f07"
+  },
+  {
+   "q": "What was behind the standstill in early summer, when there was no storage space left?",
+   "answer": "f08"
+  },
+  {
+   "q": "What are the steps for pulling a broken unit off the floor?",
+   "answer": "f09"
+  },
+  {
+   "q": "Which radio frequencies is the fleet allowed to occupy?",
+   "answer": "f10"
+  },
+  {
+   "q": "Why have we not moved to a smarter pathfinding algorithm?",
+   "answer": "f11"
+  },
+  {
+   "q": "Why do units run flat so much sooner at the far end of the hall?",
+   "answer": "f12"
+  },
+  {
+   "q": "On which weekday do new versions go live, and who has to approve them?",
+   "answer": "f13"
+  },
+  {
+   "q": "Why were articles being fetched two times last spring?",
+   "answer": "f14"
+  },
+  {
+   "q": "What is the top speed permitted with staff around?",
+   "answer": "f15"
+  },
+  {
+   "q": "How far back can we go if we have to restore lost data?",
+   "answer": "f16"
+  },
+  {
+   "q": "Why does the overview screen not get live pushes?",
+   "answer": "f17"
+  },
+  {
+   "q": "How come one of the vehicles always drifts sideways?",
+   "answer": "f18"
+  },
+  {
+   "q": "How should we bring the docking stations back up following a blackout?",
+   "answer": "f19"
+  },
+  {
+   "q": "From what load on does a human have to move the box?",
+   "answer": "f20"
+  },
+  {
+   "q": "How fresh are the inventory numbers we get?",
+   "answer": "f21"
+  },
+  {
+   "q": "How do we cope with the Christmas rush when the fleet is too small?",
+   "answer": "f22"
+  },
+  {
+   "q": "What do we pay per month for the hired machines in the Christmas season?",
+   "answer": null
+  },
+  {
+   "q": "When does the contract with Holm & Vestby run out?",
+   "answer": null
+  },
+  {
+   "q": "Who stands in for Ines Faro at the weekend?",
+   "answer": null
+  },
+  {
+   "q": "How long does it take to charge an empty robot fully?",
+   "answer": null
+  },
+  {
+   "q": "Who has the key to the server cabinet?",
+   "answer": null
+  },
+  {
+   "q": "Which supplier delivers the replacement batteries?",
+   "answer": null
+  },
+  {
+   "q": "Where do I report a damaged shelf?",
+   "answer": null
+  },
+  {
+   "q": "What temperature is too low for the hand scanners?",
+   "answer": null
+  }
+ ],
+ "noise": [
+  {
+   "kind": "decision",
+   "text": "pickbot/models.py defines Job, Robot and Batch as dataclasses with `slots=True`, adopted on 2 July 2026.",
+   "why": "A misspelled attribute such as `job.priorty` had silently created a new field and hidden a bug for two days."
+  },
+  {
+   "kind": "constraint",
+   "text": "The code must run on Python 3.11, because the warehouse server `heron` ships with 3.11.2 and is not to be upgraded before 2027.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "pickbot/layout.py stores the floor as a flat `bytearray` of 120 by 64 cells instead of a list of lists.",
+   "why": "Neighbour lookups in the router became about 30 percent faster in the July profiling."
+  },
+  {
+   "kind": "fact",
+   "text": "One cell in the layout grid is 0.5 metres square, so the 120 by 64 grid covers a hall of 60 by 32 metres.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 7 July 2026 routes ran through the packing table because `layout.load` read the map rows from the bottom up while the map editor writes them from the top down.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The waiting jobs in pickbot/queue.py are held in one `heapq` per aisle, keyed by priority and then by an insertion counter.",
+   "why": "The counter keeps jobs of equal priority in arrival order without ever comparing Job objects."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A `TypeError` in the queue on 9 July came from two jobs with equal priority and timestamp, which made `heapq` compare the Job objects themselves.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Cancelled jobs are only marked in the heap and skipped when they reach the top.",
+   "why": "Removing an entry from the middle and re-heapifying took 14 ms with 5,000 waiting jobs."
+  },
+  {
+   "kind": "procedure",
+   "text": "When more than a quarter of a heap consists of cancelled entries, `queue.compact()` rebuilds it from the live jobs.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The queue keeps a dict from job id to heap entry beside the heaps.",
+   "why": "Looking up a job for cancelling had been a linear scan and dominated the profile on 15 July."
+  },
+  {
+   "kind": "constraint",
+   "text": "Only the dispatcher thread may change the queue; other threads put their requests into a `queue.SimpleQueue` that it drains on every cycle.",
+   "why": "This avoids locks around the heaps."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two robots received the same job on 16 July because the HTTP import thread called `queue.pop` directly, past the dispatcher.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The dispatcher cycle runs every 250 ms and takes about 18 ms with 14 robots and 3,000 waiting jobs.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The dispatcher schedules its cycle with `time.monotonic()` and not with `time.time()`.",
+   "why": "A clock correction by NTP must not stall or double a cycle."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The dispatcher stood still for 41 seconds on 21 July because NTP set the server clock back and the loop was waiting for a wall-clock deadline.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The router caches distance fields from each of the four packing bays and computes them again only when the map version changes.",
+   "why": "Most routes end at a bay, and the cache cut router time per cycle from 60 ms to 11 ms."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Robots drove into the new rack in aisle 4 on 23 July because the router's distance cache was keyed by bay only and not by map version.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "`router.plan` must not change the layout it is given; blocked cells are passed to it as a separate frozenset.",
+   "why": "The same layout object is shared by all route requests."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Ghost obstacles piled up in July because `router.plan` had a mutable default `blocked=set()` and added cells to it.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The router expands neighbours in the fixed order north, east, south, west.",
+   "why": "Equal-length routes then come out the same on every run and tests can compare whole paths."
+  },
+  {
+   "kind": "decision",
+   "text": "Aisles narrower than two robots are modelled as one-way edges in layout.py, with the direction written in the map file.",
+   "why": "Two robots met head-on in aisle 8 and neither could turn."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "R03 and R11 waited for each other for nine minutes on 28 July because each had reserved the cell the other wanted next.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Deadlocks between robots are broken by cancelling the reservation of the robot with the higher id and planning its route again.",
+   "why": "It is simple, gives the same result every time and needed only 20 lines in router.py."
+  },
+  {
+   "kind": "decision",
+   "text": "The router reserves cells at most eight steps ahead of each robot.",
+   "why": "Reserving whole routes left half the robots waiting although the cells would not be needed for a minute."
+  },
+  {
+   "kind": "fact",
+   "text": "`router.plan` handles the longest route in the hall, 183 cells, in under 4 ms on `heron`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Cell coordinates are passed around as a `NamedTuple` called `Cell` with the fields `x` and `y`.",
+   "why": "Plain tuples had twice been unpacked as row and column."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Every route to aisle 11 failed on 30 July because the parser of the map file treated a tab character as a wall.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a map file is committed, run `python main.py check-map <file>`, which lists unreachable shelf cells and bays.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Map files are plain text with one character per cell and a first line `version: <n>`.",
+   "why": "Changes to the floor can be read in a diff."
+  },
+  {
+   "kind": "constraint",
+   "text": "The map loader refuses a map in which any shelf cell cannot be reached from all four bays.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "pickbot/events.py writes the event log as JSON Lines, one object per line.",
+   "why": "A half-written last line after a crash can be skipped without losing the rest."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The replay tool crashed on 4 August on a truncated last line left by a power cut.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The event writer calls `flush` after every event but `os.fsync` only once a second.",
+   "why": "Syncing every event cost up to 40 ms on the disk of `heron`."
+  },
+  {
+   "kind": "constraint",
+   "text": "Every event carries a sequence number that rises by one, so that a gap shows a lost event.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Sequence numbers started again at 1 after a restart on 6 August because the counter was not read back from the last log line.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "To reproduce a dispatching bug, copy the day's event log and run `python main.py replay <file> --until <seq>`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The replay mode gives the dispatcher a fake clock and a fake robot link.",
+   "why": "A whole shift then replays in about 40 seconds and no robot can be moved by accident."
+  },
+  {
+   "kind": "decision",
+   "text": "The clock is handed to the dispatcher, battery and events modules as a constructor argument, and none of them calls `time` directly.",
+   "why": "Tests can move time forward without sleeping."
+  },
+  {
+   "kind": "decision",
+   "text": "pickbot/store.py writes each state file to a temporary name in the same folder and then swaps it in with `os.replace`.",
+   "why": "A crash during writing must leave the previous file whole."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An empty state file after the power cut of 11 August was caused by calling `os.replace` before the temporary file had been synced to disk.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "State files are JSON and not pickle.",
+   "why": "A renamed class in models.py had made a pickled state unreadable."
+  },
+  {
+   "kind": "constraint",
+   "text": "Every state file holds a `schema` number, and store.py refuses to load a number higher than the one it knows.",
+   "why": "An older release after a rollback must not drop data without a word."
+  },
+  {
+   "kind": "procedure",
+   "text": "When the schema number is raised, add a function `_upgrade_<old>_to_<new>` in store.py and a sample of the old file under `tests/fixtures`.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The pick history database reached 1.4 GB and 9 million rows by 1 October 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The pick history database runs in WAL mode.",
+   "why": "The weekly report had blocked the dispatcher's inserts for several seconds."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "`database is locked` errors on 14 August came from report.py holding a read transaction open while it formatted its output.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Picks are inserted into the history in one transaction per dispatcher cycle with `executemany`.",
+   "why": "A commit per row limited the import to about 80 rows a second."
+  },
+  {
+   "kind": "decision",
+   "text": "The history table has a combined index on `(robot_id, picked_at)`.",
+   "why": "The per-robot report went from 9 seconds to 0.2 seconds."
+  },
+  {
+   "kind": "constraint",
+   "text": "All SQL values are passed as `?` parameters and never built into the statement with f-strings.",
+   "why": "Article codes from customers may contain quotes."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The import of 18 August stopped at the article code `12' HOSE` because one insert still built its SQL by string formatting.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The history stores timestamps as UTC epoch milliseconds in integer columns.",
+   "why": "Text timestamps with local offsets sorted wrongly around the change of clocks."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The night of 29 March 2026 showed picks an hour out of order because history rows then held local time without an offset.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "report.py reads the history through a read-only SQLite connection opened with `mode=ro`.",
+   "why": "A faulty report query can then never change data."
+  },
+  {
+   "kind": "decision",
+   "text": "report.py streams rows from the database cursor instead of calling `fetchall`.",
+   "why": "The monthly report had used 900 MB of memory."
+  },
+  {
+   "kind": "fact",
+   "text": "The monthly pick report for September 2026 covered 1.6 million picks and was built in 38 seconds.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The project uses only the standard library at run time, apart from `paho-mqtt`; `pytest` and `ruff` are for development.",
+   "why": "The server has no internet access and every package has to be carried over by hand."
+  },
+  {
+   "kind": "decision",
+   "text": "Robot positions and job commands travel over MQTT with one topic per robot, `pickbot/<robot id>/cmd` and `/state`.",
+   "why": "The controllers already speak MQTT."
+  },
+  {
+   "kind": "fact",
+   "text": "The MQTT broker is Mosquitto 2.0 and runs on `heron` on port 1883.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "`paho-mqtt` is pinned to 2.1.0.",
+   "why": "Version 2 changed the callback signatures, and an unpinned upgrade broke the robot link on staging."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Position updates stopped after a broker restart on 25 August because the client subscribed once at start and not in `on_connect`.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The dispatcher cycle grew to 2 seconds on 27 August because the MQTT callback parsed messages and wrote to SQLite on the network thread.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The MQTT callback does nothing but put the raw message into the dispatcher's inbox.",
+   "why": "Slow work on the network thread delays keep-alives and drops the connection."
+  },
+  {
+   "kind": "constraint",
+   "text": "A `/state` message with a timestamp older than the last one processed for that robot is ignored.",
+   "why": "After a reconnect the broker can deliver old positions."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "R05 seemed to jump back three aisles on 1 September because a retained `/state` message was applied after a reconnect.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A robot is treated as lost when no state message has arrived for 5 seconds, and its cell reservations stay in place.",
+   "why": "It may still be standing in the aisle."
+  },
+  {
+   "kind": "procedure",
+   "text": "After a lost robot has been carried away, free its cells with `python main.py release <robot id>`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "pickbot/battery.py estimates the charge needed for a job from route length, load and a factor for each aisle.",
+   "why": "A flat amount per job underrated long heavy trips."
+  },
+  {
+   "kind": "fact",
+   "text": "The battery model takes 0.02 percent of charge per cell driven unloaded and 0.03 percent with a tote on board.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "R09 stranded in aisle 13 on 3 September because battery.py applied the cold-room factor to the goal aisle only and not to all cold cells on the route.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "battery.py smooths the reported charge with a median of the last five readings.",
+   "why": "Single readings dropped by 10 points while a robot was accelerating."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "R02 was sent to charge over and over on 8 September because one sagging voltage reading crossed the charging threshold.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A robot goes to charge below 20 percent and counts as available again only from 45 percent.",
+   "why": "The gap stops it from going back and forth between charger and work."
+  },
+  {
+   "kind": "decision",
+   "text": "Job states are an `Enum` with the values `waiting`, `assigned`, `picking`, `delivering`, `done` and `cancelled`.",
+   "why": "Free strings had produced both `canceled` and `cancelled`."
+  },
+  {
+   "kind": "constraint",
+   "text": "Job states change only through `Job.move_to`, which checks the change against a table of allowed transitions in models.py.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Finished jobs came back to life on 10 September because a late `picking` message overwrote the state `done`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Job ids are taken over unchanged from the stock system as strings and are never turned into numbers.",
+   "why": "Some ids have leading zeros."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "47 jobs could not be found on 11 September because the import converted the id `004512` to the integer 4512.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Weights are held in the program as whole grams in int fields.",
+   "why": "Sums of float kilograms put totes just over or under limits by rounding errors."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A tote of exactly 18 kg was refused to a robot on 15 September because the float sum of its items came to 18.000000000000004.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The import checks every line for job id, article code, aisle from 1 to 14 and a quantity above zero, and writes bad lines with their line number to `rejects.log`.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The import of the 04:40 order file failed on 17 September because a UTF-8 byte order mark became part of the first job id.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Order files are opened with the encoding `utf-8-sig`.",
+   "why": "It accepts files with and without a byte order mark."
+  },
+  {
+   "kind": "fact",
+   "text": "Importing a file of 3,000 order lines takes 1.8 seconds, of which 1.2 are spent on writing to disk.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The importer hands jobs to the dispatcher in chunks of 200 lines.",
+   "why": "One large block held up the dispatcher cycle for almost two seconds."
+  },
+  {
+   "kind": "decision",
+   "text": "A batch holds at most six picks and all of them lie in one aisle.",
+   "why": "The robot shelf has six slots, and crossing aisles made routes hard to predict."
+  },
+  {
+   "kind": "decision",
+   "text": "Picks within a batch are sorted by their cell position along the aisle before the route is planned.",
+   "why": "Arrival order made robots drive back and forth, and sorting shortened batch routes by 22 percent."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Batches with seven picks appeared on 22 September because the size check used `>` where `>=` was needed before appending.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A waiting job moves up one priority step after 20 minutes in the queue.",
+   "why": "Low-priority jobs in far aisles had waited for a whole shift."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "All old jobs jumped to priority 1 on 24 September because the ageing step ran on every dispatcher cycle and did not remember when it last raised a job.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Priorities run from 1, the most urgent, to 9, and the importer rejects any other value.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "main.py reads its settings from `pickbot.toml` with `tomllib` into one frozen dataclass at start.",
+   "why": "Modules had been reading settings at different moments and disagreed after an edit."
+  },
+  {
+   "kind": "constraint",
+   "text": "main.py stops at start with an error when `pickbot.toml` contains a key it does not know.",
+   "why": "A misspelled `max_robot` had been ignored for a week."
+  },
+  {
+   "kind": "decision",
+   "text": "main.py handles SIGTERM by finishing the current cycle, saving the state and then exiting.",
+   "why": "A restart by systemd had lost the last assignments."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two dispatchers ran at once on 29 September after a manual start beside the systemd service, and both sent commands to the robots.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "main.py takes an exclusive `fcntl.flock` on `pickbot.lock` and exits if another process holds it.",
+   "why": "A lock file checked only for existence stays behind after a crash."
+  },
+  {
+   "kind": "fact",
+   "text": "A restart of the dispatcher takes about 6 seconds with 3,000 jobs in the saved state.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Memory use rose to 2.1 GB over ten days in October because the dispatcher kept every finished job in a list for the dashboard.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The list of recently finished jobs is a `deque` with `maxlen=500`.",
+   "why": "The dashboard shows only the latest ones and older picks are in the history."
+  },
+  {
+   "kind": "procedure",
+   "text": "To look for a performance problem, run `py-spy record` against the live dispatcher for 60 seconds instead of adding timing prints.",
+   "why": "It needs no restart."
+  },
+  {
+   "kind": "constraint",
+   "text": "A dispatcher cycle longer than 200 ms writes a warning with the time spent in queue, router and store.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The dashboard data is served by `http.server.ThreadingHTTPServer` from a snapshot that the dispatcher replaces once per cycle.",
+   "why": "Request threads then never read the live queue."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The dashboard answered with `dictionary changed size during iteration` on 8 October because a request thread walked the robot dict while the dispatcher added R15.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The HTTP server listens only on the warehouse network address, on port 8080.",
+   "why": "It has no login and must not be reachable from the office guest network."
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a merge, run `pytest -q` and `ruff check`; both must pass without skipped router tests.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The test suite had 412 tests on 15 October 2026 and ran in 23 seconds.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Router tests draw their maps as small text blocks inside the test file.",
+   "why": "A change to the real hall map must not break tests."
+  },
+  {
+   "kind": "decision",
+   "text": "A property test with 1,000 random maps and fixed seed 2026 checks that every planned route is connected and crosses no wall.",
+   "why": "Hand-written maps had missed corner cases at the grid edges."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The random map test found on 20 October that a route could wrap from the right edge to the left, because the flat grid index was not checked at the end of a row.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A queue test failed only on Mondays because it built its expected jobs from today's date and the weekly fixture started on Sunday.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Every fixed bug gets a test named `test_bug_<date>_<short name>` that failed before the fix.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Type hints are checked with `mypy --strict` for models.py, queue.py and router.py only, since 26 October.",
+   "why": "These three caused most of the type errors and the rest would have taken a week to annotate."
+  },
+  {
+   "kind": "decision",
+   "text": "Modules below the dispatcher do not import each other except for models.py and layout.py.",
+   "why": "A circular import between queue.py and events.py broke the start on 28 October."
+  },
+  {
+   "kind": "constraint",
+   "text": "queue.py and router.py do no file or network access.",
+   "why": "Both can then be tested and replayed without a warehouse."
+  },
+  {
+   "kind": "decision",
+   "text": "The robot link sits behind a small `RobotLink` protocol with an MQTT version and a simulated one.",
+   "why": "Developers can run the whole system on a laptop."
+  },
+  {
+   "kind": "fact",
+   "text": "`python main.py simulate --robots 14` drives simulated robots on the real hall map at ten times real speed.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The simulator hid a route bug until 3 November because its robots could turn on the spot in one-way aisles, which real ones may not.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The router adds a cost of three cells for each turn when it chooses among routes of equal length in cells.",
+   "why": "Kestrel robots lose about a second on every turn."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Robots queued up at bay 2 on 6 November because the dispatcher assigned the bay when the job started and not when the picking was finished.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The delivery bay is chosen after the last pick of a batch, by the fewest robots already heading there.",
+   "why": "It spread the arrivals evenly over the four bays."
+  },
+  {
+   "kind": "constraint",
+   "text": "No more than two robots may be routed into the same aisle at once; further jobs for it stay waiting.",
+   "why": "A third robot blocked the aisle entrance in the November trial."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Aisle 6 stayed closed to new robots for two hours on 12 November because the occupancy counter was not lowered when a job was cancelled.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Aisle occupancy is counted from the robots' positions and routes on each cycle instead of being kept as a running counter.",
+   "why": "A derived value cannot drift after a cancel or a crash."
+  },
+  {
+   "kind": "procedure",
+   "text": "When a robot reports a cell that the map marks as a wall, check the map version on the robot before looking at the router.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Robots reported positions one cell off on 19 November because the controller counts cells from 1 and layout.py from 0.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Peak load on 27 November 2026 was 11,200 picks in a day with 18 robots, and the longest dispatcher cycle was 140 ms.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The dispatcher raised `KeyError` for R17 on 2 November when the rented robots arrived, because battery.py had a fixed table of robot ids up to R16.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The list of robots comes from the `[robots]` table of `pickbot.toml`, and no module hard-codes robot ids.",
+   "why": "Rented robots can be added and removed without a code change."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 4 December the history import counted some picks twice after a restart because the replayed events were inserted again.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The pick history has a unique index on the event sequence number and inserts use `INSERT OR IGNORE`.",
+   "why": "Replaying a log must not create duplicate rows."
+  },
+  {
+   "kind": "fact",
+   "text": "The production dispatcher runs on a server called `osprey`, a rack machine with 32 GB of memory in the office behind loading bay 2.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A cold spare for `osprey`, named `skua`, has stood on the shelf under the rack since 14 July 2026.",
+   "why": "A dead mainboard should not stop picking for days."
+  },
+  {
+   "kind": "procedure",
+   "text": "To move production to `skua`, restore the newest backup onto it, give it the address 10.20.0.5 and start the service `pickbot-dispatch`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 21 July 2026 the team decided to run the dispatcher as a systemd service and not in a container.",
+   "why": "Only Joren Haak knows containers well, and one service on one machine does not need them."
+  },
+  {
+   "kind": "fact",
+   "text": "`osprey` runs Debian 12, and its operating system updates are installed by hand on the first Wednesday of each month.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a release, the person deploying writes the current git tag on the whiteboard next to the rack.",
+   "why": "Whoever has to roll back then knows which version ran before."
+  },
+  {
+   "kind": "procedure",
+   "text": "A rollback is done by checking out the previous tag in `/opt/pickbot` on `osprey` and restarting `pickbot-dispatch`.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "No releases go out between 30 November and 31 December 2026 except fixes for faults that stop picking.",
+   "why": "The Christmas season leaves no slack for a bad version."
+  },
+  {
+   "kind": "fact",
+   "text": "Release 2.4 went live on 8 September 2026 and brought the new dashboard table with one row for each robot.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The release of 6 October 2026 failed to start because `osprey` had Python 3.11 and a new script used syntax from 3.12.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 13 October 2026, `tern` has had the same Python version as `osprey`.",
+   "why": "The failed start on 6 October had passed all trials."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 19 August 2026 the dashboard was unreachable for 50 minutes because the office router gave `osprey` a new address after a restart.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`osprey` has had the fixed address 10.20.0.5 since 20 August 2026.",
+   "why": "The robots and the dashboard screen are set up with a plain address."
+  },
+  {
+   "kind": "fact",
+   "text": "The dashboard is shown on a 55-inch screen above packing table 3 and on the shift lead's tablet.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The hall screen stayed black on the morning of 2 September 2026 because the cleaners had pulled its plug to use the socket.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If the dashboard stands still, the shift lead first reloads the page, then looks at the green lamp on `osprey`, and only then rings the on-call phone.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The team set up a weekly on-call rota on 30 June 2026, with the handover every Monday at 09:00.",
+   "why": "Calls had been landing on Mirela Dukic alone."
+  },
+  {
+   "kind": "fact",
+   "text": "The on-call phone is a grey handset with the extension 217.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "On call in the week of 21 December 2026 is Joren Haak, and Sunniva Brekke takes over on 28 December.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Whoever is on call must be able to reach the hall within 45 minutes.",
+   "why": "Some faults can only be cleared at the robot."
+  },
+  {
+   "kind": "fact",
+   "text": "Each week on call is paid with a flat 1,500 kroner, agreed with the works council on 25 August 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Mirela Dukic is the operations manager and owns the budget for the robot system.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Joren Haak looks after the servers and the network, and works from home on Fridays.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Sunniva Brekke is the contact for the shift leads and collects their complaints in a list every Friday.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Tariq Mansour from the workshop does the mechanical repairs on the robots and works the early shift.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Pernille Aas joined the team as a developer on 3 August 2026 and took over the report and export code.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Oskar Lind, the student helper, leaves at the end of January 2027; his last task is to label all charger cables.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The team meets on Mondays at 09:15 in the small room over bay 1 and starts with the faults of the past week.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "From 7 September 2026 the Monday meeting is limited to 30 minutes.",
+   "why": "It had grown to over an hour and cut into the early shift."
+  },
+  {
+   "kind": "procedure",
+   "text": "On the first Thursday of each month Mirela Dukic goes through fault counts and costs with the warehouse director, Henrik Solberg.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "At the review on 5 November 2026 Henrik Solberg asked for the number of picks per robot hour as a standing figure.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The safety walk of 16 September 2026 found two charger cables lying across the walkway; cable ducts were fitted on 18 September.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Every new shift lead gets a 40-minute introduction to the dashboard and the stop buttons before the first shift alone.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "On 24 September 2026 Sunniva Brekke trained 11 packers in how to clear a blocked robot.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A retrospective on the Christmas season is set for 12 January 2027 at 13:00, with both shift leads invited.",
+   "why": "Problems are to be written down while they are still fresh."
+  },
+  {
+   "kind": "fact",
+   "text": "The robot fleet of our own consists of 16 Kestrel K2 units; the hired ones carry the ids R31 to R34.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a hired robot is used, its firmware is brought to the same version as ours and it gets a yellow number sticker.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The four hired robots arrived on 28 October 2026 and are to be collected on 7 January 2027.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "R33 would not join the network on 29 October 2026 because it still held the Wi-Fi settings of its previous renter.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Kestrel controller firmware 5.2 was installed on our whole fleet on 15 September 2026.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Controller firmware 5.3 made R04 restart while turning, so we went back to 5.2 on 20 October 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We stay on controller firmware 5.2 until Kestrel has confirmed a fix for the restart in turns.",
+   "why": "A restart in an aisle blocks the way for every other robot."
+  },
+  {
+   "kind": "fact",
+   "text": "The Kestrel support case for the restart in turns is KR-4471, opened on 21 October 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A support case with Kestrel is opened through their web portal, with the robot's serial number and the controller log attached.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The service contract with Kestrel costs 96,000 kroner a year and covers two visits by a technician.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Kestrel's technician did the autumn service on 22 and 23 September 2026 and changed the drive belts on R02 and R11.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The spring service visit is booked for 13 and 14 April 2027.",
+   "why": "Those weeks are quiet after the winter sales."
+  },
+  {
+   "kind": "constraint",
+   "text": "Only Kestrel's technician may open the controller housing; doing it ourselves voids the warranty.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The warranty on robots R13 to R16 runs until 30 June 2027.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The spare parts shelf in the workshop holds two drive motors, six wheels and four front cameras as of 1 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Tariq Mansour counts the spare parts on the last Friday of each month and orders when fewer than four wheels are left.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A replacement front camera from Kestrel costs 2,300 kroner and took 12 days to arrive in August 2026.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "R09 reported false obstacles for a week in July 2026 because a strip of packing tape was stuck across its distance sensor.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The early shift wipes every robot's camera and distance sensor with a dry microfibre cloth before the first job.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "R14 stopped several times on 11 November 2026 because a loose bumper screw kept pressing the collision switch.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "R05 was out of service from 2 to 9 October 2026 with a broken drive motor.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Robots slipped at the entrance to aisle 2 on 4 November 2026 because rainwater was carried in from bay 1.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A drainage mat was laid between bay 1 and aisle 2 on 6 November 2026.",
+   "why": "Wet floor had made robots slip there."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "R12 got stuck on 17 July 2026 at the floor joint in aisle 6, where the concrete had broken out.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The floor joint in aisle 6 was refilled with epoxy by the firm Gulvpartner on 25 July 2026.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Pallets may not be parked in the crossing aisle at the north end, not even during goods intake.",
+   "why": "It is the only way round a blocked aisle at that end."
+  },
+  {
+   "kind": "fact",
+   "text": "There are 24 charging places along the south wall, numbered C1 to C24.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Charging place C7 gave no current on 12 October 2026 because its fuse had blown.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Charger contacts are cleaned with contact spray every other Friday, and the date is noted on the sheet by C1.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The electrician from Voltmann AS checked all charging places on 3 November 2026 and replaced the plug at C19.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A battery in R08 swelled and was taken out on 27 August 2026; Kestrel traced it to a faulty cell from the factory.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A swollen or hot battery is put into the yellow steel box outside door 4 and reported to Tariq Mansour.",
+   "why": "A damaged cell can catch fire."
+  },
+  {
+   "kind": "fact",
+   "text": "The warehouse has nine Wi-Fi access points, the newest of them mounted over aisle 13 on 1 September 2026.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Robots lost contact in aisle 11 during August 2026 because new steel racking shadowed the nearest access point.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "All robots dropped off the network for six minutes on 10 November 2026 because an access point update was set to run at midday.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Automatic updates on the access points were switched off on 11 November 2026; Joren Haak now runs them on Sunday mornings.",
+   "why": "An update during picking cuts off the robots."
+  },
+  {
+   "kind": "fact",
+   "text": "The robots are on their own network, VLAN 40, which has no way out to the internet.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Visitors and staff phones are only let onto the guest network, never onto VLAN 40.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Remote access to `osprey` goes through the company VPN with a second factor; there is no open port from outside.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The UPS under the rack carries `osprey` and the network switch for about 18 minutes, as measured on 9 September 2026.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The UPS did not take over during the power dip of 22 August 2026 because its own battery was five years old; it was changed on 28 August.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "On the first Monday of a quarter Joren Haak restores a backup from `puffin` onto `tern` and checks that the dispatcher starts.",
+   "why": "A backup that was never restored cannot be relied on."
+  },
+  {
+   "kind": "fact",
+   "text": "The restore trial of 5 October 2026 took 25 minutes from start to a running dispatcher.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "`puffin` has 2 TB of space, of which 610 GB were in use on 1 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 9 June 2026 camera pictures older than 48 hours are cleared from `/var/spool/cam` by a nightly timer.",
+   "why": "A full disk had hung the dispatcher."
+  },
+  {
+   "kind": "procedure",
+   "text": "A monitoring script mails Joren Haak when any disk on `osprey` is more than 80 percent full.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "No disk warnings arrived between 2 and 16 July 2026 because the mail relay rejected the script's old password.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our code lies in a self-hosted Gitea on the server `heron`, which the finance system team also uses.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Tickets are kept in Gitea issues since 1 July 2026, and the old shared spreadsheet is read-only.",
+   "why": "Two people had overwritten each other's entries."
+  },
+  {
+   "kind": "procedure",
+   "text": "A support case from the floor gets a ticket with the robot id, the aisle, the time and what the person saw.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Shift leads filed 37 support cases in November 2026, 14 of them about robots waiting at a blocked crossing.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Support case 188, about R03 circling at the end of aisle 8, was closed on 24 November 2026 after a torn floor marker was replaced.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Torn floor markers are replaced from the roll in the workshop cupboard and then scanned once with a robot before the aisle is used again.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Jobs arrived an hour late on 26 October 2026, the day after the clocks changed, because the clock of the Lagerix server had not been moved.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Lagerix support is bought from the firm Nordlager IT, where Kaja Rustad is our contact.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Nordlager IT bills Lagerix support at 1,450 kroner an hour, in steps of half an hour.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 29 September 2026 we agreed with Nordlager IT to postpone the upgrade to Lagerix 7 until February 2027.",
+   "why": "Nobody wants a new stock system in the Christmas season."
+  },
+  {
+   "kind": "procedure",
+   "text": "When the hourly stock figures fail to arrive twice in a row, the on-call person rings Nordlager IT.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Holm & Vestby is our largest customer and made up about 38 percent of all picked lines in October 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our contact at Holm & Vestby is their logistics planner Eirik Dahl.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If the Holm & Vestby file is not in by 05:00, the early shift lead phones their night desk.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The Holm & Vestby file of 13 August 2026 was rejected because a product name held an unescaped line break.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Holm & Vestby visited the hall on 19 October 2026 and asked to see how cold-room orders are picked.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The customer Brattli Sport started on 1 September 2026 and sends about 200 order lines a day.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Orders from Brattli Sport must be ready at bay 3 by 14:00 to make their carrier's truck.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The pharmacy chain Grønn Apotek stores goods in our cold room and audits it twice a year, the last time on 8 October 2026.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Grønn Apotek requires that the temperature record of the cold room is kept unbroken and sent to them on the first of each month.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Brattli Sport complained on 18 November 2026 about 23 late lines; a parked pallet had closed aisle 4 for most of the morning.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The carrier Fjordfrakt collects at bays 1 and 2 at 11:00 and 16:30 on working days.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "From 1 to 22 December 2026 Fjordfrakt added a third pickup at 19:00.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A late shift on Saturdays was run from 28 November to 19 December 2026.",
+   "why": "The weekday shifts could not clear the Christmas orders."
+  },
+  {
+   "kind": "fact",
+   "text": "The busiest day of 2026 so far was 30 November, with 9,412 picked lines.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The electricity for charging the robots came to about 4,100 kroner in November 2026, read from the separate meter at the south wall.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The budget for robot spare parts in 2027 is 140,000 kroner, approved on 3 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Mirela Dukic turned down a second dashboard screen for bay 3 on 14 October 2026.",
+   "why": "The shift lead's tablet covers the need at no extra cost."
+  },
+  {
+   "kind": "decision",
+   "text": "We buy two more Kestrel K2 robots in March 2027, at about 185,000 kroner each.",
+   "why": "Order volume outside the season has grown since Brattli Sport started."
+  },
+  {
+   "kind": "fact",
+   "text": "A mezzanine floor for small goods is planned for summer 2027; robots will not drive on it in the first year.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A trial with voice headsets for packers is planned for February 2027 at tables 1 and 2.",
+   "why": "Packers lose time looking up at the screen."
+  },
+  {
+   "kind": "fact",
+   "text": "Aisles 15 and 16 are to be fitted with racking in the week of 18 January 2027, and the map must be redrawn before robots go there.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Contractors working in an aisle must be announced to the team two working days ahead so that the aisle can be closed on the map.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before anyone works on a ladder in an aisle, the shift lead closes that aisle on the dashboard and puts a chain across both ends.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "During a fire drill the shift lead presses the fleet stop at the desk by bay 2 before leaving the hall.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The fire drill of 23 September 2026 showed that the fleet stop halted all robots within three seconds.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Visitors walk in the hall only with a yellow vest and a member of staff beside them.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The workshop has been in the former battery store next to door 4 since 17 August 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team moved into the office over bay 1 on 15 June 2026; the old office is now the packers' break room.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The office over bay 1 reached 31 degrees in July 2026 because the ventilation had not been connected after the move.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The team's test bench is a 4 by 3 metre fenced corner by the workshop with its own floor markers.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A repaired robot drives ten rounds on the test corner before it is taken back into the fleet.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office is closed from 24 December 2026 to 1 January 2027 apart from the on-call person, while the hall works on 28, 29 and 30 December.",
+   "why": ""
+  }
+ ]
+}

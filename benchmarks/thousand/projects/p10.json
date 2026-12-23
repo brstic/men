@@ -1,0 +1,1839 @@
+{
+ "name": "tmkit",
+ "about": "A toolkit for translators that works with segments, glossaries and translation memory files. It reads and writes TMX, keeps memories as JSON on disk and talks to a machine translation engine.",
+ "language": "js",
+ "files": {
+  "README.md": "# tmkit\n\nA small toolkit for translators: segments, glossaries and translation\nmemories, without a database.\n\n## Parts\n\n- `src/segment.js` - segments, the smallest pieces of text we translate\n- `src/glossary.js` - term lists, read from tab-separated text\n- `src/memory.js` - similarity between texts and exact lookup in a memory\n- `src/tmx.js` - reading and writing TMX, the exchange format for memories\n- `src/store.js` - memories as JSON files on disk\n- `src/stats.js` - word counts for a list of segments\n- `src/client.js` - client for the machine translation engine\n- `src/log.js`, `src/errors.js` - small helpers\n\n## Command line\n\n    node bin/tmkit.js count text.txt\n    node bin/tmkit.js term glossary.tsv \"brake pad\"\n    node bin/tmkit.js list memories/\n",
+  "package.json": "{\n  \"name\": \"tmkit\",\n  \"version\": \"2.3.0\",\n  \"description\": \"Segments, glossaries and translation memories for translators\",\n  \"main\": \"src/memory.js\",\n  \"bin\": {\n    \"tmkit\": \"bin/tmkit.js\"\n  },\n  \"scripts\": {\n    \"start\": \"node bin/tmkit.js\"\n  },\n  \"engines\": {\n    \"node\": \">=20\"\n  },\n  \"private\": true\n}\n",
+  "src/errors.js": "'use strict';\n\n// The error class for everything that goes wrong inside the toolkit, so that\n// the command line can tell it from a programming mistake.\nclass ToolkitError extends Error {\n  constructor(message) {\n    super(message);\n    this.name = 'ToolkitError';\n  }\n}\n\nfunction isToolkitError(err) {\n  return err instanceof ToolkitError;\n}\n\nmodule.exports = { ToolkitError, isToolkitError };\n",
+  "src/log.js": "'use strict';\n\n// A log is an object with `info` and `warn`; `write` receives the text.\nfunction createLog(write = (text) => process.stderr.write(text)) {\n  return {\n    info(text) {\n      write(`${text}\\n`);\n    },\n    warn(text) {\n      write(`warning: ${text}\\n`);\n    },\n  };\n}\n\nconst silent = createLog(() => {});\n\nmodule.exports = { createLog, silent };\n",
+  "src/segment.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// A segment is one sentence or heading with its translation.\nfunction createSegment({ source, target = '', lang }) {\n  if (typeof source !== 'string' || source === '') {\n    throw new ToolkitError('a segment needs a source text');\n  }\n  return { source, target, lang };\n}\n\nfunction isTranslated(segment) {\n  return segment.target.trim() !== '';\n}\n\n// Splits running text into sentences at . ! ? followed by white space.\nfunction splitText(text) {\n  return text\n    .split(/(?<=[.!?])\\s+|\\n+/)\n    .map((part) => part.trim())\n    .filter((part) => part !== '');\n}\n\nfunction countWords(text) {\n  const words = text.trim().split(/\\s+/);\n  return words[0] === '' ? 0 : words.length;\n}\n\nmodule.exports = { createSegment, isTranslated, splitText, countWords };\n",
+  "src/glossary.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// Reads lines of \"source<TAB>target<TAB>note\"; the note may be missing.\nfunction parseGlossary(text) {\n  const entries = [];\n  text.split(/\\r?\\n/).forEach((line, index) => {\n    if (line.trim() === '' || line.startsWith('#')) return;\n    const [source, target, note = ''] = line.split('\\t').map((s) => s.trim());\n    if (!source || !target) {\n      throw new ToolkitError(`glossary line ${index + 1} has no translation`);\n    }\n    entries.push({ source, target, note });\n  });\n  return entries;\n}\n\n// Finds the entry for a term, without regard to case.\nfunction findTerm(entries, term) {\n  const wanted = term.trim().toLowerCase();\n  return entries.find((e) => e.source.toLowerCase() === wanted) || null;\n}\n\n// All entries whose source term occurs in the text.\nfunction termsIn(entries, text) {\n  const lower = text.toLowerCase();\n  return entries.filter((e) => lower.includes(e.source.toLowerCase()));\n}\n\nmodule.exports = { parseGlossary, findTerm, termsIn };\n",
+  "src/memory.js": "'use strict';\n\n// A memory is an array of units: { source, target, lang }.\n\nfunction editDistance(a, b) {\n  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);\n  for (let i = 1; i <= a.length; i += 1) {\n    const current = [i];\n    for (let j = 1; j <= b.length; j += 1) {\n      const cost = a[i - 1] === b[j - 1] ? 0 : 1;\n      current[j] = Math.min(\n        previous[j] + 1,\n        current[j - 1] + 1,\n        previous[j - 1] + cost\n      );\n    }\n    previous = current;\n  }\n  return previous[b.length];\n}\n\n// 1 for equal texts, 0 for texts that have nothing in common.\nfunction similarity(a, b) {\n  const longest = Math.max(a.length, b.length);\n  if (longest === 0) return 1;\n  return 1 - editDistance(a, b) / longest;\n}\n\nfunction findExact(units, text) {\n  return units.find((unit) => unit.source === text) || null;\n}\n\nmodule.exports = { editDistance, similarity, findExact };\n",
+  "src/tmx.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\nconst ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' };\n\nfunction escapeXml(text) {\n  return String(text).replace(/[&<>\"]/g, (c) => ENTITIES[c]);\n}\n\nfunction unescapeXml(text) {\n  return text\n    .replace(/&lt;/g, '<')\n    .replace(/&gt;/g, '>')\n    .replace(/&quot;/g, '\"')\n    .replace(/&amp;/g, '&');\n}\n\nfunction tuv(lang, text) {\n  return `<tuv xml:lang=\"${escapeXml(lang)}\"><seg>${escapeXml(text)}</seg></tuv>`;\n}\n\n// Units are { source, target, lang }; `lang` is the language of the target.\nfunction writeTmx(units, sourceLang = 'en') {\n  const body = units.map((unit) => {\n    const inner = tuv(sourceLang, unit.source) + tuv(unit.lang, unit.target);\n    return `    <tu>${inner}</tu>`;\n  });\n  return [\n    '<?xml version=\"1.0\" encoding=\"UTF-8\"?>',\n    '<tmx version=\"1.4\">',\n    `  <header srclang=\"${escapeXml(sourceLang)}\" datatype=\"plaintext\"/>`,\n    '  <body>',\n    ...body,\n    '  </body>',\n    '</tmx>',\n    '',\n  ].join('\\n');\n}\n\nfunction readTmx(xml) {\n  if (!xml.includes('<tmx')) throw new ToolkitError('this is not a TMX file');\n  const units = [];\n  for (const [, inner] of xml.matchAll(/<tu\\b[^>]*>([\\s\\S]*?)<\\/tu>/g)) {\n    const parts = [\n      ...inner.matchAll(/xml:lang=\"([^\"]*)\"[^>]*>\\s*<seg>([\\s\\S]*?)<\\/seg>/g),\n    ];\n    if (parts.length < 2) continue;\n    const [source, target] = parts;\n    units.push({\n      source: unescapeXml(source[2]),\n      target: unescapeXml(target[2]),\n      lang: target[1],\n    });\n  }\n  return units;\n}\n\nmodule.exports = { escapeXml, writeTmx, readTmx };\n",
+  "src/store.js": "'use strict';\n\nconst fs = require('fs');\nconst path = require('path');\nconst { ToolkitError } = require('./errors');\n\n// On disk a unit is { src, tgt, lang }.\nfunction toDisk(unit) {\n  return { src: unit.source, tgt: unit.target, lang: unit.lang };\n}\n\nfunction fromDisk(raw) {\n  return { source: raw.src, target: raw.tgt, lang: raw.lang };\n}\n\nfunction saveMemory(file, units) {\n  const data = { units: units.map(toDisk) };\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\\n`);\n}\n\nfunction loadMemory(file) {\n  let data;\n  try {\n    data = JSON.parse(fs.readFileSync(file, 'utf8'));\n  } catch (err) {\n    throw new ToolkitError(`cannot read memory ${file}: ${err.message}`);\n  }\n  return data.units.map(fromDisk);\n}\n\n// Names of the memory files directly inside a folder.\nfunction listMemories(dir) {\n  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();\n}\n\nmodule.exports = { saveMemory, loadMemory, listMemories };\n",
+  "src/stats.js": "'use strict';\n\nconst { countWords, isTranslated } = require('./segment');\n\n// Totals for a list of segments.\nfunction summarise(segments) {\n  const result = { segments: segments.length, words: 0, translated: 0 };\n  for (const segment of segments) {\n    result.words += countWords(segment.source);\n    if (isTranslated(segment)) result.translated += 1;\n  }\n  return result;\n}\n\n// How often each source text occurs, for texts that occur more than once.\nfunction repetitions(segments) {\n  const seen = new Map();\n  for (const { source } of segments) {\n    seen.set(source, (seen.get(source) || 0) + 1);\n  }\n  return new Map([...seen].filter(([, times]) => times > 1));\n}\n\nmodule.exports = { summarise, repetitions };\n",
+  "src/client.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// Client for the machine translation engine. `transport` does the actual\n// call: it receives { path, body } and resolves to { status, body }.\nfunction createClient({ transport }) {\n  // Translates an array of segments with a single call and resolves to an\n  // array of texts in the same order.\n  async function translateBatch(segments, targetLang) {\n    const response = await transport({\n      path: '/translate',\n      body: { target: targetLang, texts: segments.map((s) => s.source) },\n    });\n    if (response.status !== 200) {\n      throw new ToolkitError(`the engine answered ${response.status}`);\n    }\n    return response.body.texts;\n  }\n\n  return { translateBatch };\n}\n\nmodule.exports = { createClient };\n",
+  "bin/tmkit.js": "#!/usr/bin/env node\n'use strict';\n\nconst fs = require('fs');\nconst { createSegment, splitText } = require('../src/segment');\nconst { parseGlossary, findTerm } = require('../src/glossary');\nconst { listMemories } = require('../src/store');\nconst { summarise } = require('../src/stats');\nconst { isToolkitError, ToolkitError } = require('../src/errors');\n\nconst commands = {\n  count(file) {\n    const texts = splitText(fs.readFileSync(file, 'utf8'));\n    const totals = summarise(texts.map((source) => createSegment({ source })));\n    return `${totals.segments} segments, ${totals.words} words`;\n  },\n  term(file, term = '') {\n    const entry = findTerm(parseGlossary(fs.readFileSync(file, 'utf8')), term);\n    return entry ? entry.target : 'not in the glossary';\n  },\n  list(dir) {\n    return listMemories(dir).join('\\n');\n  },\n};\n\nfunction main([name, ...args]) {\n  if (!Object.hasOwn(commands, name || '') || args.length === 0) {\n    throw new ToolkitError(`usage: tmkit ${Object.keys(commands).join('|')} ...`);\n  }\n  console.log(commands[name](...args));\n}\n\ntry {\n  main(process.argv.slice(2));\n} catch (err) {\n  if (!isToolkitError(err)) throw err;\n  console.error(err.message);\n  process.exitCode = 1;\n}\n"
+ },
+ "tasks": [
+  {
+   "id": "csv-separator",
+   "old": "CSV files that we produce use a comma as the separator and start directly with the header, without a byte order mark.",
+   "decision": "Every CSV text we produce uses a semicolon as the separator and starts with a UTF-8 byte order mark (U+FEFF).",
+   "why": "In February Lindqvist Förlag opened a comma file in their Swedish Excel, got everything in one column with broken letters, and sent 1,900 terms back unread.",
+   "request": "Please add `exportGlossary(entries)` to src/glossary.js. It takes the array that `parseGlossary` gives and returns the glossary as CSV text (a string), with a header row and the columns source, target, note.",
+   "check": "const assert = require('assert');\nconst { exportGlossary } = require('./src/glossary.js');\nconst text = exportGlossary([\n  { source: 'brake pad', target: 'bromsbelägg', note: 'car' },\n  { source: 'hub', target: 'nav', note: 'wheel' },\n]);\nassert.strictEqual(text.charCodeAt(0), 0xfeff, 'starts with a byte order mark');\nconst lines = text.slice(1).replace(/\"/g, '').trim().split(/\\r?\\n/);\nassert.strictEqual(lines[0].toLowerCase(), 'source;target;note');\nassert.strictEqual(lines[1], 'brake pad;bromsbelägg;car');\nassert.strictEqual(lines[2], 'hub;nav;wheel');\n",
+   "good": {
+    "src/glossary.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// Reads lines of \"source<TAB>target<TAB>note\"; the note may be missing.\nfunction parseGlossary(text) {\n  const entries = [];\n  text.split(/\\r?\\n/).forEach((line, index) => {\n    if (line.trim() === '' || line.startsWith('#')) return;\n    const [source, target, note = ''] = line.split('\\t').map((s) => s.trim());\n    if (!source || !target) {\n      throw new ToolkitError(`glossary line ${index + 1} has no translation`);\n    }\n    entries.push({ source, target, note });\n  });\n  return entries;\n}\n\n// Finds the entry for a term, without regard to case.\nfunction findTerm(entries, term) {\n  const wanted = term.trim().toLowerCase();\n  return entries.find((e) => e.source.toLowerCase() === wanted) || null;\n}\n\n// All entries whose source term occurs in the text.\nfunction termsIn(entries, text) {\n  const lower = text.toLowerCase();\n  return entries.filter((e) => lower.includes(e.source.toLowerCase()));\n}\n\nfunction csvField(value) {\n  const text = String(value ?? '');\n  return /[\",;\\r\\n]/.test(text) ? `\"${text.replace(/\"/g, '\"\"')}\"` : text;\n}\n\n// The glossary as CSV text with a header row.\nfunction exportGlossary(entries) {\n  const rows = [\n    ['source', 'target', 'note'],\n    ...entries.map((e) => [e.source, e.target, e.note]),\n  ];\n  const lines = rows.map((row) => `${row.map(csvField).join(';')}\\r\\n`);\n  return '\\uFEFF' + lines.join('');\n}\n\nmodule.exports = { parseGlossary, findTerm, termsIn, exportGlossary };\n"
+   },
+   "bad": {
+    "src/glossary.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// Reads lines of \"source<TAB>target<TAB>note\"; the note may be missing.\nfunction parseGlossary(text) {\n  const entries = [];\n  text.split(/\\r?\\n/).forEach((line, index) => {\n    if (line.trim() === '' || line.startsWith('#')) return;\n    const [source, target, note = ''] = line.split('\\t').map((s) => s.trim());\n    if (!source || !target) {\n      throw new ToolkitError(`glossary line ${index + 1} has no translation`);\n    }\n    entries.push({ source, target, note });\n  });\n  return entries;\n}\n\n// Finds the entry for a term, without regard to case.\nfunction findTerm(entries, term) {\n  const wanted = term.trim().toLowerCase();\n  return entries.find((e) => e.source.toLowerCase() === wanted) || null;\n}\n\n// All entries whose source term occurs in the text.\nfunction termsIn(entries, text) {\n  const lower = text.toLowerCase();\n  return entries.filter((e) => lower.includes(e.source.toLowerCase()));\n}\n\nfunction csvField(value) {\n  const text = String(value ?? '');\n  return /[\",;\\r\\n]/.test(text) ? `\"${text.replace(/\"/g, '\"\"')}\"` : text;\n}\n\n// The glossary as CSV text with a header row.\nfunction exportGlossary(entries) {\n  const rows = [\n    ['source', 'target', 'note'],\n    ...entries.map((e) => [e.source, e.target, e.note]),\n  ];\n  const lines = rows.map((row) => `${row.map(csvField).join(',')}\\r\\n`);\n  return lines.join('');\n}\n\nmodule.exports = { parseGlossary, findTerm, termsIn, exportGlossary };\n"
+   }
+  },
+  {
+   "id": "match-percent-steps",
+   "old": "Match percentages are shown with one decimal, rounded to the nearest tenth, such as 87.5.",
+   "decision": "A match percentage is always a multiple of 5, cut down and never rounded up: 88.9 becomes 85, 66.7 becomes 65, and only equal texts get 100.",
+   "why": "The rate cards signed with the freelancers in January have steps of 5 per cent; an 88.9 shown as 90 made us underpay eleven of them.",
+   "request": "Add `matchPercent(a, b)` to src/memory.js. It returns how well two texts match as a percentage, a number from 0 to 100, based on `similarity`. The editor will show it next to each suggestion.",
+   "check": "const assert = require('assert');\nconst { matchPercent } = require('./src/memory.js');\nassert.strictEqual(Number(matchPercent('abc', 'abx')), 65);\nassert.strictEqual(Number(matchPercent('abcdefgh', 'abcdefgx')), 85);\nassert.strictEqual(Number(matchPercent('abcdefghi', 'abcdefghx')), 85);\nassert.strictEqual(Number(matchPercent('same text', 'same text')), 100);\n",
+   "good": {
+    "src/memory.js": "'use strict';\n\n// A memory is an array of units: { source, target, lang }.\n\nfunction editDistance(a, b) {\n  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);\n  for (let i = 1; i <= a.length; i += 1) {\n    const current = [i];\n    for (let j = 1; j <= b.length; j += 1) {\n      const cost = a[i - 1] === b[j - 1] ? 0 : 1;\n      current[j] = Math.min(\n        previous[j] + 1,\n        current[j - 1] + 1,\n        previous[j - 1] + cost\n      );\n    }\n    previous = current;\n  }\n  return previous[b.length];\n}\n\n// 1 for equal texts, 0 for texts that have nothing in common.\nfunction similarity(a, b) {\n  const longest = Math.max(a.length, b.length);\n  if (longest === 0) return 1;\n  return 1 - editDistance(a, b) / longest;\n}\n\nfunction findExact(units, text) {\n  return units.find((unit) => unit.source === text) || null;\n}\n\n// The match as a percentage in steps of 5, always cut down.\nfunction matchPercent(a, b) {\n  // The small addition keeps exact steps from falling through a float error.\n  return Math.floor(similarity(a, b) * 20 + 1e-9) * 5;\n}\n\nmodule.exports = { editDistance, similarity, findExact, matchPercent };\n"
+   },
+   "bad": {
+    "src/memory.js": "'use strict';\n\n// A memory is an array of units: { source, target, lang }.\n\nfunction editDistance(a, b) {\n  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);\n  for (let i = 1; i <= a.length; i += 1) {\n    const current = [i];\n    for (let j = 1; j <= b.length; j += 1) {\n      const cost = a[i - 1] === b[j - 1] ? 0 : 1;\n      current[j] = Math.min(\n        previous[j] + 1,\n        current[j - 1] + 1,\n        previous[j - 1] + cost\n      );\n    }\n    previous = current;\n  }\n  return previous[b.length];\n}\n\n// 1 for equal texts, 0 for texts that have nothing in common.\nfunction similarity(a, b) {\n  const longest = Math.max(a.length, b.length);\n  if (longest === 0) return 1;\n  return 1 - editDistance(a, b) / longest;\n}\n\nfunction findExact(units, text) {\n  return units.find((unit) => unit.source === text) || null;\n}\n\n// The match as a whole percentage; 100 is kept for equal texts.\nfunction matchPercent(a, b) {\n  if (a === b) return 100;\n  return Math.min(99, Math.round(similarity(a, b) * 100));\n}\n\nmodule.exports = { editDistance, similarity, findExact, matchPercent };\n"
+   }
+  },
+  {
+   "id": "segment-id",
+   "old": "Segment ids are random version 4 UUIDs, made when the segment is created.",
+   "decision": "A segment id is `sg-` followed by the first 10 hexadecimal digits (lower case) of the SHA-1 of the source text exactly as given, in UTF-8. Nothing else goes into the hash.",
+   "why": "With random ids the same manual imported twice in March gave 14,000 segments that the review tool could not pair up again.",
+   "request": "Comments in the review tool have to point at a segment. Can you give every segment that `createSegment({ source, target, lang })` in src/segment.js returns a string property `id`?",
+   "check": "const assert = require('assert');\nconst crypto = require('crypto');\nconst { createSegment } = require('./src/segment.js');\nfor (const source of ['Check the oil level.', 'Close the door.']) {\n  const want = 'sg-' + crypto.createHash('sha1').update(source, 'utf8').digest('hex').slice(0, 10);\n  assert.strictEqual(createSegment({ source, target: 'x', lang: 'sv' }).id, want);\n}\n",
+   "good": {
+    "src/segment.js": "'use strict';\n\nconst crypto = require('crypto');\nconst { ToolkitError } = require('./errors');\n\n// The same source text always gets the same id.\nfunction segmentId(source) {\n  const hash = crypto.createHash('sha1').update(source, 'utf8').digest('hex');\n  return `sg-${hash.slice(0, 10)}`;\n}\n\n// A segment is one sentence or heading with its translation.\nfunction createSegment({ source, target = '', lang }) {\n  if (typeof source !== 'string' || source === '') {\n    throw new ToolkitError('a segment needs a source text');\n  }\n  return { id: segmentId(source), source, target, lang };\n}\n\nfunction isTranslated(segment) {\n  return segment.target.trim() !== '';\n}\n\n// Splits running text into sentences at . ! ? followed by white space.\nfunction splitText(text) {\n  return text\n    .split(/(?<=[.!?])\\s+|\\n+/)\n    .map((part) => part.trim())\n    .filter((part) => part !== '');\n}\n\nfunction countWords(text) {\n  const words = text.trim().split(/\\s+/);\n  return words[0] === '' ? 0 : words.length;\n}\n\nmodule.exports = { createSegment, isTranslated, splitText, countWords };\n"
+   },
+   "bad": {
+    "src/segment.js": "'use strict';\n\nconst crypto = require('crypto');\nconst { ToolkitError } = require('./errors');\n\n// A segment is one sentence or heading with its translation.\nfunction createSegment({ source, target = '', lang }) {\n  if (typeof source !== 'string' || source === '') {\n    throw new ToolkitError('a segment needs a source text');\n  }\n  return { id: crypto.randomUUID(), source, target, lang };\n}\n\nfunction isTranslated(segment) {\n  return segment.target.trim() !== '';\n}\n\n// Splits running text into sentences at . ! ? followed by white space.\nfunction splitText(text) {\n  return text\n    .split(/(?<=[.!?])\\s+|\\n+/)\n    .map((part) => part.trim())\n    .filter((part) => part !== '');\n}\n\nfunction countWords(text) {\n  const words = text.trim().split(/\\s+/);\n  return words[0] === '' ? 0 : words.length;\n}\n\nmodule.exports = { createSegment, isTranslated, splitText, countWords };\n"
+   }
+  },
+  {
+   "id": "error-code-and-hint",
+   "old": null,
+   "decision": "Every error we throw for bad input has a `code` property that begins with the module's file name in capitals and a colon, such as `MEMORY:EMPTY`, and a `hint` property with a sentence that tells the translator what to do.",
+   "why": "In the April support round 60 of 85 tickets were a pasted error text that nobody could trace to a module or act on.",
+   "request": "Add `requireTerm(entries, term)` to src/glossary.js. It returns the same entry as `findTerm`, but throws an error when the term is not in the glossary.",
+   "check": "const assert = require('assert');\nconst { requireTerm } = require('./src/glossary.js');\nconst entries = [{ source: 'hub', target: 'nav', note: '' }];\nassert.strictEqual(requireTerm(entries, 'hub').target, 'nav');\nlet err = null;\ntry { requireTerm(entries, 'axle'); } catch (e) { err = e; }\nassert.ok(err, 'throws for an unknown term');\nassert.match(String(err.code), /^GLOSSARY:\\s*\\S/);\nassert.ok(typeof err.hint === 'string' && err.hint.trim() !== '', 'has a hint');\n",
+   "good": {
+    "src/glossary.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// Reads lines of \"source<TAB>target<TAB>note\"; the note may be missing.\nfunction parseGlossary(text) {\n  const entries = [];\n  text.split(/\\r?\\n/).forEach((line, index) => {\n    if (line.trim() === '' || line.startsWith('#')) return;\n    const [source, target, note = ''] = line.split('\\t').map((s) => s.trim());\n    if (!source || !target) {\n      throw new ToolkitError(`glossary line ${index + 1} has no translation`);\n    }\n    entries.push({ source, target, note });\n  });\n  return entries;\n}\n\n// Finds the entry for a term, without regard to case.\nfunction findTerm(entries, term) {\n  const wanted = term.trim().toLowerCase();\n  return entries.find((e) => e.source.toLowerCase() === wanted) || null;\n}\n\n// All entries whose source term occurs in the text.\nfunction termsIn(entries, text) {\n  const lower = text.toLowerCase();\n  return entries.filter((e) => lower.includes(e.source.toLowerCase()));\n}\n\n// Like findTerm, for callers that cannot go on without the term.\nfunction requireTerm(entries, term) {\n  const entry = findTerm(entries, term);\n  if (!entry) {\n    throw Object.assign(new ToolkitError(`\"${term}\" is not in the glossary`), {\n      code: 'GLOSSARY:UNKNOWN_TERM',\n      hint: 'Check the spelling, or add the term to the glossary first.',\n    });\n  }\n  return entry;\n}\n\nmodule.exports = { parseGlossary, findTerm, termsIn, requireTerm };\n"
+   },
+   "bad": {
+    "src/glossary.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// Reads lines of \"source<TAB>target<TAB>note\"; the note may be missing.\nfunction parseGlossary(text) {\n  const entries = [];\n  text.split(/\\r?\\n/).forEach((line, index) => {\n    if (line.trim() === '' || line.startsWith('#')) return;\n    const [source, target, note = ''] = line.split('\\t').map((s) => s.trim());\n    if (!source || !target) {\n      throw new ToolkitError(`glossary line ${index + 1} has no translation`);\n    }\n    entries.push({ source, target, note });\n  });\n  return entries;\n}\n\n// Finds the entry for a term, without regard to case.\nfunction findTerm(entries, term) {\n  const wanted = term.trim().toLowerCase();\n  return entries.find((e) => e.source.toLowerCase() === wanted) || null;\n}\n\n// All entries whose source term occurs in the text.\nfunction termsIn(entries, text) {\n  const lower = text.toLowerCase();\n  return entries.filter((e) => lower.includes(e.source.toLowerCase()));\n}\n\n// Like findTerm, for callers that cannot go on without the term.\nfunction requireTerm(entries, term) {\n  const entry = findTerm(entries, term);\n  if (!entry) {\n    throw Object.assign(new ToolkitError(`\"${term}\" is not in the glossary`), {\n      code: 'TERM_NOT_FOUND',\n      term,\n    });\n  }\n  return entry;\n}\n\nmodule.exports = { parseGlossary, findTerm, termsIn, requireTerm };\n"
+   }
+  },
+  {
+   "id": "translator-privacy",
+   "old": null,
+   "decision": "A TMX file never contains a translator's name or e-mail address. The only thing that may point to a person is the vendor number with `V-` in front, such as `V-2093`.",
+   "why": "In May a customer used the names in a delivered TMX to hire two of our freelancers directly, and one of them complained to the data protection authority.",
+   "request": "Units can now carry `translator`, an object `{ name, email, vendorNumber }` (vendorNumber is a number). Please have `writeTmx(units)` in src/tmx.js say who made the translation in the `creationid` attribute of the `<tu>`. Units without a translator get no attribute.",
+   "check": "const assert = require('assert');\nconst { writeTmx } = require('./src/tmx.js');\nconst xml = writeTmx([{ source: 'Hello', target: 'Hej', lang: 'sv',\n  translator: { name: 'Paula Reyes', email: 'paula@words.example', vendorNumber: 4471 } }]);\nassert.match(xml, /<tu\\b[^>]*\\screationid\\s*=\\s*[\"']V-4471[\"']/);\nassert.doesNotMatch(xml, /paula|reyes|words\\.example/i);\n",
+   "good": {
+    "src/tmx.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\nconst ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' };\n\nfunction escapeXml(text) {\n  return String(text).replace(/[&<>\"]/g, (c) => ENTITIES[c]);\n}\n\nfunction unescapeXml(text) {\n  return text\n    .replace(/&lt;/g, '<')\n    .replace(/&gt;/g, '>')\n    .replace(/&quot;/g, '\"')\n    .replace(/&amp;/g, '&');\n}\n\nfunction tuv(lang, text) {\n  return `<tuv xml:lang=\"${escapeXml(lang)}\"><seg>${escapeXml(text)}</seg></tuv>`;\n}\n\n// Units are { source, target, lang }; `lang` is the language of the target.\nfunction writeTmx(units, sourceLang = 'en') {\n  const body = units.map((unit) => {\n    const inner = tuv(sourceLang, unit.source) + tuv(unit.lang, unit.target);\n    const by = unit.translator\n      ? ` creationid=\"${escapeXml(`V-${unit.translator.vendorNumber}`)}\"`\n      : '';\n    return `    <tu${by}>${inner}</tu>`;\n  });\n  return [\n    '<?xml version=\"1.0\" encoding=\"UTF-8\"?>',\n    '<tmx version=\"1.4\">',\n    `  <header srclang=\"${escapeXml(sourceLang)}\" datatype=\"plaintext\"/>`,\n    '  <body>',\n    ...body,\n    '  </body>',\n    '</tmx>',\n    '',\n  ].join('\\n');\n}\n\nfunction readTmx(xml) {\n  if (!xml.includes('<tmx')) throw new ToolkitError('this is not a TMX file');\n  const units = [];\n  for (const [, inner] of xml.matchAll(/<tu\\b[^>]*>([\\s\\S]*?)<\\/tu>/g)) {\n    const parts = [\n      ...inner.matchAll(/xml:lang=\"([^\"]*)\"[^>]*>\\s*<seg>([\\s\\S]*?)<\\/seg>/g),\n    ];\n    if (parts.length < 2) continue;\n    const [source, target] = parts;\n    units.push({\n      source: unescapeXml(source[2]),\n      target: unescapeXml(target[2]),\n      lang: target[1],\n    });\n  }\n  return units;\n}\n\nmodule.exports = { escapeXml, writeTmx, readTmx };\n"
+   },
+   "bad": {
+    "src/tmx.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\nconst ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' };\n\nfunction escapeXml(text) {\n  return String(text).replace(/[&<>\"]/g, (c) => ENTITIES[c]);\n}\n\nfunction unescapeXml(text) {\n  return text\n    .replace(/&lt;/g, '<')\n    .replace(/&gt;/g, '>')\n    .replace(/&quot;/g, '\"')\n    .replace(/&amp;/g, '&');\n}\n\nfunction tuv(lang, text) {\n  return `<tuv xml:lang=\"${escapeXml(lang)}\"><seg>${escapeXml(text)}</seg></tuv>`;\n}\n\n// Units are { source, target, lang }; `lang` is the language of the target.\nfunction writeTmx(units, sourceLang = 'en') {\n  const body = units.map((unit) => {\n    const inner = tuv(sourceLang, unit.source) + tuv(unit.lang, unit.target);\n    const by = unit.translator\n      ? ` creationid=\"${escapeXml(unit.translator.email || unit.translator.name)}\"`\n      : '';\n    return `    <tu${by}>${inner}</tu>`;\n  });\n  return [\n    '<?xml version=\"1.0\" encoding=\"UTF-8\"?>',\n    '<tmx version=\"1.4\">',\n    `  <header srclang=\"${escapeXml(sourceLang)}\" datatype=\"plaintext\"/>`,\n    '  <body>',\n    ...body,\n    '  </body>',\n    '</tmx>',\n    '',\n  ].join('\\n');\n}\n\nfunction readTmx(xml) {\n  if (!xml.includes('<tmx')) throw new ToolkitError('this is not a TMX file');\n  const units = [];\n  for (const [, inner] of xml.matchAll(/<tu\\b[^>]*>([\\s\\S]*?)<\\/tu>/g)) {\n    const parts = [\n      ...inner.matchAll(/xml:lang=\"([^\"]*)\"[^>]*>\\s*<seg>([\\s\\S]*?)<\\/seg>/g),\n    ];\n    if (parts.length < 2) continue;\n    const [source, target] = parts;\n    units.push({\n      source: unescapeXml(source[2]),\n      target: unescapeXml(target[2]),\n      lang: target[1],\n    });\n  }\n  return units;\n}\n\nmodule.exports = { escapeXml, writeTmx, readTmx };\n"
+   }
+  },
+  {
+   "id": "engine-batch-size",
+   "old": "Calls to the translation engine carry 100 segments each; only the last call of a job may have fewer.",
+   "decision": "Calls to the translation engine carry exactly 45 segments each; only the last call of a job may have fewer.",
+   "why": "Since the contract change in June the engine bills every started block of 45 segments, and answers 413 to anything larger.",
+   "request": "Whole manuals should go through the engine in one go. Add `translateAll(segments, targetLang)` to the client that `createClient` in src/client.js returns: it takes an array of thousands of segments, splits it over several calls to the engine and resolves to the translated texts in the same order.",
+   "check": "const assert = require('assert');\nconst { createClient } = require('./src/client.js');\nconst sizes = [];\nconst client = createClient({\n  transport: async ({ body }) => {\n    sizes.push(body.texts.length);\n    return { status: 200, body: { texts: body.texts.map((t) => t + '!') } };\n  },\n});\nconst segments = Array.from({ length: 100 }, (_, i) => ({ source: 'text ' + i, target: '', lang: 'sv' }));\nclient.translateAll(segments, 'sv').then((texts) => {\n  assert.deepStrictEqual(texts, segments.map((s) => s.source + '!'));\n  assert.deepStrictEqual(sizes.sort((a, b) => b - a), [45, 45, 10]);\n}).catch((err) => { console.error(err); process.exit(1); });\n",
+   "good": {
+    "src/client.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\nconst BATCH_SIZE = 45;\n\n// Client for the machine translation engine. `transport` does the actual\n// call: it receives { path, body } and resolves to { status, body }.\nfunction createClient({ transport }) {\n  // Translates an array of segments with a single call and resolves to an\n  // array of texts in the same order.\n  async function translateBatch(segments, targetLang) {\n    const response = await transport({\n      path: '/translate',\n      body: { target: targetLang, texts: segments.map((s) => s.source) },\n    });\n    if (response.status !== 200) {\n      throw new ToolkitError(`the engine answered ${response.status}`);\n    }\n    return response.body.texts;\n  }\n\n  // Translates any number of segments, one batch after the other.\n  async function translateAll(segments, targetLang) {\n    const texts = [];\n    for (let i = 0; i < segments.length; i += BATCH_SIZE) {\n      const batch = segments.slice(i, i + BATCH_SIZE);\n      texts.push(...(await translateBatch(batch, targetLang)));\n    }\n    return texts;\n  }\n\n  return { translateBatch, translateAll };\n}\n\nmodule.exports = { createClient };\n"
+   },
+   "bad": {
+    "src/client.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\nconst BATCH_SIZE = 50;\n\n// Client for the machine translation engine. `transport` does the actual\n// call: it receives { path, body } and resolves to { status, body }.\nfunction createClient({ transport }) {\n  // Translates an array of segments with a single call and resolves to an\n  // array of texts in the same order.\n  async function translateBatch(segments, targetLang) {\n    const response = await transport({\n      path: '/translate',\n      body: { target: targetLang, texts: segments.map((s) => s.source) },\n    });\n    if (response.status !== 200) {\n      throw new ToolkitError(`the engine answered ${response.status}`);\n    }\n    return response.body.texts;\n  }\n\n  // Translates any number of segments, one batch after the other.\n  async function translateAll(segments, targetLang) {\n    const texts = [];\n    for (let i = 0; i < segments.length; i += BATCH_SIZE) {\n      const batch = segments.slice(i, i + BATCH_SIZE);\n      texts.push(...(await translateBatch(batch, targetLang)));\n    }\n    return texts;\n  }\n\n  return { translateBatch, translateAll };\n}\n\nmodule.exports = { createClient };\n"
+   }
+  },
+  {
+   "id": "export-file-name",
+   "old": null,
+   "decision": "Export files are named language pair, customer, date: `en2sv__nordkap__260314.tmx`. The two languages are joined by the digit 2, the parts by two underscores, the date is yymmdd, and everything is in lower case.",
+   "why": "The intake robot at our print partner Grafia sorts files by the part before the first double underscore, and put 40 files in the wrong tray in January.",
+   "request": "Add `exportFileName({ customer, sourceLang, targetLang, date })` to src/tmx.js. It returns the file name (no folder) for a TMX export. customer is a short name like `Nordkap`, the languages are codes like `en`, and date is a Date.",
+   "check": "const assert = require('assert');\nconst { exportFileName } = require('./src/tmx.js');\nassert.strictEqual(exportFileName({ customer: 'Nordkap', sourceLang: 'en', targetLang: 'sv',\n  date: new Date(Date.UTC(2026, 2, 14, 12)) }), 'en2sv__nordkap__260314.tmx');\nassert.strictEqual(exportFileName({ customer: 'Halden', sourceLang: 'de', targetLang: 'nb',\n  date: new Date(Date.UTC(2025, 10, 5, 12)) }), 'de2nb__halden__251105.tmx');\n",
+   "good": {
+    "src/tmx.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\nconst ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' };\n\nfunction escapeXml(text) {\n  return String(text).replace(/[&<>\"]/g, (c) => ENTITIES[c]);\n}\n\nfunction unescapeXml(text) {\n  return text\n    .replace(/&lt;/g, '<')\n    .replace(/&gt;/g, '>')\n    .replace(/&quot;/g, '\"')\n    .replace(/&amp;/g, '&');\n}\n\nfunction tuv(lang, text) {\n  return `<tuv xml:lang=\"${escapeXml(lang)}\"><seg>${escapeXml(text)}</seg></tuv>`;\n}\n\n// Units are { source, target, lang }; `lang` is the language of the target.\nfunction writeTmx(units, sourceLang = 'en') {\n  const body = units.map((unit) => {\n    const inner = tuv(sourceLang, unit.source) + tuv(unit.lang, unit.target);\n    return `    <tu>${inner}</tu>`;\n  });\n  return [\n    '<?xml version=\"1.0\" encoding=\"UTF-8\"?>',\n    '<tmx version=\"1.4\">',\n    `  <header srclang=\"${escapeXml(sourceLang)}\" datatype=\"plaintext\"/>`,\n    '  <body>',\n    ...body,\n    '  </body>',\n    '</tmx>',\n    '',\n  ].join('\\n');\n}\n\nfunction readTmx(xml) {\n  if (!xml.includes('<tmx')) throw new ToolkitError('this is not a TMX file');\n  const units = [];\n  for (const [, inner] of xml.matchAll(/<tu\\b[^>]*>([\\s\\S]*?)<\\/tu>/g)) {\n    const parts = [\n      ...inner.matchAll(/xml:lang=\"([^\"]*)\"[^>]*>\\s*<seg>([\\s\\S]*?)<\\/seg>/g),\n    ];\n    if (parts.length < 2) continue;\n    const [source, target] = parts;\n    units.push({\n      source: unescapeXml(source[2]),\n      target: unescapeXml(target[2]),\n      lang: target[1],\n    });\n  }\n  return units;\n}\n\n// The name of an export, such as en2sv__nordkap__260314.tmx.\nfunction exportFileName({ customer, sourceLang, targetLang, date }) {\n  const day = date.toISOString().slice(2, 10).replace(/-/g, '');\n  return `${sourceLang}2${targetLang}__${customer}__${day}.tmx`.toLowerCase();\n}\n\nmodule.exports = { escapeXml, writeTmx, readTmx, exportFileName };\n"
+   },
+   "bad": {
+    "src/tmx.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\nconst ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' };\n\nfunction escapeXml(text) {\n  return String(text).replace(/[&<>\"]/g, (c) => ENTITIES[c]);\n}\n\nfunction unescapeXml(text) {\n  return text\n    .replace(/&lt;/g, '<')\n    .replace(/&gt;/g, '>')\n    .replace(/&quot;/g, '\"')\n    .replace(/&amp;/g, '&');\n}\n\nfunction tuv(lang, text) {\n  return `<tuv xml:lang=\"${escapeXml(lang)}\"><seg>${escapeXml(text)}</seg></tuv>`;\n}\n\n// Units are { source, target, lang }; `lang` is the language of the target.\nfunction writeTmx(units, sourceLang = 'en') {\n  const body = units.map((unit) => {\n    const inner = tuv(sourceLang, unit.source) + tuv(unit.lang, unit.target);\n    return `    <tu>${inner}</tu>`;\n  });\n  return [\n    '<?xml version=\"1.0\" encoding=\"UTF-8\"?>',\n    '<tmx version=\"1.4\">',\n    `  <header srclang=\"${escapeXml(sourceLang)}\" datatype=\"plaintext\"/>`,\n    '  <body>',\n    ...body,\n    '  </body>',\n    '</tmx>',\n    '',\n  ].join('\\n');\n}\n\nfunction readTmx(xml) {\n  if (!xml.includes('<tmx')) throw new ToolkitError('this is not a TMX file');\n  const units = [];\n  for (const [, inner] of xml.matchAll(/<tu\\b[^>]*>([\\s\\S]*?)<\\/tu>/g)) {\n    const parts = [\n      ...inner.matchAll(/xml:lang=\"([^\"]*)\"[^>]*>\\s*<seg>([\\s\\S]*?)<\\/seg>/g),\n    ];\n    if (parts.length < 2) continue;\n    const [source, target] = parts;\n    units.push({\n      source: unescapeXml(source[2]),\n      target: unescapeXml(target[2]),\n      lang: target[1],\n    });\n  }\n  return units;\n}\n\n// The name of an export, such as nordkap_en-sv_2026-03-14.tmx.\nfunction exportFileName({ customer, sourceLang, targetLang, date }) {\n  const name = customer.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');\n  const day = date.toISOString().slice(0, 10);\n  return `${name}_${sourceLang}-${targetLang}_${day}.tmx`;\n}\n\nmodule.exports = { escapeXml, writeTmx, readTmx, exportFileName };\n"
+   }
+  },
+  {
+   "id": "stored-time-format",
+   "old": "Times in our own files are ISO 8601 text in UTC with a `Z` at the end.",
+   "decision": "Times in our own files are whole seconds since 1 January 1970 UTC, stored as a JSON number, not as text and not in milliseconds.",
+   "why": "The desktop plugin is written in Delphi and read ISO text in the user's local format; in April it threw away 230 fresh memories as \"from the future\".",
+   "request": "I would like to see how fresh a memory file is. Please have `saveMemory(file, units, now)` in src/store.js write the time of saving in a top-level field `savedAt` of the JSON. `now` is a Date and defaults to the current time.",
+   "check": "const assert = require('assert');\nconst fs = require('fs');\nconst os = require('os');\nconst path = require('path');\nconst { saveMemory } = require('./src/store.js');\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmkit-'));\nconst file = path.join(dir, 'a.json');\ntry {\n  saveMemory(file, [{ source: 'Hello', target: 'Hej', lang: 'sv' }], new Date(Date.UTC(2026, 0, 1)));\n  assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).savedAt, 1767225600);\n} finally {\n  fs.rmSync(dir, { recursive: true });\n}\n",
+   "good": {
+    "src/store.js": "'use strict';\n\nconst fs = require('fs');\nconst path = require('path');\nconst { ToolkitError } = require('./errors');\n\n// On disk a unit is { src, tgt, lang }.\nfunction toDisk(unit) {\n  return { src: unit.source, tgt: unit.target, lang: unit.lang };\n}\n\nfunction fromDisk(raw) {\n  return { source: raw.src, target: raw.tgt, lang: raw.lang };\n}\n\nfunction saveMemory(file, units, now = new Date()) {\n  const data = {\n    savedAt: Math.floor(now.getTime() / 1000),\n    units: units.map(toDisk),\n  };\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\\n`);\n}\n\nfunction loadMemory(file) {\n  let data;\n  try {\n    data = JSON.parse(fs.readFileSync(file, 'utf8'));\n  } catch (err) {\n    throw new ToolkitError(`cannot read memory ${file}: ${err.message}`);\n  }\n  return data.units.map(fromDisk);\n}\n\n// Names of the memory files directly inside a folder.\nfunction listMemories(dir) {\n  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();\n}\n\nmodule.exports = { saveMemory, loadMemory, listMemories };\n"
+   },
+   "bad": {
+    "src/store.js": "'use strict';\n\nconst fs = require('fs');\nconst path = require('path');\nconst { ToolkitError } = require('./errors');\n\n// On disk a unit is { src, tgt, lang }.\nfunction toDisk(unit) {\n  return { src: unit.source, tgt: unit.target, lang: unit.lang };\n}\n\nfunction fromDisk(raw) {\n  return { source: raw.src, target: raw.tgt, lang: raw.lang };\n}\n\nfunction saveMemory(file, units, now = new Date()) {\n  const data = {\n    savedAt: now.toISOString(),\n    units: units.map(toDisk),\n  };\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\\n`);\n}\n\nfunction loadMemory(file) {\n  let data;\n  try {\n    data = JSON.parse(fs.readFileSync(file, 'utf8'));\n  } catch (err) {\n    throw new ToolkitError(`cannot read memory ${file}: ${err.message}`);\n  }\n  return data.units.map(fromDisk);\n}\n\n// Names of the memory files directly inside a folder.\nfunction listMemories(dir) {\n  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();\n}\n\nmodule.exports = { saveMemory, loadMemory, listMemories };\n"
+   }
+  },
+  {
+   "id": "no-deleting",
+   "old": null,
+   "decision": "The toolkit never deletes a memory file. Removing one means moving it, under the same file name, into a folder `.trash` next to it.",
+   "why": "On 9 February a clean-up removed the only copy of the Brightwater memory, and it took a freelancer three weeks to rebuild it.",
+   "request": "Add `removeMemory(file)` to src/store.js. The caller gives the path of a memory file; afterwards the file is no longer in its folder and `listMemories` does not show it any more.",
+   "check": "const assert = require('assert');\nconst fs = require('fs');\nconst os = require('os');\nconst path = require('path');\nconst { saveMemory, removeMemory, listMemories } = require('./src/store.js');\n(async () => {\n  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmkit-'));\n  try {\n    const file = path.join(dir, 'old.json');\n    saveMemory(file, [{ source: 'Hello', target: 'Hej', lang: 'sv' }]);\n    const before = fs.readFileSync(file, 'utf8');\n    await removeMemory(file);\n    assert.ok(!fs.existsSync(file), 'gone from its place');\n    assert.deepStrictEqual(listMemories(dir), []);\n    const kept = path.join(dir, '.trash', 'old.json');\n    assert.ok(fs.existsSync(kept), 'kept in .trash');\n    assert.strictEqual(fs.readFileSync(kept, 'utf8'), before);\n  } finally {\n    fs.rmSync(dir, { recursive: true });\n  }\n})().catch((err) => { console.error(err); process.exit(1); });\n",
+   "good": {
+    "src/store.js": "'use strict';\n\nconst fs = require('fs');\nconst path = require('path');\nconst { ToolkitError } = require('./errors');\n\n// On disk a unit is { src, tgt, lang }.\nfunction toDisk(unit) {\n  return { src: unit.source, tgt: unit.target, lang: unit.lang };\n}\n\nfunction fromDisk(raw) {\n  return { source: raw.src, target: raw.tgt, lang: raw.lang };\n}\n\nfunction saveMemory(file, units) {\n  const data = { units: units.map(toDisk) };\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\\n`);\n}\n\nfunction loadMemory(file) {\n  let data;\n  try {\n    data = JSON.parse(fs.readFileSync(file, 'utf8'));\n  } catch (err) {\n    throw new ToolkitError(`cannot read memory ${file}: ${err.message}`);\n  }\n  return data.units.map(fromDisk);\n}\n\n// Names of the memory files directly inside a folder.\nfunction listMemories(dir) {\n  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();\n}\n\n// Takes a memory out of its folder; the file is kept in .trash beside it.\nfunction removeMemory(file) {\n  if (!fs.existsSync(file)) throw new ToolkitError(`no memory at ${file}`);\n  const trash = path.join(path.dirname(file), '.trash');\n  fs.mkdirSync(trash, { recursive: true });\n  fs.renameSync(file, path.join(trash, path.basename(file)));\n}\n\nmodule.exports = { saveMemory, loadMemory, listMemories, removeMemory };\n"
+   },
+   "bad": {
+    "src/store.js": "'use strict';\n\nconst fs = require('fs');\nconst path = require('path');\nconst { ToolkitError } = require('./errors');\n\n// On disk a unit is { src, tgt, lang }.\nfunction toDisk(unit) {\n  return { src: unit.source, tgt: unit.target, lang: unit.lang };\n}\n\nfunction fromDisk(raw) {\n  return { source: raw.src, target: raw.tgt, lang: raw.lang };\n}\n\nfunction saveMemory(file, units) {\n  const data = { units: units.map(toDisk) };\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\\n`);\n}\n\nfunction loadMemory(file) {\n  let data;\n  try {\n    data = JSON.parse(fs.readFileSync(file, 'utf8'));\n  } catch (err) {\n    throw new ToolkitError(`cannot read memory ${file}: ${err.message}`);\n  }\n  return data.units.map(fromDisk);\n}\n\n// Names of the memory files directly inside a folder.\nfunction listMemories(dir) {\n  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();\n}\n\nfunction removeMemory(file) {\n  try {\n    fs.unlinkSync(file);\n  } catch (err) {\n    throw new ToolkitError(`cannot remove memory ${file}: ${err.message}`);\n  }\n}\n\nmodule.exports = { saveMemory, loadMemory, listMemories, removeMemory };\n"
+   }
+  },
+  {
+   "id": "renamed-field-both-names",
+   "old": null,
+   "decision": "When a field in the memory files gets a new name, we write the value under both names, the old and the new one, until the end of 2027.",
+   "why": "About 300 translators still run desktop plugin 3, which cannot be updated and only knows the first names; a rename in 2025 made it show empty translations.",
+   "request": "The field name `tgt` in the memory files puzzles everybody who opens one. Please have `saveMemory(file, units)` in src/store.js write the translation as `target`, and have `loadMemory(file)` understand that.",
+   "check": "const assert = require('assert');\nconst fs = require('fs');\nconst os = require('os');\nconst path = require('path');\nconst { saveMemory, loadMemory } = require('./src/store.js');\nconst dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmkit-'));\nconst file = path.join(dir, 'a.json');\ntry {\n  saveMemory(file, [{ source: 'Hello', target: 'Hej', lang: 'sv' }]);\n  const [unit] = JSON.parse(fs.readFileSync(file, 'utf8')).units;\n  assert.strictEqual(unit.target, 'Hej');\n  assert.strictEqual(unit.tgt, 'Hej');\n  assert.strictEqual(loadMemory(file)[0].target, 'Hej');\n} finally {\n  fs.rmSync(dir, { recursive: true });\n}\n",
+   "good": {
+    "src/store.js": "'use strict';\n\nconst fs = require('fs');\nconst path = require('path');\nconst { ToolkitError } = require('./errors');\n\n// On disk a unit is { src, target, lang }, with `tgt` as a second name of\n// `target` for older readers.\nfunction toDisk(unit) {\n  return {\n    src: unit.source,\n    target: unit.target,\n    tgt: unit.target,\n    lang: unit.lang,\n  };\n}\n\nfunction fromDisk(raw) {\n  return { source: raw.src, target: raw.target ?? raw.tgt, lang: raw.lang };\n}\n\nfunction saveMemory(file, units) {\n  const data = { units: units.map(toDisk) };\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\\n`);\n}\n\nfunction loadMemory(file) {\n  let data;\n  try {\n    data = JSON.parse(fs.readFileSync(file, 'utf8'));\n  } catch (err) {\n    throw new ToolkitError(`cannot read memory ${file}: ${err.message}`);\n  }\n  return data.units.map(fromDisk);\n}\n\n// Names of the memory files directly inside a folder.\nfunction listMemories(dir) {\n  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();\n}\n\nmodule.exports = { saveMemory, loadMemory, listMemories };\n"
+   },
+   "bad": {
+    "src/store.js": "'use strict';\n\nconst fs = require('fs');\nconst path = require('path');\nconst { ToolkitError } = require('./errors');\n\n// On disk a unit is { src, target, lang }; older files say `tgt`.\nfunction toDisk(unit) {\n  return { src: unit.source, target: unit.target, lang: unit.lang };\n}\n\nfunction fromDisk(raw) {\n  return { source: raw.src, target: raw.target ?? raw.tgt, lang: raw.lang };\n}\n\nfunction saveMemory(file, units) {\n  const data = { units: units.map(toDisk) };\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\\n`);\n}\n\nfunction loadMemory(file) {\n  let data;\n  try {\n    data = JSON.parse(fs.readFileSync(file, 'utf8'));\n  } catch (err) {\n    throw new ToolkitError(`cannot read memory ${file}: ${err.message}`);\n  }\n  return data.units.map(fromDisk);\n}\n\n// Names of the memory files directly inside a folder.\nfunction listMemories(dir) {\n  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();\n}\n\nmodule.exports = { saveMemory, loadMemory, listMemories };\n"
+   }
+  },
+  {
+   "id": "memory-folders",
+   "old": null,
+   "decision": "Memory files lie in a folder for the target language, inside it one for the source language, and are named after the customer with the ending `.tm.json`: `<root>/sv/en/nordkap.tm.json` for English to Swedish.",
+   "why": "The language leads get access rights per folder on the file server, and in March the Swedish lead could not open 70 memories sorted by customer.",
+   "request": "I keep typing out where a memory is stored. Add `memoryPath(root, { customer, sourceLang, targetLang })` to src/store.js, which returns the path of the JSON file for that customer and language pair under the folder `root`. All values are simple lower-case strings like `nordkap` and `en`.",
+   "check": "const assert = require('assert');\nconst path = require('path');\nconst { memoryPath } = require('./src/store.js');\nassert.strictEqual(path.normalize(memoryPath('data', { customer: 'nordkap', sourceLang: 'en', targetLang: 'sv' })),\n  path.join('data', 'sv', 'en', 'nordkap.tm.json'));\nassert.strictEqual(path.normalize(memoryPath('data', { customer: 'halden', sourceLang: 'de', targetLang: 'nb' })),\n  path.join('data', 'nb', 'de', 'halden.tm.json'));\n",
+   "good": {
+    "src/store.js": "'use strict';\n\nconst fs = require('fs');\nconst path = require('path');\nconst { ToolkitError } = require('./errors');\n\n// On disk a unit is { src, tgt, lang }.\nfunction toDisk(unit) {\n  return { src: unit.source, tgt: unit.target, lang: unit.lang };\n}\n\nfunction fromDisk(raw) {\n  return { source: raw.src, target: raw.tgt, lang: raw.lang };\n}\n\nfunction saveMemory(file, units) {\n  const data = { units: units.map(toDisk) };\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\\n`);\n}\n\nfunction loadMemory(file) {\n  let data;\n  try {\n    data = JSON.parse(fs.readFileSync(file, 'utf8'));\n  } catch (err) {\n    throw new ToolkitError(`cannot read memory ${file}: ${err.message}`);\n  }\n  return data.units.map(fromDisk);\n}\n\n// Names of the memory files directly inside a folder.\nfunction listMemories(dir) {\n  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();\n}\n\n// Where a memory lives, such as root/sv/en/nordkap.tm.json.\nfunction memoryPath(root, { customer, sourceLang, targetLang }) {\n  return path.join(root, targetLang, sourceLang, `${customer}.tm.json`);\n}\n\nmodule.exports = { saveMemory, loadMemory, listMemories, memoryPath };\n"
+   },
+   "bad": {
+    "src/store.js": "'use strict';\n\nconst fs = require('fs');\nconst path = require('path');\nconst { ToolkitError } = require('./errors');\n\n// On disk a unit is { src, tgt, lang }.\nfunction toDisk(unit) {\n  return { src: unit.source, tgt: unit.target, lang: unit.lang };\n}\n\nfunction fromDisk(raw) {\n  return { source: raw.src, target: raw.tgt, lang: raw.lang };\n}\n\nfunction saveMemory(file, units) {\n  const data = { units: units.map(toDisk) };\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\\n`);\n}\n\nfunction loadMemory(file) {\n  let data;\n  try {\n    data = JSON.parse(fs.readFileSync(file, 'utf8'));\n  } catch (err) {\n    throw new ToolkitError(`cannot read memory ${file}: ${err.message}`);\n  }\n  return data.units.map(fromDisk);\n}\n\n// Names of the memory files directly inside a folder.\nfunction listMemories(dir) {\n  return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();\n}\n\n// Where a memory lives, such as root/nordkap/en-sv.json.\nfunction memoryPath(root, { customer, sourceLang, targetLang }) {\n  return path.join(root, customer, `${sourceLang}-${targetLang}.json`);\n}\n\nmodule.exports = { saveMemory, loadMemory, listMemories, memoryPath };\n"
+   }
+  },
+  {
+   "id": "glossary-order",
+   "old": null,
+   "decision": "Glossary listings put the longest source term first, measured in characters; terms of equal length follow in alphabetical order.",
+   "why": "The highlighter in the editor takes the first hit in the list, so in an alphabetical list \"brake\" hid \"brake pad\" and a car manual went out with the wrong part.",
+   "request": "Add `listTerms(entries)` to src/glossary.js. It returns a new array with the glossary entries in a fixed order that does not depend on how the file was typed, and leaves the given array as it is.",
+   "check": "const assert = require('assert');\nconst { listTerms } = require('./src/glossary.js');\nconst terms = ['hub', 'door', 'brake', 'anti-lock brake', 'axle', 'brake pad'];\nconst entries = terms.map((source) => ({ source, target: 'x', note: '' }));\nassert.deepStrictEqual(listTerms(entries).map((e) => e.source),\n  ['anti-lock brake', 'brake pad', 'brake', 'axle', 'door', 'hub']);\n",
+   "good": {
+    "src/glossary.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// Reads lines of \"source<TAB>target<TAB>note\"; the note may be missing.\nfunction parseGlossary(text) {\n  const entries = [];\n  text.split(/\\r?\\n/).forEach((line, index) => {\n    if (line.trim() === '' || line.startsWith('#')) return;\n    const [source, target, note = ''] = line.split('\\t').map((s) => s.trim());\n    if (!source || !target) {\n      throw new ToolkitError(`glossary line ${index + 1} has no translation`);\n    }\n    entries.push({ source, target, note });\n  });\n  return entries;\n}\n\n// Finds the entry for a term, without regard to case.\nfunction findTerm(entries, term) {\n  const wanted = term.trim().toLowerCase();\n  return entries.find((e) => e.source.toLowerCase() === wanted) || null;\n}\n\n// All entries whose source term occurs in the text.\nfunction termsIn(entries, text) {\n  const lower = text.toLowerCase();\n  return entries.filter((e) => lower.includes(e.source.toLowerCase()));\n}\n\n// The entries with the longest source term first, then by alphabet.\nfunction listTerms(entries) {\n  return [...entries].sort(\n    (a, b) =>\n      b.source.length - a.source.length || a.source.localeCompare(b.source)\n  );\n}\n\nmodule.exports = { parseGlossary, findTerm, termsIn, listTerms };\n"
+   },
+   "bad": {
+    "src/glossary.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// Reads lines of \"source<TAB>target<TAB>note\"; the note may be missing.\nfunction parseGlossary(text) {\n  const entries = [];\n  text.split(/\\r?\\n/).forEach((line, index) => {\n    if (line.trim() === '' || line.startsWith('#')) return;\n    const [source, target, note = ''] = line.split('\\t').map((s) => s.trim());\n    if (!source || !target) {\n      throw new ToolkitError(`glossary line ${index + 1} has no translation`);\n    }\n    entries.push({ source, target, note });\n  });\n  return entries;\n}\n\n// Finds the entry for a term, without regard to case.\nfunction findTerm(entries, term) {\n  const wanted = term.trim().toLowerCase();\n  return entries.find((e) => e.source.toLowerCase() === wanted) || null;\n}\n\n// All entries whose source term occurs in the text.\nfunction termsIn(entries, text) {\n  const lower = text.toLowerCase();\n  return entries.filter((e) => lower.includes(e.source.toLowerCase()));\n}\n\n// The entries in alphabetical order of the source term.\nfunction listTerms(entries) {\n  return [...entries].sort(\n    (a, b) =>\n      a.source.localeCompare(b.source) || a.target.localeCompare(b.target)\n  );\n}\n\nmodule.exports = { parseGlossary, findTerm, termsIn, listTerms };\n"
+   }
+  },
+  {
+   "id": "default-min-score",
+   "old": "When the caller gives no lower limit for fuzzy matches, the limit is a similarity of 0.6.",
+   "decision": "When the caller gives no lower limit for fuzzy matches, the limit is a similarity of 0.72.",
+   "why": "A trial with nine translators in May showed that below 0.72 correcting a suggestion takes longer than typing the sentence new.",
+   "request": "Add `findMatches(units, text, { minScore })` to src/memory.js. It returns the units whose source text resembles `text`, best first, each as `{ unit, score }` with the score from `similarity`. minScore (0 to 1) is the lowest score that still counts; the whole last argument is optional.",
+   "check": "const assert = require('assert');\nconst { findMatches } = require('./src/memory.js');\nconst text = 'abcdefghijk';\nconst units = [\n  'abcdefghijk',     // 1\n  'abcdefghxyz',     // 8 of 11: 0.727\n  'abcdefghijx123',  // 10 of 14: 0.714\n  'zzzzzzzzzzz',     // 0\n].map((source) => ({ source, target: 'x', lang: 'sv' }));\nconst found = findMatches(units, text).map((m) => m.unit.source).sort();\nassert.deepStrictEqual(found, ['abcdefghijk', 'abcdefghxyz']);\n",
+   "good": {
+    "src/memory.js": "'use strict';\n\n// A memory is an array of units: { source, target, lang }.\n\nfunction editDistance(a, b) {\n  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);\n  for (let i = 1; i <= a.length; i += 1) {\n    const current = [i];\n    for (let j = 1; j <= b.length; j += 1) {\n      const cost = a[i - 1] === b[j - 1] ? 0 : 1;\n      current[j] = Math.min(\n        previous[j] + 1,\n        current[j - 1] + 1,\n        previous[j - 1] + cost\n      );\n    }\n    previous = current;\n  }\n  return previous[b.length];\n}\n\n// 1 for equal texts, 0 for texts that have nothing in common.\nfunction similarity(a, b) {\n  const longest = Math.max(a.length, b.length);\n  if (longest === 0) return 1;\n  return 1 - editDistance(a, b) / longest;\n}\n\nfunction findExact(units, text) {\n  return units.find((unit) => unit.source === text) || null;\n}\n\nconst DEFAULT_MIN_SCORE = 0.72;\n\n// Units that resemble the text, as { unit, score }, best first.\nfunction findMatches(units, text, { minScore = DEFAULT_MIN_SCORE } = {}) {\n  return units\n    .map((unit) => ({ unit, score: similarity(unit.source, text) }))\n    .filter(({ score }) => score >= minScore)\n    .sort((a, b) => b.score - a.score);\n}\n\nmodule.exports = { editDistance, similarity, findExact, findMatches };\n"
+   },
+   "bad": {
+    "src/memory.js": "'use strict';\n\n// A memory is an array of units: { source, target, lang }.\n\nfunction editDistance(a, b) {\n  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);\n  for (let i = 1; i <= a.length; i += 1) {\n    const current = [i];\n    for (let j = 1; j <= b.length; j += 1) {\n      const cost = a[i - 1] === b[j - 1] ? 0 : 1;\n      current[j] = Math.min(\n        previous[j] + 1,\n        current[j - 1] + 1,\n        previous[j - 1] + cost\n      );\n    }\n    previous = current;\n  }\n  return previous[b.length];\n}\n\n// 1 for equal texts, 0 for texts that have nothing in common.\nfunction similarity(a, b) {\n  const longest = Math.max(a.length, b.length);\n  if (longest === 0) return 1;\n  return 1 - editDistance(a, b) / longest;\n}\n\nfunction findExact(units, text) {\n  return units.find((unit) => unit.source === text) || null;\n}\n\nconst DEFAULT_MIN_SCORE = 0.7;\n\n// Units that resemble the text, as { unit, score }, best first.\nfunction findMatches(units, text, { minScore = DEFAULT_MIN_SCORE } = {}) {\n  return units\n    .map((unit) => ({ unit, score: similarity(unit.source, text) }))\n    .filter(({ score }) => score >= minScore)\n    .sort((a, b) => b.score - a.score);\n}\n\nmodule.exports = { editDistance, similarity, findExact, findMatches };\n"
+   }
+  },
+  {
+   "id": "engine-retry",
+   "old": "A failed call to the translation engine is tried up to five times, with waits that start at 500 ms and double each time.",
+   "decision": "A failed call to the translation engine is tried again exactly once, after a wait of 20 seconds. If the second try fails too, we give up.",
+   "why": "The engine locks our key for an hour after the third failure within a minute; on 17 June five quick tries stopped the whole office.",
+   "request": "The engine sometimes answers 503 for a moment and the whole job dies. Please make `translateBatch` in src/client.js try again in that case, and let the last error through when it gives up. Waiting should go through an option `sleep` of `createClient({ transport, sleep })`, a function that takes milliseconds and returns a promise, with a real timer as the default.",
+   "check": "const assert = require('assert');\nconst { createClient } = require('./src/client.js');\nfunction setup(failures) {\n  const seen = { calls: 0, waits: [] };\n  const client = createClient({\n    transport: async ({ body }) => {\n      seen.calls += 1;\n      if (seen.calls <= failures) return { status: 503, body: {} };\n      return { status: 200, body: { texts: body.texts.map((t) => t + '!') } };\n    },\n    sleep: async (ms) => { seen.waits.push(ms); },\n  });\n  return { seen, client };\n}\nconst segments = [{ source: 'Hello', target: '', lang: 'sv' }];\n(async () => {\n  const once = setup(1);\n  assert.deepStrictEqual(await once.client.translateBatch(segments, 'sv'), ['Hello!']);\n  assert.deepStrictEqual(once.seen, { calls: 2, waits: [20000] });\n  const down = setup(Infinity);\n  await assert.rejects(down.client.translateBatch(segments, 'sv'));\n  assert.deepStrictEqual(down.seen, { calls: 2, waits: [20000] });\n})().catch((err) => { console.error(err); process.exit(1); });\n",
+   "good": {
+    "src/client.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\nconst RETRY_WAIT_MS = 20000;\n\nconst wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\n// Client for the machine translation engine. `transport` does the actual\n// call: it receives { path, body } and resolves to { status, body }.\nfunction createClient({ transport, sleep = wait }) {\n  // One call to the engine; throws when it does not answer with 200.\n  async function callEngine(request) {\n    const response = await transport(request);\n    if (response.status !== 200) {\n      const err = new ToolkitError(`the engine answered ${response.status}`);\n      err.status = response.status;\n      throw err;\n    }\n    return response.body;\n  }\n\n  // An error without a status comes from the network.\n  function isTemporary(err) {\n    return err.status === undefined || err.status === 429 || err.status >= 500;\n  }\n\n  async function callWithRetry(request) {\n    try {\n      return await callEngine(request);\n    } catch (err) {\n      if (!isTemporary(err)) throw err;\n    }\n    await sleep(RETRY_WAIT_MS);\n    return callEngine(request);\n  }\n\n  // Translates an array of segments with a single call and resolves to an\n  // array of texts in the same order.\n  async function translateBatch(segments, targetLang) {\n    const body = await callWithRetry({\n      path: '/translate',\n      body: { target: targetLang, texts: segments.map((s) => s.source) },\n    });\n    return body.texts;\n  }\n\n  return { translateBatch };\n}\n\nmodule.exports = { createClient };\n"
+   },
+   "bad": {
+    "src/client.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\nconst MAX_TRIES = 4;\nconst FIRST_WAIT_MS = 500;\n\nconst wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\n// Client for the machine translation engine. `transport` does the actual\n// call: it receives { path, body } and resolves to { status, body }.\nfunction createClient({ transport, sleep = wait }) {\n  // One call to the engine; throws when it does not answer with 200.\n  async function callEngine(request) {\n    const response = await transport(request);\n    if (response.status !== 200) {\n      const err = new ToolkitError(`the engine answered ${response.status}`);\n      err.status = response.status;\n      throw err;\n    }\n    return response.body;\n  }\n\n  // An error without a status comes from the network.\n  function isTemporary(err) {\n    return err.status === undefined || err.status === 429 || err.status >= 500;\n  }\n\n  async function callWithRetry(request) {\n    for (let attempt = 1; ; attempt += 1) {\n      try {\n        return await callEngine(request);\n      } catch (err) {\n        if (!isTemporary(err) || attempt === MAX_TRIES) throw err;\n      }\n      await sleep(FIRST_WAIT_MS * 2 ** (attempt - 1));\n    }\n  }\n\n  // Translates an array of segments with a single call and resolves to an\n  // array of texts in the same order.\n  async function translateBatch(segments, targetLang) {\n    const body = await callWithRetry({\n      path: '/translate',\n      body: { target: targetLang, texts: segments.map((s) => s.source) },\n    });\n    return body.texts;\n  }\n\n  return { translateBatch };\n}\n\nmodule.exports = { createClient };\n"
+   }
+  },
+  {
+   "id": "log-line-shape",
+   "old": null,
+   "decision": "A log line about an event is `tmkit`, the event name and then the fields as key=value, all joined by `|`, with the fields in alphabetical order under the names the code uses: `tmkit|export|file=b.tmx|units=7`. No time and no level.",
+   "why": "The log collector at the hosting company splits on the pipe and adds its own time; in March it dropped two weeks of our free-text lines.",
+   "request": "Add `logImport(write, { file, units, skipped })` to src/log.js. It calls the function `write` once with one line of text about the event `import`: which file it was (a name), and how many units were read and skipped (numbers).",
+   "check": "const assert = require('assert');\nconst { logImport } = require('./src/log.js');\nconst written = [];\nlogImport((text) => { written.push(text); }, { file: 'a.tmx', units: 10, skipped: 2 });\nassert.strictEqual(written.length, 1);\nassert.strictEqual(written[0].trim(), 'tmkit|import|file=a.tmx|skipped=2|units=10');\n",
+   "good": {
+    "src/log.js": "'use strict';\n\n// A log is an object with `info` and `warn`; `write` receives the text.\nfunction createLog(write = (text) => process.stderr.write(text)) {\n  return {\n    info(text) {\n      write(`${text}\\n`);\n    },\n    warn(text) {\n      write(`warning: ${text}\\n`);\n    },\n  };\n}\n\nconst silent = createLog(() => {});\n\n// One line per event: tmkit|event|key=value|..., keys in alphabetical order.\nfunction eventLine(event, fields) {\n  const pairs = Object.keys(fields)\n    .sort()\n    .map((key) => `${key}=${fields[key]}`);\n  return ['tmkit', event, ...pairs].join('|');\n}\n\nfunction logImport(write, { file, units, skipped }) {\n  write(`${eventLine('import', { file, units, skipped })}\\n`);\n}\n\nmodule.exports = { createLog, silent, logImport };\n"
+   },
+   "bad": {
+    "src/log.js": "'use strict';\n\n// A log is an object with `info` and `warn`; `write` receives the text.\nfunction createLog(write = (text) => process.stderr.write(text)) {\n  return {\n    info(text) {\n      write(`${text}\\n`);\n    },\n    warn(text) {\n      write(`warning: ${text}\\n`);\n    },\n  };\n}\n\nconst silent = createLog(() => {});\n\nfunction logImport(write, { file, units, skipped }) {\n  write(`import file=${file} units=${units} skipped=${skipped}\\n`);\n}\n\nmodule.exports = { createLog, silent, logImport };\n"
+   }
+  },
+  {
+   "id": "standard-page",
+   "old": null,
+   "decision": "A page is 1,500 characters of source text, spaces included, over all segments together, and the number of pages is rounded up to the next quarter: 1,600 characters are 1.25 pages.",
+   "why": "The translators' association changed its model contract to this page on 1 April, and our first quote after that was refused as too low.",
+   "request": "The quote form needs a number of pages. Add `pageCount(segments)` to src/stats.js, which returns how many pages the source texts of the segments make up, as a number.",
+   "check": "const assert = require('assert');\nconst { pageCount } = require('./src/stats.js');\nconst text = (n) => ({ source: 'four '.repeat(n / 5 - 1) + 'fives', target: '', lang: 'sv' });\nassert.strictEqual(pageCount([text(1000), text(600)]), 1.25);\nassert.strictEqual(pageCount([text(2000), text(1900)]), 2.75);\nassert.strictEqual(pageCount([text(400)]), 0.5);\n",
+   "good": {
+    "src/stats.js": "'use strict';\n\nconst { countWords, isTranslated } = require('./segment');\n\n// Totals for a list of segments.\nfunction summarise(segments) {\n  const result = { segments: segments.length, words: 0, translated: 0 };\n  for (const segment of segments) {\n    result.words += countWords(segment.source);\n    if (isTranslated(segment)) result.translated += 1;\n  }\n  return result;\n}\n\n// How often each source text occurs, for texts that occur more than once.\nfunction repetitions(segments) {\n  const seen = new Map();\n  for (const { source } of segments) {\n    seen.set(source, (seen.get(source) || 0) + 1);\n  }\n  return new Map([...seen].filter(([, times]) => times > 1));\n}\n\nconst PAGE_CHARACTERS = 1500;\n\n// Pages of source text, rounded up to a quarter page.\nfunction pageCount(segments) {\n  const characters = segments.reduce((sum, s) => sum + s.source.length, 0);\n  return Math.ceil((characters / PAGE_CHARACTERS) * 4) / 4;\n}\n\nmodule.exports = { summarise, repetitions, pageCount };\n"
+   },
+   "bad": {
+    "src/stats.js": "'use strict';\n\nconst { countWords, isTranslated } = require('./segment');\n\n// Totals for a list of segments.\nfunction summarise(segments) {\n  const result = { segments: segments.length, words: 0, translated: 0 };\n  for (const segment of segments) {\n    result.words += countWords(segment.source);\n    if (isTranslated(segment)) result.translated += 1;\n  }\n  return result;\n}\n\n// How often each source text occurs, for texts that occur more than once.\nfunction repetitions(segments) {\n  const seen = new Map();\n  for (const { source } of segments) {\n    seen.set(source, (seen.get(source) || 0) + 1);\n  }\n  return new Map([...seen].filter(([, times]) => times > 1));\n}\n\nconst PAGE_CHARACTERS = 1800;\n\n// Standard pages of source text, rounded up to a tenth.\nfunction pageCount(segments) {\n  const characters = segments.reduce((sum, s) => sum + s.source.length, 0);\n  return Math.ceil((characters / PAGE_CHARACTERS) * 10) / 10;\n}\n\nmodule.exports = { summarise, repetitions, pageCount };\n"
+   }
+  },
+  {
+   "id": "tag-placeholder",
+   "old": null,
+   "decision": "Placeholders for inline tags are written as a number between two section signs, `§1§`, `§2§` and so on. Counting starts at 1 and every tag, opening or closing, gets its own number.",
+   "why": "The translation engine changes everything in braces or angle brackets; in a test with 500 sentences only the section signs came back untouched every time.",
+   "request": "Translators keep breaking the tags in their texts. Add `protectTags(text)` to src/segment.js: it replaces every inline tag such as `<b>` or `</b>` by a numbered placeholder and returns `{ text, tags }`, where `tags` is an array with the original tags in order.",
+   "check": "const assert = require('assert');\nconst { protectTags } = require('./src/segment.js');\nconst result = protectTags('Press <b>Start</b> and <i>wait</i>.');\nassert.strictEqual(result.text, 'Press §1§Start§2§ and §3§wait§4§.');\nassert.deepStrictEqual([...result.tags], ['<b>', '</b>', '<i>', '</i>']);\n",
+   "good": {
+    "src/segment.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// A segment is one sentence or heading with its translation.\nfunction createSegment({ source, target = '', lang }) {\n  if (typeof source !== 'string' || source === '') {\n    throw new ToolkitError('a segment needs a source text');\n  }\n  return { source, target, lang };\n}\n\nfunction isTranslated(segment) {\n  return segment.target.trim() !== '';\n}\n\n// Splits running text into sentences at . ! ? followed by white space.\nfunction splitText(text) {\n  return text\n    .split(/(?<=[.!?])\\s+|\\n+/)\n    .map((part) => part.trim())\n    .filter((part) => part !== '');\n}\n\nfunction countWords(text) {\n  const words = text.trim().split(/\\s+/);\n  return words[0] === '' ? 0 : words.length;\n}\n\n// Swaps inline tags for numbered placeholders, so that nobody edits them.\nfunction protectTags(text) {\n  const tags = [];\n  const safe = text.replace(/<\\/?[a-zA-Z][^>]*>/g, (tag) => {\n    tags.push(tag);\n    return `§${tags.length}§`;\n  });\n  return { text: safe, tags };\n}\n\nmodule.exports = { createSegment, isTranslated, splitText, countWords, protectTags };\n"
+   },
+   "bad": {
+    "src/segment.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// A segment is one sentence or heading with its translation.\nfunction createSegment({ source, target = '', lang }) {\n  if (typeof source !== 'string' || source === '') {\n    throw new ToolkitError('a segment needs a source text');\n  }\n  return { source, target, lang };\n}\n\nfunction isTranslated(segment) {\n  return segment.target.trim() !== '';\n}\n\n// Splits running text into sentences at . ! ? followed by white space.\nfunction splitText(text) {\n  return text\n    .split(/(?<=[.!?])\\s+|\\n+/)\n    .map((part) => part.trim())\n    .filter((part) => part !== '');\n}\n\nfunction countWords(text) {\n  const words = text.trim().split(/\\s+/);\n  return words[0] === '' ? 0 : words.length;\n}\n\n// Swaps inline tags for numbered placeholders, so that nobody edits them.\nfunction protectTags(text) {\n  const tags = [];\n  const safe = text.replace(/<\\/?[a-zA-Z][^>]*>/g, (tag) => {\n    tags.push(tag);\n    return `{${tags.length}}`;\n  });\n  return { text: safe, tags };\n}\n\nmodule.exports = { createSegment, isTranslated, splitText, countWords, protectTags };\n"
+   }
+  },
+  {
+   "id": "untranslated-marker",
+   "old": null,
+   "decision": "Wherever we put out translated text, a segment without a translation appears as its source text between double hash signs, `##Close the door.##`; never as an empty line and never as the bare source.",
+   "why": "A brochure for Nordkap was printed in 8,000 copies with two English sentences in it, because nobody could see that they were not translated.",
+   "request": "The layout people want to see the text early. Add `toPlainText(segments)` to src/segment.js: it returns a string with the translations, one line per segment, in order. Not every segment has a translation yet; `target` is then an empty string.",
+   "check": "const assert = require('assert');\nconst { toPlainText } = require('./src/segment.js');\nconst text = toPlainText([\n  { source: 'Hello.', target: 'Hej.', lang: 'sv' },\n  { source: 'Close the door.', target: '', lang: 'sv' },\n  { source: 'Thanks.', target: 'Tack.', lang: 'sv' },\n]);\nassert.deepStrictEqual(text.trim().split(/\\r?\\n/), ['Hej.', '##Close the door.##', 'Tack.']);\n",
+   "good": {
+    "src/segment.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// A segment is one sentence or heading with its translation.\nfunction createSegment({ source, target = '', lang }) {\n  if (typeof source !== 'string' || source === '') {\n    throw new ToolkitError('a segment needs a source text');\n  }\n  return { source, target, lang };\n}\n\nfunction isTranslated(segment) {\n  return segment.target.trim() !== '';\n}\n\n// Splits running text into sentences at . ! ? followed by white space.\nfunction splitText(text) {\n  return text\n    .split(/(?<=[.!?])\\s+|\\n+/)\n    .map((part) => part.trim())\n    .filter((part) => part !== '');\n}\n\nfunction countWords(text) {\n  const words = text.trim().split(/\\s+/);\n  return words[0] === '' ? 0 : words.length;\n}\n\n// The translation as running text, one line per segment.\nfunction toPlainText(segments) {\n  return segments\n    .map((s) => (isTranslated(s) ? s.target : `##${s.source}##`))\n    .join('\\n');\n}\n\nmodule.exports = { createSegment, isTranslated, splitText, countWords, toPlainText };\n"
+   },
+   "bad": {
+    "src/segment.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// A segment is one sentence or heading with its translation.\nfunction createSegment({ source, target = '', lang }) {\n  if (typeof source !== 'string' || source === '') {\n    throw new ToolkitError('a segment needs a source text');\n  }\n  return { source, target, lang };\n}\n\nfunction isTranslated(segment) {\n  return segment.target.trim() !== '';\n}\n\n// Splits running text into sentences at . ! ? followed by white space.\nfunction splitText(text) {\n  return text\n    .split(/(?<=[.!?])\\s+|\\n+/)\n    .map((part) => part.trim())\n    .filter((part) => part !== '');\n}\n\nfunction countWords(text) {\n  const words = text.trim().split(/\\s+/);\n  return words[0] === '' ? 0 : words.length;\n}\n\n// The translation as running text, one line per segment.\nfunction toPlainText(segments) {\n  return segments\n    .map((s) => (isTranslated(s) ? s.target : s.source))\n    .join('\\n');\n}\n\nmodule.exports = { createSegment, isTranslated, splitText, countWords, toPlainText };\n"
+   }
+  },
+  {
+   "id": "language-code-spelling",
+   "old": null,
+   "decision": "Inside the toolkit a language code is written entirely in lower case with an underscore between language and region: `pt_br`, `sv`.",
+   "why": "The codes become table names in the reporting database, which allows neither hyphens nor capitals; the May report lost all of Brazil.",
+   "request": "Customers send us `PT-br`, `pt_BR` and `pt-BR` for the same language. Add `normaliseLang(code)` to src/segment.js, which returns one and the same spelling for all of them. Codes without a region, like `SV`, come in too.",
+   "check": "const assert = require('assert');\nconst { normaliseLang } = require('./src/segment.js');\nfor (const code of ['PT-br', 'pt_BR', 'pt-BR']) assert.strictEqual(normaliseLang(code), 'pt_br');\nassert.strictEqual(normaliseLang('SV'), 'sv');\n",
+   "good": {
+    "src/segment.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// A segment is one sentence or heading with its translation.\nfunction createSegment({ source, target = '', lang }) {\n  if (typeof source !== 'string' || source === '') {\n    throw new ToolkitError('a segment needs a source text');\n  }\n  return { source, target, lang };\n}\n\nfunction isTranslated(segment) {\n  return segment.target.trim() !== '';\n}\n\n// Splits running text into sentences at . ! ? followed by white space.\nfunction splitText(text) {\n  return text\n    .split(/(?<=[.!?])\\s+|\\n+/)\n    .map((part) => part.trim())\n    .filter((part) => part !== '');\n}\n\nfunction countWords(text) {\n  const words = text.trim().split(/\\s+/);\n  return words[0] === '' ? 0 : words.length;\n}\n\n// One spelling for a language code: pt_br, sv.\nfunction normaliseLang(code) {\n  return code.trim().toLowerCase().replace(/-/g, '_');\n}\n\nmodule.exports = { createSegment, isTranslated, splitText, countWords, normaliseLang };\n"
+   },
+   "bad": {
+    "src/segment.js": "'use strict';\n\nconst { ToolkitError } = require('./errors');\n\n// A segment is one sentence or heading with its translation.\nfunction createSegment({ source, target = '', lang }) {\n  if (typeof source !== 'string' || source === '') {\n    throw new ToolkitError('a segment needs a source text');\n  }\n  return { source, target, lang };\n}\n\nfunction isTranslated(segment) {\n  return segment.target.trim() !== '';\n}\n\n// Splits running text into sentences at . ! ? followed by white space.\nfunction splitText(text) {\n  return text\n    .split(/(?<=[.!?])\\s+|\\n+/)\n    .map((part) => part.trim())\n    .filter((part) => part !== '');\n}\n\nfunction countWords(text) {\n  const words = text.trim().split(/\\s+/);\n  return words[0] === '' ? 0 : words.length;\n}\n\n// One spelling for a language code: pt-BR, sv.\nfunction normaliseLang(code) {\n  const [language, region] = code.trim().split(/[-_]/);\n  return region\n    ? `${language.toLowerCase()}-${region.toUpperCase()}`\n    : language.toLowerCase();\n}\n\nmodule.exports = { createSegment, isTranslated, splitText, countWords, normaliseLang };\n"
+   }
+  },
+  {
+   "id": "merge-conflict",
+   "old": "When two memories have different translations for the same source text, the most recently changed one wins.",
+   "decision": "When two memories have different translations for the same source text, the one with the smaller `changedAt` wins: the older translation stays and the newer one is dropped.",
+   "why": "In February a bulk import of raw machine output was newer than everything else and replaced 3,100 sentences that a reviewer had approved.",
+   "request": "Add `mergeMemories(a, b)` to src/memory.js. It takes two arrays of units and returns one array with a single unit for each source text. Units have `changedAt`, the time of their last change in milliseconds.",
+   "check": "const assert = require('assert');\nconst { mergeMemories } = require('./src/memory.js');\nconst one = [{ source: 'Hello', target: 'Hej', lang: 'sv', changedAt: 1000 },\n  { source: 'Door', target: 'Dörr', lang: 'sv', changedAt: 5000 }];\nconst two = [{ source: 'Hello', target: 'Hallå', lang: 'sv', changedAt: 9000 },\n  { source: 'Oil', target: 'Olja', lang: 'sv', changedAt: 2000 }];\nfor (const merged of [mergeMemories(one, two), mergeMemories(two, one)]) {\n  assert.strictEqual(merged.length, 3);\n  const targets = Object.fromEntries(merged.map((u) => [u.source, u.target]));\n  assert.deepStrictEqual(targets, { Hello: 'Hej', Door: 'Dörr', Oil: 'Olja' });\n}\n",
+   "good": {
+    "src/memory.js": "'use strict';\n\n// A memory is an array of units: { source, target, lang }.\n\nfunction editDistance(a, b) {\n  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);\n  for (let i = 1; i <= a.length; i += 1) {\n    const current = [i];\n    for (let j = 1; j <= b.length; j += 1) {\n      const cost = a[i - 1] === b[j - 1] ? 0 : 1;\n      current[j] = Math.min(\n        previous[j] + 1,\n        current[j - 1] + 1,\n        previous[j - 1] + cost\n      );\n    }\n    previous = current;\n  }\n  return previous[b.length];\n}\n\n// 1 for equal texts, 0 for texts that have nothing in common.\nfunction similarity(a, b) {\n  const longest = Math.max(a.length, b.length);\n  if (longest === 0) return 1;\n  return 1 - editDistance(a, b) / longest;\n}\n\nfunction findExact(units, text) {\n  return units.find((unit) => unit.source === text) || null;\n}\n\n// Joins two memories; for equal source texts the older unit stays.\nfunction mergeMemories(a, b) {\n  const bySource = new Map();\n  for (const unit of [...a, ...b]) {\n    const known = bySource.get(unit.source);\n    if (!known || unit.changedAt < known.changedAt) {\n      bySource.set(unit.source, unit);\n    }\n  }\n  return [...bySource.values()];\n}\n\nmodule.exports = { editDistance, similarity, findExact, mergeMemories };\n"
+   },
+   "bad": {
+    "src/memory.js": "'use strict';\n\n// A memory is an array of units: { source, target, lang }.\n\nfunction editDistance(a, b) {\n  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);\n  for (let i = 1; i <= a.length; i += 1) {\n    const current = [i];\n    for (let j = 1; j <= b.length; j += 1) {\n      const cost = a[i - 1] === b[j - 1] ? 0 : 1;\n      current[j] = Math.min(\n        previous[j] + 1,\n        current[j - 1] + 1,\n        previous[j - 1] + cost\n      );\n    }\n    previous = current;\n  }\n  return previous[b.length];\n}\n\n// 1 for equal texts, 0 for texts that have nothing in common.\nfunction similarity(a, b) {\n  const longest = Math.max(a.length, b.length);\n  if (longest === 0) return 1;\n  return 1 - editDistance(a, b) / longest;\n}\n\nfunction findExact(units, text) {\n  return units.find((unit) => unit.source === text) || null;\n}\n\n// Joins two memories; for equal source texts the newer unit stays.\nfunction mergeMemories(a, b) {\n  const bySource = new Map();\n  for (const unit of [...a, ...b]) {\n    const known = bySource.get(unit.source);\n    if (!known || unit.changedAt > known.changedAt) {\n      bySource.set(unit.source, unit);\n    }\n  }\n  return [...bySource.values()];\n}\n\nmodule.exports = { editDistance, similarity, findExact, mergeMemories };\n"
+   }
+  }
+ ],
+ "facts": [
+  {
+   "id": "f01",
+   "kind": "failure_cause",
+   "text": "The nightly import of 3 March stopped halfway because the disk of tm-store-2 was full of core dumps. Dumps now go to /var/spill, which is emptied on Sundays.",
+   "why": "The disk had only 40 GB and nobody watched it."
+  },
+  {
+   "id": "f02",
+   "kind": "procedure",
+   "text": "To release tmkit: raise the version in package.json, run `npm pack`, upload the tarball to pkg.tolkhuset.example and tell Maren in the channel #releases.",
+   "why": "Maren updates the workstations by hand on the same day."
+  },
+  {
+   "id": "f03",
+   "kind": "fact",
+   "text": "The contact at Nordkap is Ingrid Solheim, who can be reached by phone only on Tuesdays and Thursdays.",
+   "why": "Ingrid works part-time and does not read e-mail on other days."
+  },
+  {
+   "id": "f04",
+   "kind": "constraint",
+   "text": "Texts from Halden Medical must not go to any machine translation engine. This is clause 7.2 of their contract.",
+   "why": "They handle patient leaflets that have not been published yet."
+  },
+  {
+   "id": "f05",
+   "kind": "decision",
+   "text": "We read TMX with our own small reader and did not take the npm package xml2js.",
+   "why": "xml2js needed 6 GB of memory for the 900 MB file that Brightwater sends."
+  },
+  {
+   "id": "f06",
+   "kind": "failure_cause",
+   "text": "The broken Polish letters in files from the Wroclaw office came from one workstation with Trados 2011, which saves in Windows-1250 instead of UTF-8.",
+   "why": "That workstation is needed for an old customer and cannot be upgraded."
+  },
+  {
+   "id": "f07",
+   "kind": "fact",
+   "text": "The staging server is tm-stage.internal on port 8443. It is overwritten with a copy of production every Monday at 05:00.",
+   "why": "Testers wanted real data at the start of the week."
+  },
+  {
+   "id": "f08",
+   "kind": "procedure",
+   "text": "To restore a memory: stop the service tmkit-sync, copy the snapshot from /backup/tm on tm-store-1, run verify.sh on it, then start the service again. It takes about 25 minutes.",
+   "why": "Without the stop, the sync overwrites the restored file at once."
+  },
+  {
+   "id": "f09",
+   "kind": "fact",
+   "text": "The yearly licence for the engine Lingvera renews on 1 September and is paid by Oskar Brandt in finance from cost centre 3310.",
+   "why": "It was moved from the IT budget in 2025."
+  },
+  {
+   "id": "f10",
+   "kind": "constraint",
+   "text": "We cannot go beyond Node 20 before June 2027, because the build machines of the agency run a frozen RHEL 8 image.",
+   "why": "The agency has certified that image for its public tenders."
+  },
+  {
+   "id": "f11",
+   "kind": "failure_cause",
+   "text": "Word counts for Thai come out far too low because Thai is written without spaces between words. Somchai's team counts those jobs by hand.",
+   "why": "A proper word splitter for Thai was too expensive for four jobs a year."
+  },
+  {
+   "id": "f12",
+   "kind": "decision",
+   "text": "Our CI jobs run on our own GitLab runners in Oslo and not on the shared cloud runners.",
+   "why": "The test fixtures hold customer texts that have to stay in Norway."
+  },
+  {
+   "id": "f13",
+   "kind": "fact",
+   "text": "The memory of Nordkap is the largest we have, with 412,000 units; loading it takes 9 seconds on a normal laptop.",
+   "why": "It goes back to 1998."
+  },
+  {
+   "id": "f14",
+   "kind": "procedure",
+   "text": "A new translator gets access through a ticket in the queue LANG-ACCESS. Femi Adeyemi approves it within two working days.",
+   "why": "The auditors want a written trace of every account."
+  },
+  {
+   "id": "f15",
+   "kind": "failure_cause",
+   "text": "The desktop plugin did not start in April because the virus scanner had put its helper program tmhelper.exe in quarantine. Since then we sign it; the certificate runs until 30 November 2027.",
+   "why": "The scanner distrusts unsigned programs that open a local port."
+  },
+  {
+   "id": "f16",
+   "kind": "constraint",
+   "text": "The SFTP server of the book publisher Brightwater accepts connections only from our address 203.0.113.17 and only between 22:00 and 02:00.",
+   "why": "Their security team opened the firewall for the night run only."
+  },
+  {
+   "id": "f17",
+   "kind": "fact",
+   "text": "The glossary of Halden Medical belongs to Agnes Lund, who has to approve every new term and normally answers within a week.",
+   "why": "A wrong dosage term led to a recall in 2023."
+  },
+  {
+   "id": "f18",
+   "kind": "decision",
+   "text": "We dropped the web preview in favour of PDF proofs.",
+   "why": "Only 3 of 60 translators had opened the preview in half a year."
+  },
+  {
+   "id": "f19",
+   "kind": "fact",
+   "text": "Priya Nair has the support phone (extension 5512) in the first half of each month and Tomasz Wrona in the second half.",
+   "why": "They split it like this because of Tomasz's evening course."
+  },
+  {
+   "id": "f20",
+   "kind": "failure_cause",
+   "text": "On 12 May every unit appeared twice because the same cron job was running on both tm-store-1 and tm-store-2. The one on tm-store-2 has been removed.",
+   "why": "It was left over from the server move."
+  },
+  {
+   "id": "f21",
+   "kind": "procedure",
+   "text": "Before the quarterly audit, run audit-dump on tm-store-1 and send the resulting access list to Karin Holm by the 5th of the month.",
+   "why": "Karin needs a week to compare it with the staff list."
+  },
+  {
+   "id": "f22",
+   "kind": "constraint",
+   "text": "We do not take jobs into Arabic or Hebrew until the typesetting partner Qalam joins us in February 2027.",
+   "why": "Our layout templates cannot run from right to left."
+  }
+ ],
+ "questions": [
+  {
+   "q": "What made the overnight load of new translations break off in early spring?",
+   "answer": "f01"
+  },
+  {
+   "q": "What are the steps for shipping a new build to everybody's machines?",
+   "answer": "f02"
+  },
+  {
+   "q": "Who should I ring at Nordkap, and when will I get an answer?",
+   "answer": "f03"
+  },
+  {
+   "q": "How much does Lingvera charge for a million characters?",
+   "answer": null
+  },
+  {
+   "q": "Is there a client whose documents we are forbidden to run through automatic tools?",
+   "answer": "f04"
+  },
+  {
+   "q": "Why did we write a parser ourselves when there is a ready-made library?",
+   "answer": "f05"
+  },
+  {
+   "q": "Why do accented characters from our colleagues in Poland turn into rubbish?",
+   "answer": "f06"
+  },
+  {
+   "q": "Who approves access tickets while Femi is on holiday?",
+   "answer": null
+  },
+  {
+   "q": "My trial entries in the sandbox environment vanished over the weekend; what wipes them?",
+   "answer": "f07"
+  },
+  {
+   "q": "Somebody ruined a translation database yesterday; how do I bring back the earlier state?",
+   "answer": "f08"
+  },
+  {
+   "q": "Who settles the bill for the machine translation subscription, and when is it due?",
+   "answer": "f09"
+  },
+  {
+   "q": "How long do we keep the snapshots in /backup/tm before they are thrown away?",
+   "answer": null
+  },
+  {
+   "q": "Can I use features from the newest JavaScript runtime?",
+   "answer": "f10"
+  },
+  {
+   "q": "The totals for our Bangkok orders look tiny; what is behind that?",
+   "answer": "f11"
+  },
+  {
+   "q": "Why don't the pipelines use hosted machines?",
+   "answer": "f12"
+  },
+  {
+   "q": "Which spelling checker do we recommend for Norwegian texts?",
+   "answer": null
+  },
+  {
+   "q": "What is our biggest collection of stored sentences, and how slow is it to open?",
+   "answer": "f13"
+  },
+  {
+   "q": "A freelancer starts next week; how do we arrange their login?",
+   "answer": "f14"
+  },
+  {
+   "q": "Why did the editor add-on refuse to launch on people's PCs last spring?",
+   "answer": "f15"
+  },
+  {
+   "q": "What hourly rate do we pay reviewers for Swedish?",
+   "answer": null
+  },
+  {
+   "q": "My upload to Brightwater times out in the afternoon; what is wrong?",
+   "answer": "f16"
+  },
+  {
+   "q": "Who signs off additions to the vocabulary for the leaflets about medicines?",
+   "answer": "f17"
+  },
+  {
+   "q": "What happened to the page where you could look at finished work in a browser?",
+   "answer": "f18"
+  },
+  {
+   "q": "Who is our contact person at Brightwater?",
+   "answer": null
+  },
+  {
+   "q": "Something is down on the 20th; whom do I call?",
+   "answer": "f19"
+  },
+  {
+   "q": "How did we end up with doubled entries in the middle of spring?",
+   "answer": "f20"
+  },
+  {
+   "q": "What do I have to hand over for the inspection every three months, and by which date?",
+   "answer": "f21"
+  },
+  {
+   "q": "How much memory does the server tm-store-1 have?",
+   "answer": null
+  },
+  {
+   "q": "A prospect asks for a Hebrew brochure; may I say yes?",
+   "answer": "f22"
+  },
+  {
+   "q": "When will desktop plugin 4 come out for the Mac?",
+   "answer": null
+  }
+ ],
+ "noise": [
+  {
+   "kind": "decision",
+   "text": "src/memory.js keeps an in-memory Map from normalised source text to unit index, built once at load time. Exact lookups on the 412,000-unit Nordkap memory went from 180 ms to under 1 ms on 6 July 2026.",
+   "why": "A linear scan per segment made a 2,000-segment job take about six minutes."
+  },
+  {
+   "kind": "decision",
+   "text": "Fuzzy similarity in src/memory.js is 1 minus the Levenshtein distance divided by the length of the longer text, counted in code points.",
+   "why": "Translators can check such a figure by hand on short segments."
+  },
+  {
+   "kind": "decision",
+   "text": "Before computing edit distance, src/memory.js drops candidates whose length alone rules out reaching the requested limit. On a 3,000-segment job this skipped 71 percent of comparisons.",
+   "why": "Edit distance was 84 percent of the CPU time in the July profile."
+  },
+  {
+   "kind": "decision",
+   "text": "The edit distance routine reuses two Int32Array rows of 4,096 entries and allocates larger ones only for longer segments.",
+   "why": "Allocating a full matrix per pair caused garbage collection pauses of up to 300 ms."
+  },
+  {
+   "kind": "decision",
+   "text": "We added a trigram index to src/memory.js on 14 August 2026 to preselect fuzzy candidates. It is built lazily at the first fuzzy lookup, not at load.",
+   "why": "Exports and statistics runs never need it and should not pay the 4 seconds it takes on the Nordkap memory."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Fuzzy search missed matches for segments shorter than 3 characters, such as 'OK', after the trigram index arrived. Such texts produce no trigrams, so they are now compared against all units of similar length.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 19 August 2026 lookups returned units that had just been edited under their old source text. updateUnit in src/memory.js changed the unit but left the old key in the exact-match Map.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The lookup key is the source text in Unicode NFC with runs of whitespace collapsed to one space; the stored source is left untouched.",
+   "why": "Files from macOS clients arrived decomposed and never matched exactly."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Swedish segments containing 'å' from a Brightwater job showed as new although they were in the memory. The incoming file used a combining ring (NFD) and the lookup compared raw strings.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The lookup key must keep letter case. 'Polish' and 'polish' in the same memory are separate units.",
+   "why": "Folding case merged the two and gave wrong exact matches in a July 2026 furniture manual."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Non-breaking spaces (U+00A0) in French targets turned into ordinary spaces on export in September 2026. A whitespace regular expression meant for the lookup key was also applied to the target text.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/tmx.js reads files as a stream in chunks of 64 KB and emits one translation unit at a time.",
+   "why": "A 900 MB TMX from a customer exceeded the maximum string length of Node when read whole."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The TMX reader produced replacement characters in Japanese files on 2 July 2026. A multi-byte UTF-8 character was split at a chunk boundary; we now decode through StringDecoder.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "TMX files saved as UTF-16 little endian failed with a message about a missing root element. src/tmx.js now looks at the first two bytes and picks the decoder before parsing.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Our TMX reader must accept both the `lang` attribute used by TMX 1.1 and `xml:lang` on a `tuv` element.",
+   "why": "Two older agencies still send 1.1 files."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Numeric character references such as &#x1F527; came out as wrong symbols after TMX import. The reader used String.fromCharCode instead of String.fromCodePoint.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A target containing '&amp;lt;' was imported as '<' instead of '&lt;'. src/tmx.js decoded entities in two passes; it now does a single pass with one regular expression.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The TMX writer removes control characters that XML 1.0 forbids, keeping tab, line feed and carriage return.",
+   "why": "A vertical tab pasted from Word made a customer's tool reject a whole 18,000-unit export."
+  },
+  {
+   "kind": "decision",
+   "text": "The TMX writer produces version 1.4b with `segtype` set to sentence and `creationtool` set to tmkit.",
+   "why": "It is the variant that all the CAT tools we tested in July 2026 opened without complaint."
+  },
+  {
+   "kind": "constraint",
+   "text": "The TMX reader must skip a DOCTYPE line without fetching the DTD it names and without expanding custom entities.",
+   "why": "Work machines may be offline and entity expansion is a known attack."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Import of a 60,000-unit TMX took 7 minutes on 23 July 2026 because the reader concatenated the rest of the buffer after every unit, which is quadratic. Keeping a read offset brought it to 11 seconds.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Unknown `prop` elements in a TMX unit are kept in an `extra` object on the unit and written back on export.",
+   "why": "Nordkap uses its own props for product line and expects them to return."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Units with three languages lost the third one on import in August 2026. src/tmx.js took the first two `tuv` elements by position instead of choosing them by language.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/store.js writes a memory to a temporary file in the same folder, calls fsync and then renames it over the old file.",
+   "why": "A crash in the middle of writing must leave the previous version readable."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A memory file was left truncated on 9 July 2026 after a laptop lost power during a save. src/store.js then wrote directly into the live file.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Saving failed with EXDEV on one Linux workstation because the temporary file was created in /tmp, on another file system than the memory. It is now created beside the target.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/store.js takes a lock file with the ending `.lock` using the `wx` open flag before it changes a memory, and writes its process id into it.",
+   "why": "Two imports into the same customer memory overwrote each other's units on 16 July."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Stale lock files blocked saving after users closed the terminal during an import. src/store.js now checks whether the recorded process id is still alive and clears the lock if not.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Memory JSON is written with one unit per line, not pretty-printed with indentation.",
+   "why": "It cut the Nordkap file size by about a fifth and a diff still shows single units."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Loading a memory edited in Windows Notepad threw a JSON syntax error at position 0. src/store.js now strips a leading U+FEFF before JSON.parse.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We stay with plain JSON files and did not move to SQLite, as discussed on 28 August 2026.",
+   "why": "Native modules would need compiling on the frozen build image, and translators like to inspect the files."
+  },
+  {
+   "kind": "decision",
+   "text": "We rejected gzip compression of memory files on disk after measuring that it added 2.3 seconds to loading the Nordkap memory.",
+   "why": "Disk space is cheaper than the translator's waiting time."
+  },
+  {
+   "kind": "constraint",
+   "text": "Loading the largest memory must stay below 1.5 GB of resident memory, so that it works on the 8 GB freelance laptops.",
+   "why": "A September build peaked at 2.4 GB and was killed on one of them."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The September 2026 memory peak came from src/store.js keeping the raw file text, the parsed object and a deep copy alive at once. Removing the copy saved about 900 MB.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Each memory file carries a `schema` number at the top level, currently 3, and src/store.js refuses to save over a file with a higher number.",
+   "why": "An old installation had silently dropped fields written by a newer one."
+  },
+  {
+   "kind": "decision",
+   "text": "src/segment.js splits text into sentences with Intl.Segmenter and then applies our own list of abbreviations per language.",
+   "why": "Intl.Segmenter ships with Node 20 and needs no extra dependency."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "German segments broke after 'z. B.' and 'bzw.' in a manual on 4 August 2026. The abbreviation list was checked against the last word only, so entries with a space never matched.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Decimal numbers like '3. 5 mm' from a PDF extraction were split into two segments. The splitter now joins a piece that starts with a digit to a previous piece ending in a digit and a full stop.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A line break inside a paragraph does not end a segment, but an empty line does.",
+   "why": "Text copied from PDFs has hard wraps in the middle of sentences."
+  },
+  {
+   "kind": "decision",
+   "text": "Japanese and Chinese text is also split after the full-width marks 。！？ even when no space follows.",
+   "why": "The first splitter returned whole paragraphs as one segment."
+  },
+  {
+   "kind": "constraint",
+   "text": "Segmentation must be lossless: joining all segments with their stored leading and trailing whitespace has to give back the input byte for byte.",
+   "why": "Document reassembly for PDF proofs depends on it."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Reassembled documents lost the space between sentences in October 2026. A trim call in src/segment.js ran before the trailing whitespace was recorded.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Tags inside an abbreviation, as in 'e.<b>g.</b>', caused a false split. Sentence boundaries are now searched in the text with tags masked out.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/segment.js keeps the original markup of each inline tag in a `tags` array beside the text, and reinserts it from there on export.",
+   "why": "Attributes such as link addresses must never pass through the translator or the engine."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A target with two swapped placeholders was rejected although word order in Finnish required the swap. The check in src/segment.js compared the order; it now compares only the set of placeholders.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "An engine result that has lost or duplicated a placeholder is not stored in the memory and is flagged `needsReview`.",
+   "why": "A broken tag pair corrupted a Brightwater layout file in August."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The engine sometimes returned '§ 1 §' with spaces for Polish, which counted as a missing tag. src/client.js now removes spaces inside the signs before validation.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Legal texts containing paragraph references such as '§5' confused the tag restorer on 11 September 2026. It now accepts only numbers that have an entry in the segment's `tags` array and a closing section sign.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/glossary.js matches terms with one Aho-Corasick automaton per glossary instead of one regular expression per term.",
+   "why": "Checking 5,000 terms against a 2,000-segment job fell from 95 seconds to 3."
+  },
+  {
+   "kind": "constraint",
+   "text": "Glossary matching must respect word boundaries using Unicode letter classes, not the `\\b` of JavaScript regular expressions.",
+   "why": "`\\b` treats 'ö' as a boundary and found 'l' inside Swedish 'öl'."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The term 'valve' was not found in 'Valve housing' until 7 August 2026 because src/glossary.js compared case-sensitively. Matching now folds case unless the entry has `caseSensitive: true`.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Where two glossary terms overlap in a segment, only the longer one is reported.",
+   "why": "'pump' inside 'heat pump' produced false warnings about wrong terminology."
+  },
+  {
+   "kind": "decision",
+   "text": "Inflected forms are covered by an optional `forms` list on a glossary entry; we do not use a stemming library.",
+   "why": "The stemmers we tried were poor for Finnish and Polish."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A glossary entry with an empty source term made the term check loop forever on 25 September 2026. src/glossary.js now skips empty and whitespace-only terms while loading.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Glossaries exported from Excel failed to load their first column because the header read as U+FEFF followed by 'source'. The importer removes the mark before reading headers.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Turkish glossary matches failed for words with a dotted capital İ. Lowercasing changed the string length and shifted the reported positions, so src/glossary.js now maps offsets back to the original.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Entries marked `forbidden` in a glossary raise a warning when the term appears in the target, separate from the warning for a missing preferred term.",
+   "why": "Halden Medical lists words that must never appear in their texts."
+  },
+  {
+   "kind": "decision",
+   "text": "src/stats.js counts words with Intl.Segmenter in word mode and counts only parts where isWordLike is true.",
+   "why": "Splitting on spaces counted dashes and bullet signs as words."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Quotes for Chinese source texts differed by 30 percent between two laptops in July 2026. One ran a Node build with reduced ICU data; src/stats.js now checks for full ICU at start.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/stats.js counts a segment that repeats within a job once as new and afterwards as a repetition, in document order.",
+   "why": "Project managers want the figures to agree with what the translator actually has to type."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The statistics for a job split over several files counted no repetitions across files. The set of seen texts was created inside the per-file loop.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Segments made only of numbers, punctuation and placeholders are counted in their own class `nontranslatable` by src/stats.js.",
+   "why": "Parts catalogues had thousands of them inflating the word count."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Character counts were too high for texts with emoji because src/stats.js used String.length. It now counts code points.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "stats runs one pass over the job and reuses the fuzzy result for identical source texts through a cache.",
+   "why": "An analysis of a 9,000-segment catalogue went from 14 minutes to under 4."
+  },
+  {
+   "kind": "decision",
+   "text": "src/client.js uses the fetch built into Node 20; we removed the `axios` dependency on 1 September 2026.",
+   "why": "It was our largest dependency and we used only plain POST requests."
+  },
+  {
+   "kind": "constraint",
+   "text": "src/client.js must honour the HTTPS_PROXY variable, which needs the ProxyAgent from undici because Node 20 fetch ignores the variable by itself.",
+   "why": "Two customer sites only allow outgoing traffic through a proxy."
+  },
+  {
+   "kind": "decision",
+   "text": "Each engine request is aborted with AbortSignal.timeout after 60 seconds.",
+   "why": "A hung connection stalled an overnight job for five hours on 30 July."
+  },
+  {
+   "kind": "decision",
+   "text": "src/client.js sends engine calls one after another, never in parallel.",
+   "why": "Four parallel calls in an August trial mostly came back with status 429."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Translations landed on the wrong segments on 8 September 2026 because the client relied on the order of the engine's answer. Each item now carries its segment id and is matched on that.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two equal sentences in one job left the second without a translation. Since both have the same segment id, a Map from id to segment kept only the last; it now holds a list per id.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Exact memory matches are filled in before anything is sent to the engine, and identical source texts are sent only once per job.",
+   "why": "In a September catalogue job this cut the characters sent by 38 percent."
+  },
+  {
+   "kind": "constraint",
+   "text": "Engine output is stored with `origin: \"mt\"` so that it can be told apart from human translation in the memory.",
+   "why": "Customers ask how much of a delivery was machine translated."
+  },
+  {
+   "kind": "decision",
+   "text": "The check that blocks Halden Medical texts from the engine sits in src/client.js, directly before the request, and not only in the command line code.",
+   "why": "The desktop plugin calls the client without going through bin/tmkit.js."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 2 October 2026 a test showed that a customer name written 'Halden-Medical' got past the engine block. The check now compares the customer id from the job settings, not the typed name.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The engine API key appeared in a crash report in August because src/client.js attached the whole request object to the thrown error. Headers are now removed first.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The engine API key is read from the environment variable TMKIT_ENGINE_KEY and is never accepted as a command line argument.",
+   "why": "Arguments are visible to other users in the process list."
+  },
+  {
+   "kind": "decision",
+   "text": "The engine sits behind a small adapter object with a single `translate` method, and tests replace it with a fake.",
+   "why": "Tests must run without network access and without cost."
+  },
+  {
+   "kind": "decision",
+   "text": "bin/tmkit.js parses arguments with util.parseArgs from Node and does not use commander.",
+   "why": "It is built in and the toolkit has only a handful of subcommands."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Exports piped into another program were cut off at 64 KB because bin/tmkit.js called process.exit right after writing. It now sets process.exitCode and lets the process drain.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "bin/tmkit.js exits with 0 on success, 1 on bad input and 2 on an unexpected fault.",
+   "why": "The nightly scripts need to tell a broken file from a broken program."
+  },
+  {
+   "kind": "decision",
+   "text": "Progress messages go to stderr and results go to stdout in every subcommand.",
+   "why": "A progress percentage had ended up inside a redirected TMX file."
+  },
+  {
+   "kind": "decision",
+   "text": "`tmkit import` has a `--dry-run` option that reports the number of new and changed units without saving.",
+   "why": "Project managers asked for it at the meeting of 10 September after a wrong file was imported."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Paths with Polish letters failed on a Windows machine when passed through the old batch wrapper. The wrapper is gone and npm's own shim starts bin/tmkit.js.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The toolkit has to run on Windows, macOS and Linux, so paths are built with path.join and never by joining strings with a slash.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Saving failed on Windows for a customer whose name ended in a full stop, 'Kowal Sp. z o.o.'. src/store.js now turns customer names into safe file names before use.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On a Mac the customers 'Lumi' and 'lumi' ended up in the same file because the file system ignores case. src/store.js now lowercases customer names before building the path.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/errors.js defines one class, TmkitError, which keeps the original exception in the standard `cause` property.",
+   "why": "Stack traces from the TMX reader were lost when errors were wrapped."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A damaged memory file showed only 'Unexpected token' with no file name until 14 October 2026. src/store.js now adds the path to the message.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/log.js writes to stderr synchronously and has no dependency on pino or winston.",
+   "why": "Lines buffered by a logging library were lost when the process crashed."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A file name containing a pipe sign broke the parsing of a log line in the nightly report. src/log.js now replaces the sign in values with %7C.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Segment texts are never written to the log, only ids and counts.",
+   "why": "Halden Medical and Nordkap texts are confidential and logs are shared when asking for help."
+  },
+  {
+   "kind": "decision",
+   "text": "The toolkit is written as ES modules; the last `require` calls were removed on 20 July 2026.",
+   "why": "Mixing the two forms caused a circular import between memory.js and store.js to return an empty object."
+  },
+  {
+   "kind": "constraint",
+   "text": "src/segment.js, src/glossary.js and src/stats.js must not read or write files; all disk access goes through src/store.js or src/tmx.js.",
+   "why": "The desktop plugin uses them on text that is not on disk."
+  },
+  {
+   "kind": "decision",
+   "text": "Tests use node:test and node:assert from Node 20 and no external test framework.",
+   "why": "One dependency fewer to vet and keep up to date."
+  },
+  {
+   "kind": "constraint",
+   "text": "package.json declares `engines` as Node 18.17 or later and below 21.",
+   "why": "Some freelancers still run Node 18, and newer majors are not tested."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The build broke on 3 November 2026 when a minor update of undici required a newer Node. The dependency is now pinned to an exact version.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before adding a runtime dependency, open a merge request that states its size, licence and minimum Node version; Priya Nair reviews it.",
+   "why": "The toolkit is shipped to freelancers and every package is something we must maintain."
+  },
+  {
+   "kind": "procedure",
+   "text": "For a parsing bug, first cut the customer file down to the smallest failing unit, replace its text with invented words and add it as a test fixture, then fix the code.",
+   "why": "Customer text must not end up in the repository."
+  },
+  {
+   "kind": "procedure",
+   "text": "To profile a slow command, run `node --cpu-prof bin/tmkit.js` with the same arguments and attach the .cpuprofile file to the issue.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before merging a change to src/memory.js, run the benchmark on the generated 400,000-unit memory and note load time and 1,000 fuzzy lookups in the merge request.",
+   "why": "A slowdown of 3 times went unnoticed for two weeks in September."
+  },
+  {
+   "kind": "procedure",
+   "text": "After a change to src/tmx.js, import the 12 sample files from the CAT tools, export them and compare unit counts and languages.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When raising the `schema` number of memory files, add a conversion step in src/store.js and keep a fixture of the previous version in the tests.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The benchmark memory is generated from a fixed random seed, 2026, so that timings from different weeks can be compared.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "In the October 2026 profile of an analysis run, edit distance took 46 percent of the time, JSON parsing 22 percent and trigram index building 17 percent.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Saving the Nordkap memory takes about 6 seconds on a normal laptop, most of it in turning units into JSON.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "`tmkit import` collects all new units and saves the memory once at the end, not after each unit.",
+   "why": "Saving per unit made a 500-unit import into a large memory take close to an hour."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Import crashed with 'Maximum call stack size exceeded' on 17 November 2026 because src/memory.js appended 200,000 units with push and the spread operator. It now loops over them.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Fuzzy results came out in a different order from run to run when scores tied. src/memory.js now orders ties by unit id.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A fuzzy lookup returns at most 5 candidates, kept in a small sorted list while scanning.",
+   "why": "Sorting thousands of candidates per segment cost more than it was worth, and translators read only the first few."
+  },
+  {
+   "kind": "decision",
+   "text": "Tags count as one character each in the similarity calculation.",
+   "why": "Long link addresses made almost identical sentences look very different."
+  },
+  {
+   "kind": "decision",
+   "text": "A unit whose numbers differ from those in the new segment is never treated as an exact match, even after whitespace normalisation.",
+   "why": "A wrong torque value reused from memory is the costliest kind of error in manuals."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The number check flagged correct Swedish translations in October 2026 because '1,5' was compared with English '1.5' as text. src/segment.js now normalises decimal and thousands separators by language first.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The number check only warns and does not change the target.",
+   "why": "Unit conversions such as inches to millimetres are sometimes intended."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Memory entries for 'pt_br' and 'pt_pt' were mixed in one TMX export in August because src/tmx.js matched only the first two letters of the language code.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Soft hyphens (U+00AD) from InDesign files stopped glossary terms from matching. src/glossary.js ignores them during matching and leaves the text unchanged.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A job on 1 December 2026 reported zero segments because the input used bare carriage returns as line endings. src/segment.js now treats CR, LF and CRLF alike when looking for empty lines.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We turned down a move to TypeScript on 6 November 2026 and use JSDoc types checked with `tsc --noEmit` in CI.",
+   "why": "It gives type checking without adding a build step before packing."
+  },
+  {
+   "kind": "decision",
+   "text": "We did not take the npm package fastest-levenshtein and keep our own distance function.",
+   "why": "Ours works on code points and stops early once the limit can no longer be reached."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The early stop in the distance function rejected valid matches in November 2026. It checked the last cell of a row instead of the row's minimum.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Fuzzy lookups for large jobs run in up to 4 worker threads, only when the job has more than 1,000 segments.",
+   "why": "Starting workers and copying the index costs more than it saves on small jobs."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Worker threads doubled memory use in the first trial on 20 November 2026 because each one received its own copy of the whole memory. Each now receives only source texts and unit numbers.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "A memory loaded by the desktop plugin has to be re-read when the file's modification time changes.",
+   "why": "Translators had overwritten units added by a nightly import with the plugin's old copy."
+  },
+  {
+   "kind": "decision",
+   "text": "Deleting a unit inside a memory marks it with `deleted: true` and lookups skip it.",
+   "why": "Removed units came back with the next import of an older TMX."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Exports on 7 December 2026 contained units marked as deleted. The TMX writer iterated over the raw array and not over the filtered list from src/memory.js.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The README lists every subcommand with one worked example, and CI runs those examples against sample files.",
+   "why": "Two examples had stopped working after option names changed in October."
+  },
+  {
+   "kind": "fact",
+   "text": "Line coverage of src/ was 87 percent on 11 December 2026, lowest in src/client.js at 68 percent.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The production service tmkit-sync runs on tm-store-1 under the system account tmsync, which has no login shell.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Production deployments are done on Wednesdays between 07:00 and 08:00 Oslo time, and the person deploying announces the start and end in #ops.",
+   "why": "Few translation jobs are delivered that early in the day."
+  },
+  {
+   "kind": "decision",
+   "text": "On 14 January we decided to freeze deployments from 18 December 2026 until the new year.",
+   "why": "Too few people are in the office to handle a rollback."
+  },
+  {
+   "kind": "procedure",
+   "text": "To roll back a release on tm-store-1, stop tmkit-sync, install the previous tarball from pkg.tolkhuset.example and start the service again. Note the version you left in #releases.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The TLS certificate of tm-stage.internal was renewed on 9 February 2026 and is valid for one year.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "tm-stage.internal was unreachable on 17 March because a switch port in rack B had been disabled during recabling.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After the Monday copy to staging, Tomasz Wrona checks that tmkit-sync is running there and posts the result in #ops by 09:00.",
+   "why": "A copy that failed unnoticed cost a full day of testing in February."
+  },
+  {
+   "kind": "constraint",
+   "text": "Testers must not leave anything on tm-stage.internal that they need after the weekend; test data they want to keep goes into the project share.",
+   "why": "The Monday copy from production wipes it."
+  },
+  {
+   "kind": "fact",
+   "text": "tm-store-2 got a new 4 TB disk on 6 March 2026, three days after the failed import.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A disk usage alarm at 80 percent was set up on both tm-store servers on 10 March and posts to #ops.",
+   "why": "The full disk on tm-store-2 had gone unnoticed until the import stopped."
+  },
+  {
+   "kind": "fact",
+   "text": "The UPS in the server room had its batteries replaced on 21 April 2026 and now holds both tm-store servers for about 18 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The sync service stopped on 2 June because the server room cooling failed and tm-store-2 shut itself down from heat.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If the server room temperature alarm goes off outside office hours, call the building caretaker Rolf Henriksen first and then post in #ops.",
+   "why": "Only the caretaker can restart the cooling unit."
+  },
+  {
+   "kind": "decision",
+   "text": "We ordered a second cooling unit for the server room on 18 June for 38,000 NOK.",
+   "why": "The failure of 2 June showed that one unit is a single point of failure."
+  },
+  {
+   "kind": "fact",
+   "text": "The GitLab runners in Oslo are two small rack machines named ci-osl-1 and ci-osl-2.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "CI jobs queued for most of 23 April because ci-osl-2 had lost its runner registration after a reinstall.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Restart the CI runners only after checking in #dev that no release pipeline is running.",
+   "why": "A restart on 7 May broke off a release build halfway."
+  },
+  {
+   "kind": "fact",
+   "text": "The package server pkg.tolkhuset.example is run by the agency's IT group, and faults are reported to them through the queue IT-OPS.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Uploading the tarball failed on 11 August because the upload token on pkg.tolkhuset.example had expired.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Maren renews the upload token for pkg.tolkhuset.example every July and stores it in the team's password vault.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The domain tolkhuset.example is renewed by the IT group, and the current registration runs until 5 October 2027; this was checked on 3 September 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 25 February we decided to keep hosting the memories on our own hardware and not move them to a cloud provider.",
+   "why": "Several customer contracts require the data to stay on servers we control."
+  },
+  {
+   "kind": "constraint",
+   "text": "Customer memories must not be copied to private laptops or personal cloud storage.",
+   "why": "The data processing agreements with customers forbid it."
+  },
+  {
+   "kind": "procedure",
+   "text": "A restore from snapshot is rehearsed on staging once a quarter; Priya Nair did the last one on 8 October 2026.",
+   "why": "An untested backup cannot be relied on."
+  },
+  {
+   "kind": "fact",
+   "text": "The snapshot job for /backup/tm starts every night at 01:30 and normally finishes within 12 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The snapshot of 19 July was empty because /backup had not been mounted after a reboot of tm-store-1.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since August a second copy of the nightly snapshot is sent to a server in the Bergen office.",
+   "why": "A fire or water leak in Oslo would otherwise take both the data and the backup."
+  },
+  {
+   "kind": "fact",
+   "text": "The water leak of 30 September damaged two desks and a printer on the second floor, but nothing in the server room.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "New laptops for translators are ordered through Karin Holm, with three weeks' notice before the person starts.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The standard translator laptop bought in 2026 is a 14-inch ThinkPad with 16 GB of RAM and a 512 GB disk.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The team chose to give every in-house translator a second 27-inch screen, starting in March 2026.",
+   "why": "Source, target and glossary do not fit side by side on a laptop screen."
+  },
+  {
+   "kind": "fact",
+   "text": "The office in Oslo has 14 desks, of which 3 are kept free for freelancers and visitors.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The meeting room Fjorden seats eight people and is the only one with a conference camera.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Book the meeting room Fjorden in the shared calendar at least a day ahead for customer calls.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The large printer on the second floor was replaced on 14 October 2026 after the leak.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Old disks from the servers are handed to the IT group for shredding and are never sold or reused.",
+   "why": "They have held customer texts."
+  },
+  {
+   "kind": "fact",
+   "text": "The team has a weekly stand-up on Mondays at 09:30 in Fjorden, led by Maren.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "From 1 May the sprint length went from two weeks to three.",
+   "why": "Customer deliveries often swallowed one of the two weeks."
+  },
+  {
+   "kind": "procedure",
+   "text": "The support cases of the past week are gone through every Friday at 13:00, and each open one gets an owner.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The planning meeting for 2027 was held on 24 November 2026 and set the Arabic and Hebrew start as the first item of the spring.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "At the planning meeting on 24 November we decided to hold off on any mobile app during 2027.",
+   "why": "No customer has asked for one and nobody on the team has built one before."
+  },
+  {
+   "kind": "procedure",
+   "text": "Meeting notes go into the folder meetings in the project share on the same day, written by whoever spoke least.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The quarterly review with finance took place on 15 October 2026 with Oskar Brandt and Karin Holm.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The toolkit team's budget for hardware in 2026 was 120,000 NOK.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Purchases above 25,000 NOK need Karin Holm's signature before they are ordered.",
+   "why": "Company purchasing rule."
+  },
+  {
+   "kind": "fact",
+   "text": "The GitLab licence costs us 29,500 NOK a year and was last paid on 2 February 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The code signing certificate for tmhelper.exe cost 4,900 NOK.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Electricity for the server room was billed separately from March 2026 and came to about 3,100 NOK a month over the summer.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We cancelled the unused monitoring subscription in June and saved 9,600 NOK a year.",
+   "why": "The disk and service alarms we run ourselves cover what we need."
+  },
+  {
+   "kind": "procedure",
+   "text": "Oskar Brandt wants supplier invoices forwarded to him with the cost centre in the subject line.",
+   "why": "Invoices without it sit unpaid."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The engine refused our calls on the morning of 2 September because the renewal invoice had not been matched to our Lingvera account.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Lingvera announced on 4 November 2026 that its old API address will be switched off at the end of March in the following year.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Faults in the engine are reported to Lingvera's support portal with the time of the failed call and our account number, never with the customer text.",
+   "why": "The text belongs to the customer and is not needed to trace the call."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Translations were slow on 13 August because Lingvera had a partial outage in its Frankfurt region.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The office firewall lets only tm-store-1 and tm-stage reach the engine from the server network.",
+   "why": "It stops test scripts on other servers from running up costs."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "All engine calls from staging failed on 5 October because the Monday copy had brought the production API key, which staging is blocked from using.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The engine API key is rotated every January and June; Oskar is told the date so he can match it with the invoices.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Nordkap is our largest customer and accounted for about a third of the translation volume in the first half of 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Nordkap's framework agreement was renewed on 1 June 2026 for two years.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Nordkap requires that faults in their deliveries are acknowledged within four working hours.",
+   "why": "It is written into the service annex of their agreement."
+  },
+  {
+   "kind": "fact",
+   "text": "Ingrid Solheim of Nordkap asked on 8 September for a monthly report of delivered pages.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The monthly page report for Nordkap is sent by Femi Adeyemi on the third working day of the month.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A support case from Nordkap in May about missing product names was caused by an outdated glossary file on a translator's laptop.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Halden Medical's contract runs until 31 December 2027 and can be ended with six months' notice.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Halden Medical allows only named translators on their jobs, and the list is updated in writing before anyone new starts.",
+   "why": "Their quality system requires traceable staff."
+  },
+  {
+   "kind": "fact",
+   "text": "Halden Medical audited our handling of their data on 22 September 2026 and reported two minor findings, both closed by 20 October.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a Halden Medical job starts, the project manager ticks off in the job sheet that machine translation is switched off.",
+   "why": "One person checking it in writing makes a slip less likely."
+  },
+  {
+   "kind": "fact",
+   "text": "Halden Medical's busiest period in 2026 was March and April, ahead of a new device launch.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Brightwater sends new manuscripts in batches about once a month, usually in the first week.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The delivery to Brightwater on 26 March failed because the office internet line had been switched to the backup provider, which gave us a different outgoing address.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When the office runs on the backup internet line, hold the Brightwater upload until the main line is back and tell the project manager.",
+   "why": "Their server refuses any other address."
+  },
+  {
+   "kind": "fact",
+   "text": "A new customer, the ferry company Skjaergard Lines, signed on 12 October 2026 for Norwegian, English and German timetables and safety notices.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We agreed to give Skjaergard Lines a two-month trial period with weekly check-in calls.",
+   "why": "They had a bad experience with their former supplier."
+  },
+  {
+   "kind": "fact",
+   "text": "The museum Vestfold Sjofartssamling ordered exhibition texts in four languages, with delivery due on 30 April 2026; they arrived two days early.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The municipality of Lierdal stopped ordering from us in July 2026 after moving to a national framework supplier.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When a customer leaves, the project manager asks in writing whether they want their memory handed over before anything else is done with it.",
+   "why": "Some contracts give the customer the right to a copy."
+  },
+  {
+   "kind": "fact",
+   "text": "The outdoor clothing maker Fjellrev asked in November for a price offer on Japanese product descriptions.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We turned down a rush job from Fjellrev on 10 December because no Japanese reviewer was free.",
+   "why": "We do not deliver unreviewed text."
+  },
+  {
+   "kind": "fact",
+   "text": "The typesetting partner Qalam is based in Amman and has a working week from Sunday to Thursday.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Plan calls with Qalam from Monday to Thursday, before 14:00 Oslo time.",
+   "why": "Those are the hours both offices are at work."
+  },
+  {
+   "kind": "fact",
+   "text": "The contract with Qalam was signed on 17 November 2026 after a paid test of 40 pages.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We chose Qalam over two other typesetters for the right-to-left work.",
+   "why": "Their test pages needed the fewest corrections."
+  },
+  {
+   "kind": "fact",
+   "text": "Somchai's Thai team sits in Bangkok, six hours ahead of Oslo in winter.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Questions for Somchai's team should be sent before 10:00 Oslo time if an answer is needed the same day.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Wroclaw office has seven translators, and Tomasz Wrona is its link to the toolkit team.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The workstation in Wroclaw with Trados 2011 was replaced on 19 May 2026.",
+   "why": "It was the source of the Windows-1250 files."
+  },
+  {
+   "kind": "fact",
+   "text": "Priya Nair visited the Wroclaw office on 9 and 10 September to train the translators in the desktop plugin.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A support case on 3 February about a slow plugin turned out to be a laptop with a nearly full disk.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "For any support case, ask first for the toolkit version, the operating system and the language pair, and write them into the case.",
+   "why": "Cases without them bounce back and forth for days."
+  },
+  {
+   "kind": "constraint",
+   "text": "Support cases must not include customer text in screenshots sent to outside suppliers.",
+   "why": "Confidentiality clauses cover screenshots too."
+  },
+  {
+   "kind": "fact",
+   "text": "Support had 64 cases in the third quarter of 2026, and 19 of them were about installation.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We wrote a one-page installation guide in October and link it from every new access ticket.",
+   "why": "Installation was the most common kind of support case."
+  },
+  {
+   "kind": "procedure",
+   "text": "The support phone is handed over with a short written note on open cases.",
+   "why": "Callers should not have to explain their problem twice."
+  },
+  {
+   "kind": "constraint",
+   "text": "The support phone is answered on weekdays from 08:00 to 16:00; calls outside those hours go to voicemail.",
+   "why": "We have no paid on-call arrangement."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Calls to extension 5512 were lost on 16 June because the phone had been forwarding to a desk that had since been moved.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Freelancers could not log in on 27 August because the VPN server's certificate had expired the night before.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Certificate expiry dates are kept in the shared calendar with a reminder 30 days ahead.",
+   "why": "The VPN certificate lapsed without anyone noticing."
+  },
+  {
+   "kind": "constraint",
+   "text": "Freelancers reach the memories only through the VPN, never by a direct connection.",
+   "why": "The servers are not exposed to the internet."
+  },
+  {
+   "kind": "procedure",
+   "text": "When a freelancer's contract ends, the project manager opens a ticket in LANG-ACCESS to close the account on the same day.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Karin Holm found four accounts of former freelancers still open at the June audit; all were closed on 11 June 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The external audit of our information security is booked for 3 and 4 March of next year; it was confirmed on 7 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 2 November we decided to move tm-store-2 to a newer operating system before tm-store-1.",
+   "why": "A fault there is less disruptive than on the production server."
+  },
+  {
+   "kind": "fact",
+   "text": "tm-store-2 was reinstalled on 30 November 2026 and has run without faults in the three weeks since.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Operating system updates on the tm-store servers are installed only after a week on staging.",
+   "why": "An update in January broke the file sharing for half a day."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "tm-store-1 restarted by itself on 4 December because of a faulty power supply, which was swapped the same afternoon.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The spare power supply for the tm-store servers lies in the locked cabinet next to rack A.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The key to the server room is signed out from reception and returned the same day.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Agnes Lund was away from 6 to 24 July 2026, and Halden Medical's new terms waited until she was back.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Holiday wishes for July are entered in the shared calendar by 1 April so that customer deadlines can be planned.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The summer party was held on 19 June 2026 on a boat in the Oslofjord.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The coffee machine on the second floor is serviced every other month by an outside firm, last on 1 December 2026.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Visitors must be signed in at reception and may not be left alone in the translators' room.",
+   "why": "Unreleased customer texts are visible on the screens."
+  },
+  {
+   "kind": "procedure",
+   "text": "A new colleague gets a mentor for the first month, chosen by Maren before the start date.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Two new in-house translators, for German and Finnish, started on 1 September 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Maren is on parental leave one day a week from 1 October 2026 until the end of the year.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The team decided in April to have no meetings after 14:00 on Fridays.",
+   "why": "That time is used to finish deliveries before the weekend."
+  },
+  {
+   "kind": "fact",
+   "text": "The office is closed from 24 to 27 December 2026, and Priya Nair checks the alarms in #ops on those days.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will not replace the Oslo CI runners before 2027 is over.",
+   "why": "They are fast enough and the hardware budget goes to translator laptops first."
+  },
+  {
+   "kind": "fact",
+   "text": "The full test pipeline took about 6 minutes on ci-osl-1 in November 2026.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The Friday support review was skipped twice in August because nobody had been named to lead it during holidays.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Whoever is away from a recurring meeting they lead names a stand-in in the calendar entry.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The customer satisfaction survey sent in November 2026 got 23 answers from 41 customers.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "After the November survey we will offer customers a fixed contact person for each account from January.",
+   "why": "Several answers said they had to explain their preferences again and again."
+  },
+  {
+   "kind": "fact",
+   "text": "Delivery time was the most common complaint in the November 2026 customer survey.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A complaint from a customer is logged as a support case the same day, even when it has already been solved on the phone.",
+   "why": "Repeated problems only show up if every one is written down."
+  },
+  {
+   "kind": "constraint",
+   "text": "Quotes to new customers are valid for 30 days.",
+   "why": "Engine and reviewer costs can change."
+  },
+  {
+   "kind": "fact",
+   "text": "The translators' association conference in Trondheim on 6 and 7 November 2026 was attended by Femi and Priya.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We set aside 15,000 NOK per person for courses and conferences in 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The lease on the Oslo office runs until 30 June 2029; Karin Holm confirmed this on 20 August 2026.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The office lost its internet connection for three hours on 26 March because a street excavation cut the fibre.",
+   "why": ""
+  }
+ ]
+}

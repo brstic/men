@@ -1,0 +1,1814 @@
+{
+ "name": "stalls",
+ "about": "Seat reservation and ticket sales for theatres: performances, holds on seats, payments, tickets and figures for the office. A small Node service in CommonJS that keeps the data of one house in memory.",
+ "language": "js",
+ "files": {
+  "README.md": "# stalls\n\nSeat reservation and ticket sales for theatres. One process keeps the\nperformances, reservations and tickets of a house in memory.\n\n## Run\n\n    node src/app.js\n\nThis plays through one sale: a performance is added, seats are held,\nthe reservation is confirmed and tickets are issued.\n\n## Layout\n\n- `src/store.js` - the maps that hold everything\n- `src/seats.js` - halls, seat names, which seats are free\n- `src/performances.js` - adding and showing performances\n- `src/reservations.js` - holding, confirming and releasing seats\n- `src/pricing.js` - prices by zone\n- `src/tickets.js` - issuing tickets\n- `src/customers.js` - customer records and mails\n- `src/gateway.js` - payments\n- `src/reports.js` - figures for the office\n- `src/log.js` - log lines\n\nPrices are integers in euro cents. Times of performances and sales are\nstrings like `2026-03-06T19:30`, in the local time of the theatre.\n",
+  "src/store.js": "\"use strict\";\n\nfunction createStore() {\n  return {\n    performances: new Map(),\n    reservations: new Map(),\n    tickets: new Map(),\n    customers: new Map(),\n    counters: {},\n  };\n}\n\nfunction nextId(store, prefix) {\n  store.counters[prefix] = (store.counters[prefix] || 0) + 1;\n  return prefix + store.counters[prefix];\n}\n\nfunction mustGet(map, id, what) {\n  const found = map.get(id);\n  if (!found) throw new Error(\"unknown \" + what + \": \" + id);\n  return found;\n}\n\nmodule.exports = { createStore, nextId, mustGet };\n",
+  "src/seats.js": "\"use strict\";\n\nconst { mustGet } = require(\"./store\");\n\nconst HALLS = {\n  main: { rows: 10, seatsPerRow: 20 },\n  studio: { rows: 6, seatsPerRow: 12 },\n};\n\nfunction hallOf(name) {\n  const hall = HALLS[name];\n  if (!hall) throw new Error(\"unknown hall: \" + name);\n  return hall;\n}\n\nfunction capacity(hallName) {\n  const hall = hallOf(hallName);\n  return hall.rows * hall.seatsPerRow;\n}\n\n// \"C7\" -> { row: \"C\", number: 7 }\nfunction parseSeat(seat) {\n  const match = /^([A-Z])([1-9][0-9]?)$/.exec(seat);\n  if (!match) throw new Error(\"not a seat: \" + seat);\n  return { row: match[1], number: Number(match[2]) };\n}\n\nfunction seatExists(hallName, seat) {\n  const hall = hallOf(hallName);\n  const { row, number } = parseSeat(seat);\n  return row.charCodeAt(0) - 65 < hall.rows && number <= hall.seatsPerRow;\n}\n\nfunction takenSeats(store, performanceId) {\n  const taken = new Set();\n  for (const reservation of store.reservations.values()) {\n    if (reservation.performanceId !== performanceId) continue;\n    if (reservation.status !== \"held\" && reservation.status !== \"sold\") continue;\n    for (const seat of reservation.seats) taken.add(seat);\n  }\n  return taken;\n}\n\nfunction seatsLeft(store, performanceId) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  return capacity(performance.hall) - takenSeats(store, performanceId).size;\n}\n\nmodule.exports = { HALLS, capacity, parseSeat, seatExists, takenSeats, seatsLeft };\n",
+  "src/performances.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { capacity, seatsLeft } = require(\"./seats\");\n\nfunction addPerformance(store, details) {\n  capacity(details.hall); // throws for a hall we do not have\n  const performance = {\n    id: nextId(store, \"p\"),\n    title: details.title,\n    startsAt: details.startsAt,\n    hall: details.hall,\n    actMinutes: details.actMinutes || [],\n    intervalMinutes: details.intervalMinutes || 0,\n  };\n  store.performances.set(performance.id, performance);\n  return performance;\n}\n\nfunction isSoldOut(store, performanceId) {\n  mustGet(store.performances, performanceId, \"performance\");\n  return seatsLeft(store, performanceId) === 0;\n}\n\nfunction toPublic(performance) {\n  return {\n    id: performance.id,\n    title: performance.title,\n    startsAt: performance.startsAt,\n    hall: performance.hall,\n  };\n}\n\nmodule.exports = { addPerformance, isSoldOut, toPublic };\n",
+  "src/reservations.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release };\n",
+  "src/pricing.js": "\"use strict\";\n\nconst { parseSeat } = require(\"./seats\");\n\n// rows by zone, prices in cents\nconst ZONES = [\n  { name: \"front\", rows: \"ABC\", priceCents: 4200 },\n  { name: \"middle\", rows: \"DEFG\", priceCents: 3350 },\n  { name: \"back\", rows: \"HIJ\", priceCents: 2150 },\n];\n\nfunction zoneOf(seat) {\n  const { row } = parseSeat(seat);\n  const zone = ZONES.find((z) => z.rows.includes(row));\n  if (!zone) throw new Error(\"no price for seat \" + seat);\n  return zone;\n}\n\nfunction priceOf(seat) {\n  return zoneOf(seat).priceCents;\n}\n\nfunction totalOf(seats) {\n  return seats.reduce((sum, seat) => sum + priceOf(seat), 0);\n}\n\nmodule.exports = { ZONES, zoneOf, priceOf, totalOf };\n",
+  "src/tickets.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { priceOf } = require(\"./pricing\");\n\nfunction issueTickets(store, reservationId, soldAt) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"sold\") {\n    throw new Error(\"reservation \" + reservationId + \" is not sold\");\n  }\n  return reservation.seats.map((seat) => {\n    const ticket = {\n      id: nextId(store, \"t\"),\n      reservationId,\n      performanceId: reservation.performanceId,\n      seat,\n      priceCents: priceOf(seat),\n      soldAt,\n    };\n    store.tickets.set(ticket.id, ticket);\n    return ticket;\n  });\n}\n\nfunction ticketsFor(store, performanceId) {\n  return [...store.tickets.values()].filter((t) => t.performanceId === performanceId);\n}\n\nmodule.exports = { issueTickets, ticketsFor };\n",
+  "src/customers.js": "\"use strict\";\n\nconst { nextId } = require(\"./store\");\n\nfunction addCustomer(store, details) {\n  if (!details.email || !details.email.includes(\"@\")) {\n    throw new Error(\"a customer needs an email address\");\n  }\n  const customer = {\n    id: nextId(store, \"c\"),\n    firstName: details.firstName,\n    lastName: details.lastName,\n    email: details.email,\n    phone: details.phone,\n  };\n  store.customers.set(customer.id, customer);\n  return customer;\n}\n\nfunction findByEmail(store, email) {\n  const wanted = email.trim().toLowerCase();\n  for (const customer of store.customers.values()) {\n    if (customer.email.trim().toLowerCase() === wanted) return customer;\n  }\n  return null;\n}\n\nfunction greeting(customer) {\n  return \"Dear \" + customer.firstName + \" \" + customer.lastName + \",\";\n}\n\nmodule.exports = { addCustomer, findByEmail, greeting };\n",
+  "src/gateway.js": "\"use strict\";\n\n// A client is anything with charge(reference, amountCents) and\n// refund(paymentId, amountCents), both returning a promise.\n\nfunction checkAmount(amountCents) {\n  if (!Number.isInteger(amountCents) || amountCents <= 0) {\n    throw new Error(\"not an amount: \" + amountCents);\n  }\n}\n\nasync function charge(client, reservationId, amountCents) {\n  checkAmount(amountCents);\n  const answer = await client.charge(reservationId, amountCents);\n  return answer.paymentId;\n}\n\nfunction createFakeClient() {\n  let count = 0;\n  return {\n    async charge() {\n      count += 1;\n      return { paymentId: \"pay-\" + count };\n    },\n    async refund(paymentId) {\n      return { paymentId, refunded: true };\n    },\n  };\n}\n\nmodule.exports = { checkAmount, charge, createFakeClient };\n",
+  "src/reports.js": "\"use strict\";\n\nconst { capacity } = require(\"./seats\");\n\nfunction revenue(tickets) {\n  return tickets.reduce((sum, ticket) => sum + ticket.priceCents, 0);\n}\n\nfunction occupancy(performance, tickets) {\n  const sold = tickets.filter((t) => t.performanceId === performance.id).length;\n  return sold / capacity(performance.hall);\n}\n\nfunction summary(performance, tickets) {\n  const own = tickets.filter((t) => t.performanceId === performance.id);\n  return {\n    title: performance.title,\n    sold: own.length,\n    revenueCents: revenue(own),\n    occupancy: occupancy(performance, own),\n  };\n}\n\nmodule.exports = { revenue, occupancy, summary };\n",
+  "src/log.js": "\"use strict\";\n\n// Each method takes one message string.\nfunction createLog(write = console.log) {\n  const at = (level) => (message) => write(level + \" \" + message);\n  return {\n    info: at(\"INFO\"),\n    warn: at(\"WARN\"),\n    error: at(\"ERROR\"),\n  };\n}\n\nconst silent = createLog(() => {});\n\nmodule.exports = { createLog, silent };\n",
+  "src/app.js": "\"use strict\";\n\nconst { createStore } = require(\"./store\");\nconst { addPerformance } = require(\"./performances\");\nconst { addCustomer } = require(\"./customers\");\nconst { holdSeats, confirm } = require(\"./reservations\");\nconst { totalOf } = require(\"./pricing\");\nconst { issueTickets, ticketsFor } = require(\"./tickets\");\nconst { charge, createFakeClient } = require(\"./gateway\");\nconst { summary } = require(\"./reports\");\nconst { createLog } = require(\"./log\");\n\nasync function main() {\n  const store = createStore();\n  const log = createLog();\n  const show = addPerformance(store, {\n    title: \"The Cherry Orchard\",\n    startsAt: \"2026-03-06T19:30\",\n    hall: \"main\",\n    actMinutes: [70, 55],\n    intervalMinutes: 20,\n  });\n  const customer = addCustomer(store, {\n    firstName: \"Test\",\n    lastName: \"Visitor\",\n    email: \"visitor@example.org\",\n  });\n  const reservation = holdSeats(store, show.id, customer.id, [\"C7\", \"C8\"]);\n  await charge(createFakeClient(), reservation.id, totalOf(reservation.seats));\n  confirm(store, reservation.id);\n  issueTickets(store, reservation.id, \"2026-02-20T11:15\");\n  log.info(\"sold \" + ticketsFor(store, show.id).length + \" tickets for \" + show.id);\n  console.log(summary(show, ticketsFor(store, show.id)));\n}\n\nif (require.main === module) main();\n\nmodule.exports = { main };\n"
+ },
+ "tasks": [
+  {
+   "id": "discount-rounding",
+   "old": "The amount of a percentage discount is rounded half up to the nearest cent, for each ticket.",
+   "decision": "The amount taken off by a percentage discount is rounded down to a multiple of 50 cents, for each ticket: 15% of 2750 is 412.5, so 400 is taken off and the ticket costs 2350.",
+   "why": "The box office ran out of small coins on the student night of 12 February and the queue stood for half an hour.",
+   "request": "Please add `percentOff(priceCents, percent)` to src/pricing.js and export it. It returns the price of one ticket in cents after the discount, e.g. for the student offer; percent is a whole number like 15.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { percentOff } = require(\"./src/pricing.js\");\n  assert.strictEqual(await percentOff(2750, 15), 2350);\n  assert.strictEqual(await percentOff(3350, 10), 3050);\n  assert.strictEqual(await percentOff(4200, 25), 3150);\n  assert.strictEqual(await percentOff(5000, 10), 4500);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/pricing.js": "\"use strict\";\n\nconst { parseSeat } = require(\"./seats\");\n\n// rows by zone, prices in cents\nconst ZONES = [\n  { name: \"front\", rows: \"ABC\", priceCents: 4200 },\n  { name: \"middle\", rows: \"DEFG\", priceCents: 3350 },\n  { name: \"back\", rows: \"HIJ\", priceCents: 2150 },\n];\n\nfunction zoneOf(seat) {\n  const { row } = parseSeat(seat);\n  const zone = ZONES.find((z) => z.rows.includes(row));\n  if (!zone) throw new Error(\"no price for seat \" + seat);\n  return zone;\n}\n\nfunction priceOf(seat) {\n  return zoneOf(seat).priceCents;\n}\n\nfunction totalOf(seats) {\n  return seats.reduce((sum, seat) => sum + priceOf(seat), 0);\n}\n\nfunction percentOff(priceCents, percent) {\n  const step = 50;\n  const off = Math.floor((priceCents * percent) / 100 / step) * step;\n  return priceCents - off;\n}\n\nmodule.exports = { ZONES, zoneOf, priceOf, totalOf, percentOff };\n"
+   },
+   "bad": {
+    "src/pricing.js": "\"use strict\";\n\nconst { parseSeat } = require(\"./seats\");\n\n// rows by zone, prices in cents\nconst ZONES = [\n  { name: \"front\", rows: \"ABC\", priceCents: 4200 },\n  { name: \"middle\", rows: \"DEFG\", priceCents: 3350 },\n  { name: \"back\", rows: \"HIJ\", priceCents: 2150 },\n];\n\nfunction zoneOf(seat) {\n  const { row } = parseSeat(seat);\n  const zone = ZONES.find((z) => z.rows.includes(row));\n  if (!zone) throw new Error(\"no price for seat \" + seat);\n  return zone;\n}\n\nfunction priceOf(seat) {\n  return zoneOf(seat).priceCents;\n}\n\nfunction totalOf(seats) {\n  return seats.reduce((sum, seat) => sum + priceOf(seat), 0);\n}\n\nfunction percentOff(priceCents, percent) {\n  if (percent < 0 || percent > 100) throw new Error(\"not a percentage: \" + percent);\n  return priceCents - Math.round((priceCents * percent) / 100);\n}\n\nmodule.exports = { ZONES, zoneOf, priceOf, totalOf, percentOff };\n"
+   }
+  },
+  {
+   "id": "booking-reference",
+   "old": "Booking references are plain running numbers of six digits, padded with zeros, such as 004217.",
+   "decision": "A booking reference is `TH-` followed by exactly 7 characters taken only from `23456789CDFGHJKMNPQRTVWX`, for example `TH-7KQ2MXD`.",
+   "why": "In March a visitor typed the neighbouring numbers into the web page and saw the bookings of 60 strangers; letters that look like digits were left out after mix-ups on the phone.",
+   "request": "We need `newBookingRef()` in src/reservations.js, exported. It takes nothing and returns a fresh random reference as a string, which customers get in their mail and tell us at the counter.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { newBookingRef } = require(\"./src/reservations.js\");\n  const seen = new Set();\n  for (let i = 0; i < 300; i++) {\n    const ref = await newBookingRef();\n    assert.match(ref, /^TH-[23456789CDFGHJKMNPQRTVWX]{7}$/);\n    seen.add(ref);\n  }\n  assert.ok(seen.size > 250);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/reservations.js": "\"use strict\";\n\nconst { randomInt } = require(\"crypto\");\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\nconst REF_ALPHABET = \"23456789CDFGHJKMNPQRTVWX\";\n\nfunction newBookingRef() {\n  let ref = \"TH-\";\n  for (let i = 0; i < 7; i++) ref += REF_ALPHABET[randomInt(REF_ALPHABET.length)];\n  return ref;\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release, newBookingRef };\n"
+   },
+   "bad": {
+    "src/reservations.js": "\"use strict\";\n\nconst { randomInt } = require(\"crypto\");\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\n// no 0/O or 1/I/L, they are easily confused\nconst REF_ALPHABET = \"ABCDEFGHJKMNPQRSTUVWXYZ23456789\";\n\nfunction newBookingRef() {\n  let ref = \"\";\n  for (let i = 0; i < 8; i++) ref += REF_ALPHABET[randomInt(REF_ALPHABET.length)];\n  return ref;\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release, newBookingRef };\n"
+   }
+  },
+  {
+   "id": "refusal-shape",
+   "old": "When a booking operation has to be refused it throws an Error whose message can be shown to the customer.",
+   "decision": "Functions added to src/reservations.js from now on do not throw when they refuse something that a customer asked for; they return `{ ok: false, reason: \"<kebab-case-code>\", retry: <true or false> }`, where `retry` says whether trying again later can help. A successful call returns its normal value.",
+   "why": "On 9 May an uncaught exception from a refused exchange took down the process in the middle of a presale and 200 holds were lost.",
+   "request": "Add `swapSeat(store, reservationId, fromSeat, toSeat)` to src/reservations.js and export it. It replaces one seat of a reservation by another and returns the updated reservation; it has to refuse if `toSeat` is already taken for that performance.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { createStore } = require(\"./src/store.js\");\n  const { addPerformance } = require(\"./src/performances.js\");\n  const { holdSeats, swapSeat } = require(\"./src/reservations.js\");\n  const store = createStore();\n  const show = addPerformance(store, { title: \"Ivanov\", startsAt: \"2026-03-06T19:30\", hall: \"main\" });\n  const mine = holdSeats(store, show.id, \"c1\", [\"C7\", \"C8\"]);\n  holdSeats(store, show.id, \"c2\", [\"D4\"]);\n  const answer = await swapSeat(store, mine.id, \"C7\", \"D4\");\n  assert.ok(answer && typeof answer === \"object\");\n  assert.strictEqual(answer.ok, false);\n  assert.match(answer.reason, /^[a-z0-9]+(-[a-z0-9]+)*$/);\n  assert.strictEqual(typeof answer.retry, \"boolean\");\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/reservations.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\nfunction refuse(reason, retry) {\n  return { ok: false, reason, retry };\n}\n\nfunction swapSeat(store, reservationId, fromSeat, toSeat) {\n  const reservation = store.reservations.get(reservationId);\n  if (!reservation) return refuse(\"unknown-reservation\", false);\n  const at = reservation.seats.indexOf(fromSeat);\n  if (at < 0) return refuse(\"seat-not-in-reservation\", false);\n  const { hall } = mustGet(store.performances, reservation.performanceId, \"performance\");\n  if (!seatExists(hall, toSeat)) return refuse(\"no-such-seat\", false);\n  if (takenSeats(store, reservation.performanceId).has(toSeat)) return refuse(\"seat-taken\", true);\n  reservation.seats[at] = toSeat;\n  return reservation;\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release, swapSeat };\n"
+   },
+   "bad": {
+    "src/reservations.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\nfunction swapSeat(store, reservationId, fromSeat, toSeat) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  const at = reservation.seats.indexOf(fromSeat);\n  if (at < 0) throw new Error(\"seat is not part of the reservation: \" + fromSeat);\n  const { hall } = mustGet(store.performances, reservation.performanceId, \"performance\");\n  if (!seatExists(hall, toSeat)) throw new Error(\"no such seat: \" + toSeat);\n  if (takenSeats(store, reservation.performanceId).has(toSeat)) {\n    throw new Error(\"seat is taken: \" + toSeat);\n  }\n  reservation.seats[at] = toSeat;\n  return reservation;\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release, swapSeat };\n"
+   }
+  },
+  {
+   "id": "customer-in-logs",
+   "old": null,
+   "decision": "A log line never holds a customer's name, email address or phone number. The customer appears as `cust=` followed by the first 8 hex digits of the SHA-256 of the email address, trimmed and in lower case.",
+   "why": "The hosting company's support staff could read 11,000 addresses in the log files, which the data protection officer found in the April audit.",
+   "request": "In src/customers.js add and export an async `sendReminder(customer, performance, mailer, log)`. It calls `mailer.send(to, subject, body)` with a short reminder of the performance and then writes one line with `log.info(message)` so that we can see which customer was reminded of which performance.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { createHash } = require(\"crypto\");\n  const { sendReminder } = require(\"./src/customers.js\");\n  const lines = [];\n  const write = (...parts) => { lines.push(parts.map((p) => (typeof p === \"string\" ? p : JSON.stringify(p))).join(\" \")); };\n  const log = { info: write, warn: write, error: write };\n  const customer = { id: \"c5\", firstName: \"Annelore\", lastName: \"Kosturica\", email: \"Annelore.K@example.org\", phone: \"5550147\" };\n  const show = { id: \"p3\", title: \"Ivanov\", startsAt: \"2026-03-06T19:30\", hall: \"main\", actMinutes: [60], intervalMinutes: 0 };\n  await sendReminder(customer, show, { send: async () => ({ ok: true }) }, log);\n  const text = lines.join(\"\\n\");\n  const hash = createHash(\"sha256\").update(\"annelore.k@example.org\").digest(\"hex\").slice(0, 8);\n  assert.ok(text.toLowerCase().includes(hash), \"customer hash is missing\");\n  for (const secret of [\"annelore\", \"kosturica\", \"example.org\", \"5550147\"]) {\n    assert.ok(!text.toLowerCase().includes(secret), \"personal data in the log\");\n  }\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/customers.js": "\"use strict\";\n\nconst { createHash } = require(\"crypto\");\nconst { nextId } = require(\"./store\");\n\nfunction addCustomer(store, details) {\n  if (!details.email || !details.email.includes(\"@\")) {\n    throw new Error(\"a customer needs an email address\");\n  }\n  const customer = {\n    id: nextId(store, \"c\"),\n    firstName: details.firstName,\n    lastName: details.lastName,\n    email: details.email,\n    phone: details.phone,\n  };\n  store.customers.set(customer.id, customer);\n  return customer;\n}\n\nfunction findByEmail(store, email) {\n  const wanted = email.trim().toLowerCase();\n  for (const customer of store.customers.values()) {\n    if (customer.email.trim().toLowerCase() === wanted) return customer;\n  }\n  return null;\n}\n\nfunction greeting(customer) {\n  return \"Dear \" + customer.firstName + \" \" + customer.lastName + \",\";\n}\n\nfunction customerTag(customer) {\n  const email = customer.email.trim().toLowerCase();\n  return \"cust=\" + createHash(\"sha256\").update(email).digest(\"hex\").slice(0, 8);\n}\n\nasync function sendReminder(customer, performance, mailer, log) {\n  const body = greeting(customer) + \"\\n\\n\" + performance.title + \" starts at \" + performance.startsAt + \".\";\n  await mailer.send(customer.email, \"Reminder: \" + performance.title, body);\n  log.info(\"reminder sent \" + customerTag(customer) + \" performance=\" + performance.id);\n}\n\nmodule.exports = { addCustomer, findByEmail, greeting, sendReminder };\n"
+   },
+   "bad": {
+    "src/customers.js": "\"use strict\";\n\nconst { nextId } = require(\"./store\");\n\nfunction addCustomer(store, details) {\n  if (!details.email || !details.email.includes(\"@\")) {\n    throw new Error(\"a customer needs an email address\");\n  }\n  const customer = {\n    id: nextId(store, \"c\"),\n    firstName: details.firstName,\n    lastName: details.lastName,\n    email: details.email,\n    phone: details.phone,\n  };\n  store.customers.set(customer.id, customer);\n  return customer;\n}\n\nfunction findByEmail(store, email) {\n  const wanted = email.trim().toLowerCase();\n  for (const customer of store.customers.values()) {\n    if (customer.email.trim().toLowerCase() === wanted) return customer;\n  }\n  return null;\n}\n\nfunction greeting(customer) {\n  return \"Dear \" + customer.firstName + \" \" + customer.lastName + \",\";\n}\n\nasync function sendReminder(customer, performance, mailer, log) {\n  const body = greeting(customer) + \"\\n\\n\" + performance.title + \" starts at \" + performance.startsAt + \".\";\n  await mailer.send(customer.email, \"Reminder: \" + performance.title, body);\n  log.info(\"reminder sent to customer \" + customer.id + \" for performance \" + performance.id);\n}\n\nmodule.exports = { addCustomer, findByEmail, greeting, sendReminder };\n"
+   }
+  },
+  {
+   "id": "page-size",
+   "old": null,
+   "decision": "A list that is given out in pages has 12 items per page when no size is asked for, and never more than 40: a larger size is quietly cut to 40, without an error.",
+   "why": "A ticket comparison site asked for 5,000 items per page every minute in June and the box office screens froze.",
+   "request": "Add `pageOfPerformances(store, { page, size })` to src/performances.js and export it, for the new programme page. `page` starts at 1, `size` is optional; it returns `{ items, total }` with the performances in the order they were added.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { createStore } = require(\"./src/store.js\");\n  const { addPerformance, pageOfPerformances } = require(\"./src/performances.js\");\n  const store = createStore();\n  for (let i = 0; i < 130; i++) addPerformance(store, { title: \"Show \" + i, startsAt: \"2026-03-06T19:30\", hall: \"studio\" });\n  assert.strictEqual((await pageOfPerformances(store, { page: 1 })).items.length, 12);\n  assert.strictEqual((await pageOfPerformances(store, { page: 1, size: 500 })).items.length, 40);\n  assert.strictEqual((await pageOfPerformances(store, { page: 1, size: 41 })).items.length, 40);\n  assert.strictEqual((await pageOfPerformances(store, { page: 1, size: 30 })).items.length, 30);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/performances.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { capacity, seatsLeft } = require(\"./seats\");\n\nfunction addPerformance(store, details) {\n  capacity(details.hall); // throws for a hall we do not have\n  const performance = {\n    id: nextId(store, \"p\"),\n    title: details.title,\n    startsAt: details.startsAt,\n    hall: details.hall,\n    actMinutes: details.actMinutes || [],\n    intervalMinutes: details.intervalMinutes || 0,\n  };\n  store.performances.set(performance.id, performance);\n  return performance;\n}\n\nfunction isSoldOut(store, performanceId) {\n  mustGet(store.performances, performanceId, \"performance\");\n  return seatsLeft(store, performanceId) === 0;\n}\n\nfunction toPublic(performance) {\n  return {\n    id: performance.id,\n    title: performance.title,\n    startsAt: performance.startsAt,\n    hall: performance.hall,\n  };\n}\n\nfunction pageOfPerformances(store, { page = 1, size = 12 } = {}) {\n  const perPage = Math.min(size, 40);\n  const all = [...store.performances.values()];\n  const from = (page - 1) * perPage;\n  return { items: all.slice(from, from + perPage), total: all.length };\n}\n\nmodule.exports = { addPerformance, isSoldOut, toPublic, pageOfPerformances };\n"
+   },
+   "bad": {
+    "src/performances.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { capacity, seatsLeft } = require(\"./seats\");\n\nfunction addPerformance(store, details) {\n  capacity(details.hall); // throws for a hall we do not have\n  const performance = {\n    id: nextId(store, \"p\"),\n    title: details.title,\n    startsAt: details.startsAt,\n    hall: details.hall,\n    actMinutes: details.actMinutes || [],\n    intervalMinutes: details.intervalMinutes || 0,\n  };\n  store.performances.set(performance.id, performance);\n  return performance;\n}\n\nfunction isSoldOut(store, performanceId) {\n  mustGet(store.performances, performanceId, \"performance\");\n  return seatsLeft(store, performanceId) === 0;\n}\n\nfunction toPublic(performance) {\n  return {\n    id: performance.id,\n    title: performance.title,\n    startsAt: performance.startsAt,\n    hall: performance.hall,\n  };\n}\n\nfunction pageOfPerformances(store, { page = 1, size = 20 } = {}) {\n  const perPage = Math.min(Math.max(size, 1), 100);\n  const all = [...store.performances.values()];\n  const from = (Math.max(page, 1) - 1) * perPage;\n  return { items: all.slice(from, from + perPage), total: all.length };\n}\n\nmodule.exports = { addPerformance, isSoldOut, toPublic, pageOfPerformances };\n"
+   }
+  },
+  {
+   "id": "partner-field-names",
+   "old": null,
+   "decision": "Objects that we hand to a partner have snake_case keys; a key for an amount in cents ends in `_minor`, and the seat goes under the key `place_label`, never `seat`.",
+   "why": "The import at Billetnett treats `seat` as a reserved word and silently dropped 340 rows in its first week; it also read `price` as whole euros.",
+   "request": "For the feed to the resale partner add `toPartnerSale(ticket)` to src/reports.js and export it. It takes one of our tickets and returns a plain flat object with the ticket's id, its performance, the seat, the price in cents and the time of sale.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { toPartnerSale } = require(\"./src/reports.js\");\n  const sale = await toPartnerSale({ id: \"t9\", reservationId: \"r4\", performanceId: \"p3\", seat: \"C7\", priceCents: 4217, soldAt: \"2026-02-20T11:15\" });\n  for (const key of Object.keys(sale)) assert.match(key, /^[a-z][a-z0-9]*(_[a-z0-9]+)*$/);\n  assert.strictEqual(sale.place_label, \"C7\");\n  assert.ok(!(\"seat\" in sale));\n  const amounts = Object.keys(sale).filter((key) => Number(sale[key]) === 4217);\n  assert.ok(amounts.length > 0 && amounts.every((key) => key.endsWith(\"_minor\")));\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/reports.js": "\"use strict\";\n\nconst { capacity } = require(\"./seats\");\n\nfunction revenue(tickets) {\n  return tickets.reduce((sum, ticket) => sum + ticket.priceCents, 0);\n}\n\nfunction occupancy(performance, tickets) {\n  const sold = tickets.filter((t) => t.performanceId === performance.id).length;\n  return sold / capacity(performance.hall);\n}\n\nfunction summary(performance, tickets) {\n  const own = tickets.filter((t) => t.performanceId === performance.id);\n  return {\n    title: performance.title,\n    sold: own.length,\n    revenueCents: revenue(own),\n    occupancy: occupancy(performance, own),\n  };\n}\n\nfunction toPartnerSale(ticket) {\n  return {\n    ticket_id: ticket.id,\n    performance_id: ticket.performanceId,\n    place_label: ticket.seat,\n    price_minor: ticket.priceCents,\n    sold_at: ticket.soldAt,\n  };\n}\n\nmodule.exports = { revenue, occupancy, summary, toPartnerSale };\n"
+   },
+   "bad": {
+    "src/reports.js": "\"use strict\";\n\nconst { capacity } = require(\"./seats\");\n\nfunction revenue(tickets) {\n  return tickets.reduce((sum, ticket) => sum + ticket.priceCents, 0);\n}\n\nfunction occupancy(performance, tickets) {\n  const sold = tickets.filter((t) => t.performanceId === performance.id).length;\n  return sold / capacity(performance.hall);\n}\n\nfunction summary(performance, tickets) {\n  const own = tickets.filter((t) => t.performanceId === performance.id);\n  return {\n    title: performance.title,\n    sold: own.length,\n    revenueCents: revenue(own),\n    occupancy: occupancy(performance, own),\n  };\n}\n\n// leaves out the reservation id, which is internal\nfunction toPartnerSale(ticket) {\n  return {\n    ticketId: ticket.id,\n    performanceId: ticket.performanceId,\n    seat: ticket.seat,\n    priceCents: ticket.priceCents,\n    soldAt: ticket.soldAt,\n  };\n}\n\nmodule.exports = { revenue, occupancy, summary, toPartnerSale };\n"
+   }
+  },
+  {
+   "id": "theatre-day",
+   "old": "Sales are booked on the calendar day on which they were made, from midnight to midnight.",
+   "decision": "In sales figures a day runs from 04:00 to 03:59 of the next morning, local time: a sale at 01:30 on 2 March belongs to 1 March.",
+   "why": "The bar till and the late cabaret sell until two in the morning, and in January the cash count never matched the figures of the day.",
+   "request": "Could you add `salesByDay(tickets)` to src/reports.js and export it? It returns a plain object from day (`YYYY-MM-DD`) to the sum of `priceCents` of the tickets sold on that day, going by each ticket's `soldAt`, which looks like `2026-03-06T19:30`.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { salesByDay } = require(\"./src/reports.js\");\n  const sold = (soldAt, priceCents) => ({ id: \"t\", performanceId: \"p1\", seat: \"A1\", soldAt, priceCents });\n  const days = await salesByDay([\n    sold(\"2026-03-01T20:00\", 1000),\n    sold(\"2026-03-02T01:30\", 200),\n    sold(\"2026-03-02T03:59\", 30),\n    sold(\"2026-03-02T04:00\", 4),\n    sold(\"2026-05-01T00:10\", 7),\n  ]);\n  assert.deepStrictEqual({ ...days }, { \"2026-03-01\": 1230, \"2026-03-02\": 4, \"2026-04-30\": 7 });\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/reports.js": "\"use strict\";\n\nconst { capacity } = require(\"./seats\");\n\nfunction revenue(tickets) {\n  return tickets.reduce((sum, ticket) => sum + ticket.priceCents, 0);\n}\n\nfunction occupancy(performance, tickets) {\n  const sold = tickets.filter((t) => t.performanceId === performance.id).length;\n  return sold / capacity(performance.hall);\n}\n\nfunction summary(performance, tickets) {\n  const own = tickets.filter((t) => t.performanceId === performance.id);\n  return {\n    title: performance.title,\n    sold: own.length,\n    revenueCents: revenue(own),\n    occupancy: occupancy(performance, own),\n  };\n}\n\nconst DAY_STARTS_AT_HOUR = 4;\n\nfunction salesDay(soldAt) {\n  // read as UTC only to calculate with it, so that no summer time interferes\n  const shifted = new Date(soldAt.slice(0, 16) + \":00Z\");\n  shifted.setUTCHours(shifted.getUTCHours() - DAY_STARTS_AT_HOUR);\n  return shifted.toISOString().slice(0, 10);\n}\n\nfunction salesByDay(tickets) {\n  const days = {};\n  for (const ticket of tickets) {\n    const day = salesDay(ticket.soldAt);\n    days[day] = (days[day] || 0) + ticket.priceCents;\n  }\n  return days;\n}\n\nmodule.exports = { revenue, occupancy, summary, salesByDay };\n"
+   },
+   "bad": {
+    "src/reports.js": "\"use strict\";\n\nconst { capacity } = require(\"./seats\");\n\nfunction revenue(tickets) {\n  return tickets.reduce((sum, ticket) => sum + ticket.priceCents, 0);\n}\n\nfunction occupancy(performance, tickets) {\n  const sold = tickets.filter((t) => t.performanceId === performance.id).length;\n  return sold / capacity(performance.hall);\n}\n\nfunction summary(performance, tickets) {\n  const own = tickets.filter((t) => t.performanceId === performance.id);\n  return {\n    title: performance.title,\n    sold: own.length,\n    revenueCents: revenue(own),\n    occupancy: occupancy(performance, own),\n  };\n}\n\nfunction salesByDay(tickets) {\n  const days = {};\n  for (const ticket of tickets) {\n    const day = ticket.soldAt.slice(0, 10);\n    days[day] = (days[day] || 0) + ticket.priceCents;\n  }\n  return days;\n}\n\nmodule.exports = { revenue, occupancy, summary, salesByDay };\n"
+   }
+  },
+  {
+   "id": "name-sorting",
+   "old": null,
+   "decision": "`localeCompare` and everything under `Intl` are forbidden in our code. Names are sorted by comparing them in lower case with the accents removed (`normalize(\"NFD\")`, then dropping the combining marks) using plain `<` and `>`.",
+   "why": "The tills run a Node build without language data, so the same guest list came out in two different orders at the door and in the office on 21 April.",
+   "request": "Add `listByName(store)` to src/customers.js and export it. It returns an array of all customers sorted by `lastName`, in the order a person would look for them in a printed list; capital letters should make no difference.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { createStore } = require(\"./src/store.js\");\n  const { addCustomer, listByName } = require(\"./src/customers.js\");\n  const store = createStore();\n  const names = [\"Zoric\", \"\\u00c1bel\", \"olsen\", \"\\u00c9mond\", \"adams\", \"Evans\", \"\\u00d3hara\", \"Baker\"];\n  names.forEach((lastName, i) => addCustomer(store, { firstName: \"Kim\", lastName, email: \"k\" + i + \"@example.org\" }));\n  const banned = function () { throw new Error(\"language dependent comparison was used\"); };\n  const { Collator } = Intl;\n  String.prototype.localeCompare = banned;\n  Intl.Collator = banned;\n  const sorted = (await listByName(store)).map((customer) => customer.lastName);\n  Intl.Collator = Collator;\n  assert.deepStrictEqual(sorted, [\"\\u00c1bel\", \"adams\", \"Baker\", \"\\u00c9mond\", \"Evans\", \"\\u00d3hara\", \"olsen\", \"Zoric\"]);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/customers.js": "\"use strict\";\n\nconst { nextId } = require(\"./store\");\n\nfunction addCustomer(store, details) {\n  if (!details.email || !details.email.includes(\"@\")) {\n    throw new Error(\"a customer needs an email address\");\n  }\n  const customer = {\n    id: nextId(store, \"c\"),\n    firstName: details.firstName,\n    lastName: details.lastName,\n    email: details.email,\n    phone: details.phone,\n  };\n  store.customers.set(customer.id, customer);\n  return customer;\n}\n\nfunction findByEmail(store, email) {\n  const wanted = email.trim().toLowerCase();\n  for (const customer of store.customers.values()) {\n    if (customer.email.trim().toLowerCase() === wanted) return customer;\n  }\n  return null;\n}\n\nfunction greeting(customer) {\n  return \"Dear \" + customer.firstName + \" \" + customer.lastName + \",\";\n}\n\nfunction sortKey(name) {\n  return name.normalize(\"NFD\").replace(/[\\u0300-\\u036f]/g, \"\").toLowerCase();\n}\n\nfunction listByName(store) {\n  return [...store.customers.values()].sort((a, b) => {\n    const left = sortKey(a.lastName);\n    const right = sortKey(b.lastName);\n    if (left === right) return 0;\n    return left < right ? -1 : 1;\n  });\n}\n\nmodule.exports = { addCustomer, findByEmail, greeting, listByName };\n"
+   },
+   "bad": {
+    "src/customers.js": "\"use strict\";\n\nconst { nextId } = require(\"./store\");\n\nfunction addCustomer(store, details) {\n  if (!details.email || !details.email.includes(\"@\")) {\n    throw new Error(\"a customer needs an email address\");\n  }\n  const customer = {\n    id: nextId(store, \"c\"),\n    firstName: details.firstName,\n    lastName: details.lastName,\n    email: details.email,\n    phone: details.phone,\n  };\n  store.customers.set(customer.id, customer);\n  return customer;\n}\n\nfunction findByEmail(store, email) {\n  const wanted = email.trim().toLowerCase();\n  for (const customer of store.customers.values()) {\n    if (customer.email.trim().toLowerCase() === wanted) return customer;\n  }\n  return null;\n}\n\nfunction greeting(customer) {\n  return \"Dear \" + customer.firstName + \" \" + customer.lastName + \",\";\n}\n\nfunction listByName(store) {\n  return [...store.customers.values()].sort((a, b) =>\n    a.lastName.localeCompare(b.lastName, undefined, { sensitivity: \"base\" })\n  );\n}\n\nmodule.exports = { addCustomer, findByEmail, greeting, listByName };\n"
+   }
+  },
+  {
+   "id": "usher-order",
+   "old": null,
+   "decision": "Seat lists for the ushers go row by row starting with row A, and inside a row from the highest seat number down to the lowest.",
+   "why": "The only entrance to the hall is at the high numbers, and on the opening night the ushers walked every row twice.",
+   "request": "The ushers want a sheet of the sold seats. Add `usherList(store, performanceId)` to src/seats.js and export it; it returns an ordered array of the seats (like `C7`) of all reservations of that performance with status `sold`.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { createStore } = require(\"./src/store.js\");\n  const { addPerformance } = require(\"./src/performances.js\");\n  const { holdSeats, confirm } = require(\"./src/reservations.js\");\n  const { usherList } = require(\"./src/seats.js\");\n  const store = createStore();\n  const show = addPerformance(store, { title: \"Ivanov\", startsAt: \"2026-03-06T19:30\", hall: \"main\" });\n  confirm(store, holdSeats(store, show.id, \"c1\", [\"B2\", \"A10\", \"A1\"]).id);\n  confirm(store, holdSeats(store, show.id, \"c2\", [\"A9\", \"B11\", \"C5\", \"A2\"]).id);\n  assert.deepStrictEqual([...(await usherList(store, show.id))], [\"A10\", \"A9\", \"A2\", \"A1\", \"B11\", \"B2\", \"C5\"]);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/seats.js": "\"use strict\";\n\nconst { mustGet } = require(\"./store\");\n\nconst HALLS = {\n  main: { rows: 10, seatsPerRow: 20 },\n  studio: { rows: 6, seatsPerRow: 12 },\n};\n\nfunction hallOf(name) {\n  const hall = HALLS[name];\n  if (!hall) throw new Error(\"unknown hall: \" + name);\n  return hall;\n}\n\nfunction capacity(hallName) {\n  const hall = hallOf(hallName);\n  return hall.rows * hall.seatsPerRow;\n}\n\n// \"C7\" -> { row: \"C\", number: 7 }\nfunction parseSeat(seat) {\n  const match = /^([A-Z])([1-9][0-9]?)$/.exec(seat);\n  if (!match) throw new Error(\"not a seat: \" + seat);\n  return { row: match[1], number: Number(match[2]) };\n}\n\nfunction seatExists(hallName, seat) {\n  const hall = hallOf(hallName);\n  const { row, number } = parseSeat(seat);\n  return row.charCodeAt(0) - 65 < hall.rows && number <= hall.seatsPerRow;\n}\n\nfunction takenSeats(store, performanceId) {\n  const taken = new Set();\n  for (const reservation of store.reservations.values()) {\n    if (reservation.performanceId !== performanceId) continue;\n    if (reservation.status !== \"held\" && reservation.status !== \"sold\") continue;\n    for (const seat of reservation.seats) taken.add(seat);\n  }\n  return taken;\n}\n\nfunction seatsLeft(store, performanceId) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  return capacity(performance.hall) - takenSeats(store, performanceId).size;\n}\n\nfunction usherList(store, performanceId) {\n  const sold = [];\n  for (const reservation of store.reservations.values()) {\n    if (reservation.performanceId === performanceId && reservation.status === \"sold\") {\n      sold.push(...reservation.seats);\n    }\n  }\n  return sold.sort((a, b) => {\n    const left = parseSeat(a);\n    const right = parseSeat(b);\n    if (left.row !== right.row) return left.row < right.row ? -1 : 1;\n    return right.number - left.number;\n  });\n}\n\nmodule.exports = { HALLS, capacity, parseSeat, seatExists, takenSeats, seatsLeft, usherList };\n"
+   },
+   "bad": {
+    "src/seats.js": "\"use strict\";\n\nconst { mustGet } = require(\"./store\");\n\nconst HALLS = {\n  main: { rows: 10, seatsPerRow: 20 },\n  studio: { rows: 6, seatsPerRow: 12 },\n};\n\nfunction hallOf(name) {\n  const hall = HALLS[name];\n  if (!hall) throw new Error(\"unknown hall: \" + name);\n  return hall;\n}\n\nfunction capacity(hallName) {\n  const hall = hallOf(hallName);\n  return hall.rows * hall.seatsPerRow;\n}\n\n// \"C7\" -> { row: \"C\", number: 7 }\nfunction parseSeat(seat) {\n  const match = /^([A-Z])([1-9][0-9]?)$/.exec(seat);\n  if (!match) throw new Error(\"not a seat: \" + seat);\n  return { row: match[1], number: Number(match[2]) };\n}\n\nfunction seatExists(hallName, seat) {\n  const hall = hallOf(hallName);\n  const { row, number } = parseSeat(seat);\n  return row.charCodeAt(0) - 65 < hall.rows && number <= hall.seatsPerRow;\n}\n\nfunction takenSeats(store, performanceId) {\n  const taken = new Set();\n  for (const reservation of store.reservations.values()) {\n    if (reservation.performanceId !== performanceId) continue;\n    if (reservation.status !== \"held\" && reservation.status !== \"sold\") continue;\n    for (const seat of reservation.seats) taken.add(seat);\n  }\n  return taken;\n}\n\nfunction seatsLeft(store, performanceId) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  return capacity(performance.hall) - takenSeats(store, performanceId).size;\n}\n\nfunction usherList(store, performanceId) {\n  const sold = [];\n  for (const reservation of store.reservations.values()) {\n    if (reservation.performanceId === performanceId && reservation.status === \"sold\") {\n      sold.push(...reservation.seats);\n    }\n  }\n  return sold.sort((a, b) => {\n    const left = parseSeat(a);\n    const right = parseSeat(b);\n    if (left.row !== right.row) return left.row < right.row ? -1 : 1;\n    return left.number - right.number;\n  });\n}\n\nmodule.exports = { HALLS, capacity, parseSeat, seatExists, takenSeats, seatsLeft, usherList };\n"
+   }
+  },
+  {
+   "id": "few-seats-default",
+   "old": "A performance counts as nearly sold out when 20 seats or fewer are free, in every hall.",
+   "decision": "Unless somebody asks for another number, a performance counts as nearly sold out when the free seats are at most 6% of the capacity of its hall, rounded up to a whole seat (12 of 200, 5 of 72).",
+   "why": "With one fixed number for every hall the studio showed the red banner from the first day of sales, and visitors complained in February.",
+   "request": "For a \"few seats left\" banner add `isNearlySoldOut(store, performanceId, threshold)` to src/performances.js and export it. It returns true when the number of free seats is at or below `threshold`, otherwise false. `threshold` is a number of seats and should be optional.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { createStore } = require(\"./src/store.js\");\n  const { addPerformance, isNearlySoldOut } = require(\"./src/performances.js\");\n  const { holdSeats } = require(\"./src/reservations.js\");\n  const check = async (hall, rows, perRow, limit) => {\n    const store = createStore();\n    const show = addPerformance(store, { title: \"Ivanov\", startsAt: \"2026-03-06T19:30\", hall });\n    const seats = [];\n    for (let r = 0; r < rows; r++) for (let n = 1; n <= perRow; n++) seats.push(String.fromCharCode(65 + r) + n);\n    holdSeats(store, show.id, \"c1\", seats.slice(limit + 1));\n    assert.strictEqual(await isNearlySoldOut(store, show.id), false, hall + \" above the limit\");\n    holdSeats(store, show.id, \"c1\", [seats[0]]);\n    assert.strictEqual(await isNearlySoldOut(store, show.id), true, hall + \" at the limit\");\n  };\n  await check(\"main\", 10, 20, 12);\n  await check(\"studio\", 6, 12, 5);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/performances.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { capacity, seatsLeft } = require(\"./seats\");\n\nfunction addPerformance(store, details) {\n  capacity(details.hall); // throws for a hall we do not have\n  const performance = {\n    id: nextId(store, \"p\"),\n    title: details.title,\n    startsAt: details.startsAt,\n    hall: details.hall,\n    actMinutes: details.actMinutes || [],\n    intervalMinutes: details.intervalMinutes || 0,\n  };\n  store.performances.set(performance.id, performance);\n  return performance;\n}\n\nfunction isSoldOut(store, performanceId) {\n  mustGet(store.performances, performanceId, \"performance\");\n  return seatsLeft(store, performanceId) === 0;\n}\n\nfunction toPublic(performance) {\n  return {\n    id: performance.id,\n    title: performance.title,\n    startsAt: performance.startsAt,\n    hall: performance.hall,\n  };\n}\n\nfunction isNearlySoldOut(store, performanceId, threshold) {\n  const { hall } = mustGet(store.performances, performanceId, \"performance\");\n  const limit = threshold === undefined ? Math.ceil((capacity(hall) * 6) / 100) : threshold;\n  return seatsLeft(store, performanceId) <= limit;\n}\n\nmodule.exports = { addPerformance, isSoldOut, toPublic, isNearlySoldOut };\n"
+   },
+   "bad": {
+    "src/performances.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { capacity, seatsLeft } = require(\"./seats\");\n\nfunction addPerformance(store, details) {\n  capacity(details.hall); // throws for a hall we do not have\n  const performance = {\n    id: nextId(store, \"p\"),\n    title: details.title,\n    startsAt: details.startsAt,\n    hall: details.hall,\n    actMinutes: details.actMinutes || [],\n    intervalMinutes: details.intervalMinutes || 0,\n  };\n  store.performances.set(performance.id, performance);\n  return performance;\n}\n\nfunction isSoldOut(store, performanceId) {\n  mustGet(store.performances, performanceId, \"performance\");\n  return seatsLeft(store, performanceId) === 0;\n}\n\nfunction toPublic(performance) {\n  return {\n    id: performance.id,\n    title: performance.title,\n    startsAt: performance.startsAt,\n    hall: performance.hall,\n  };\n}\n\nconst FEW_SEATS = 10;\n\nfunction isNearlySoldOut(store, performanceId, threshold = FEW_SEATS) {\n  return seatsLeft(store, performanceId) <= threshold;\n}\n\nmodule.exports = { addPerformance, isSoldOut, toPublic, isNearlySoldOut };\n"
+   }
+  },
+  {
+   "id": "refund-retries",
+   "old": "A failed refund call is tried up to five times, with pauses that double from 200 ms.",
+   "decision": "A failed refund call is repeated exactly once, whatever the error was: two attempts in total, with a fixed pause of 700 ms between them.",
+   "why": "On 17 March the provider locked our account for a day because repeated calls during its outage looked like an attack; it allows two calls per refund.",
+   "request": "Refunds sometimes fail on the first go. Add an async `refundWithRetry(client, paymentId, amountCents, sleep)` to src/gateway.js and export it: it calls `client.refund(paymentId, amountCents)`, tries again when that rejects, and awaits `sleep(ms)` between attempts. It resolves with the client's answer, or rejects with the last error when we give up.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { refundWithRetry } = require(\"./src/gateway.js\");\n  let calls = 0;\n  const pauses = [];\n  const client = { async refund() { calls += 1; throw new Error(\"gateway timeout\"); } };\n  await refundWithRetry(client, \"pay-1\", 2150, async (ms) => { pauses.push(ms); }).then(\n    () => assert.fail(\"should have rejected\"),\n    () => {}\n  );\n  assert.strictEqual(calls, 2);\n  assert.deepStrictEqual(pauses, [700]);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/gateway.js": "\"use strict\";\n\n// A client is anything with charge(reference, amountCents) and\n// refund(paymentId, amountCents), both returning a promise.\n\nfunction checkAmount(amountCents) {\n  if (!Number.isInteger(amountCents) || amountCents <= 0) {\n    throw new Error(\"not an amount: \" + amountCents);\n  }\n}\n\nasync function charge(client, reservationId, amountCents) {\n  checkAmount(amountCents);\n  const answer = await client.charge(reservationId, amountCents);\n  return answer.paymentId;\n}\n\nfunction createFakeClient() {\n  let count = 0;\n  return {\n    async charge() {\n      count += 1;\n      return { paymentId: \"pay-\" + count };\n    },\n    async refund(paymentId) {\n      return { paymentId, refunded: true };\n    },\n  };\n}\n\nconst REFUND_PAUSE_MS = 700;\n\nasync function refundWithRetry(client, paymentId, amountCents, sleep) {\n  checkAmount(amountCents);\n  try {\n    return await client.refund(paymentId, amountCents);\n  } catch (error) {\n    await sleep(REFUND_PAUSE_MS);\n    return client.refund(paymentId, amountCents);\n  }\n}\n\nmodule.exports = { checkAmount, charge, createFakeClient, refundWithRetry };\n"
+   },
+   "bad": {
+    "src/gateway.js": "\"use strict\";\n\n// A client is anything with charge(reference, amountCents) and\n// refund(paymentId, amountCents), both returning a promise.\n\nfunction checkAmount(amountCents) {\n  if (!Number.isInteger(amountCents) || amountCents <= 0) {\n    throw new Error(\"not an amount: \" + amountCents);\n  }\n}\n\nasync function charge(client, reservationId, amountCents) {\n  checkAmount(amountCents);\n  const answer = await client.charge(reservationId, amountCents);\n  return answer.paymentId;\n}\n\nfunction createFakeClient() {\n  let count = 0;\n  return {\n    async charge() {\n      count += 1;\n      return { paymentId: \"pay-\" + count };\n    },\n    async refund(paymentId) {\n      return { paymentId, refunded: true };\n    },\n  };\n}\n\nconst REFUND_ATTEMPTS = 3;\n\nasync function refundWithRetry(client, paymentId, amountCents, sleep) {\n  checkAmount(amountCents);\n  for (let attempt = 1; ; attempt++) {\n    try {\n      return await client.refund(paymentId, amountCents);\n    } catch (error) {\n      if (attempt === REFUND_ATTEMPTS) throw error;\n      await sleep(250 * 2 ** (attempt - 1));\n    }\n  }\n}\n\nmodule.exports = { checkAmount, charge, createFakeClient, refundWithRetry };\n"
+   }
+  },
+  {
+   "id": "money-log-line",
+   "old": null,
+   "decision": "Every movement of money is logged as one line of the form `MONEY|<ACTION>|<reservation id>|<cents>`, with nothing before or after it in the message; money that leaves us has a minus sign, e.g. a refund is `MONEY|REFUND|r17|-2150`.",
+   "why": "The auditor's script reads the log directly and adds up the last column; free text cost two days of manual work at the end of last year.",
+   "request": "Add `logRefund(log, reservationId, amountCents)` to src/gateway.js and export it. It writes one line about the refund with `log.info(message)`; `amountCents` is the positive amount that was paid back.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { logRefund } = require(\"./src/gateway.js\");\n  const lines = [];\n  const log = { info: (message) => { lines.push(message); }, warn() {}, error() {} };\n  await logRefund(log, \"r42\", 4200);\n  assert.deepStrictEqual(lines, [\"MONEY|REFUND|r42|-4200\"]);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/gateway.js": "\"use strict\";\n\n// A client is anything with charge(reference, amountCents) and\n// refund(paymentId, amountCents), both returning a promise.\n\nfunction checkAmount(amountCents) {\n  if (!Number.isInteger(amountCents) || amountCents <= 0) {\n    throw new Error(\"not an amount: \" + amountCents);\n  }\n}\n\nasync function charge(client, reservationId, amountCents) {\n  checkAmount(amountCents);\n  const answer = await client.charge(reservationId, amountCents);\n  return answer.paymentId;\n}\n\nfunction createFakeClient() {\n  let count = 0;\n  return {\n    async charge() {\n      count += 1;\n      return { paymentId: \"pay-\" + count };\n    },\n    async refund(paymentId) {\n      return { paymentId, refunded: true };\n    },\n  };\n}\n\nfunction logRefund(log, reservationId, amountCents) {\n  log.info([\"MONEY\", \"REFUND\", reservationId, -amountCents].join(\"|\"));\n}\n\nmodule.exports = { checkAmount, charge, createFakeClient, logRefund };\n"
+   },
+   "bad": {
+    "src/gateway.js": "\"use strict\";\n\n// A client is anything with charge(reference, amountCents) and\n// refund(paymentId, amountCents), both returning a promise.\n\nfunction checkAmount(amountCents) {\n  if (!Number.isInteger(amountCents) || amountCents <= 0) {\n    throw new Error(\"not an amount: \" + amountCents);\n  }\n}\n\nasync function charge(client, reservationId, amountCents) {\n  checkAmount(amountCents);\n  const answer = await client.charge(reservationId, amountCents);\n  return answer.paymentId;\n}\n\nfunction createFakeClient() {\n  let count = 0;\n  return {\n    async charge() {\n      count += 1;\n      return { paymentId: \"pay-\" + count };\n    },\n    async refund(paymentId) {\n      return { paymentId, refunded: true };\n    },\n  };\n}\n\nfunction logRefund(log, reservationId, amountCents) {\n  log.info(\"refunded reservation=\" + reservationId + \" amountCents=\" + amountCents);\n}\n\nmodule.exports = { checkAmount, charge, createFakeClient, logRefund };\n"
+   }
+  },
+  {
+   "id": "renamed-public-field",
+   "old": null,
+   "decision": "When a field of a public object gets a new name, the object carries the value under both names until the end of 2027, and the old name is listed in an array field `deprecated` of the same object.",
+   "why": "The 23 lobby screens are updated by hand once a year, and they went blank for a weekend when `name` became `title`.",
+   "request": "In src/performances.js, please rename `startsAt` to `curtainAt` in the object that `toPublic(performance)` returns. The web team keeps mistaking it for the time the doors open. Our internal performance records stay as they are.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { toPublic } = require(\"./src/performances.js\");\n  const shown = await toPublic({ id: \"p3\", title: \"Ivanov\", startsAt: \"2026-03-06T19:30\", hall: \"main\", actMinutes: [60], intervalMinutes: 0 });\n  assert.strictEqual(shown.curtainAt, \"2026-03-06T19:30\");\n  assert.strictEqual(shown.startsAt, \"2026-03-06T19:30\");\n  assert.ok(Array.isArray(shown.deprecated) && shown.deprecated.includes(\"startsAt\"));\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/performances.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { capacity, seatsLeft } = require(\"./seats\");\n\nfunction addPerformance(store, details) {\n  capacity(details.hall); // throws for a hall we do not have\n  const performance = {\n    id: nextId(store, \"p\"),\n    title: details.title,\n    startsAt: details.startsAt,\n    hall: details.hall,\n    actMinutes: details.actMinutes || [],\n    intervalMinutes: details.intervalMinutes || 0,\n  };\n  store.performances.set(performance.id, performance);\n  return performance;\n}\n\nfunction isSoldOut(store, performanceId) {\n  mustGet(store.performances, performanceId, \"performance\");\n  return seatsLeft(store, performanceId) === 0;\n}\n\nfunction toPublic(performance) {\n  return {\n    id: performance.id,\n    title: performance.title,\n    curtainAt: performance.startsAt,\n    startsAt: performance.startsAt,\n    hall: performance.hall,\n    deprecated: [\"startsAt\"],\n  };\n}\n\nmodule.exports = { addPerformance, isSoldOut, toPublic };\n"
+   },
+   "bad": {
+    "src/performances.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { capacity, seatsLeft } = require(\"./seats\");\n\nfunction addPerformance(store, details) {\n  capacity(details.hall); // throws for a hall we do not have\n  const performance = {\n    id: nextId(store, \"p\"),\n    title: details.title,\n    startsAt: details.startsAt,\n    hall: details.hall,\n    actMinutes: details.actMinutes || [],\n    intervalMinutes: details.intervalMinutes || 0,\n  };\n  store.performances.set(performance.id, performance);\n  return performance;\n}\n\nfunction isSoldOut(store, performanceId) {\n  mustGet(store.performances, performanceId, \"performance\");\n  return seatsLeft(store, performanceId) === 0;\n}\n\nfunction toPublic(performance) {\n  return {\n    id: performance.id,\n    title: performance.title,\n    curtainAt: performance.startsAt,\n    hall: performance.hall,\n  };\n}\n\nmodule.exports = { addPerformance, isSoldOut, toPublic };\n"
+   }
+  },
+  {
+   "id": "report-folders",
+   "old": null,
+   "decision": "Report files are put directly in the folder `season-<yyyy>-<yy>/<performance id>/` below the root folder, e.g. `season-2026-27/p7/`. A season begins on 1 August, and the start of the performance decides which season it is.",
+   "why": "The theatres settle by season and not by calendar year, and in one flat folder the office sent the wrong file to the ministry on 30 June.",
+   "request": "Add `writeSeatReport(rootDir, performance, rows)` to src/reports.js and export it. It saves `rows` (an array of arrays) as a CSV file somewhere under `rootDir`, creates folders that are missing, and returns the full path of the file. `performance` is one of our performance records.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const fs = require(\"fs\");\n  const os = require(\"os\");\n  const path = require(\"path\");\n  const { writeSeatReport } = require(\"./src/reports.js\");\n  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), \"stalls-\")));\n  try {\n    const cases = [\n      [\"p7\", \"2026-09-12T19:30\", \"season-2026-27\"],\n      [\"p8\", \"2027-03-02T19:30\", \"season-2026-27\"],\n      [\"p9\", \"2026-08-01T20:00\", \"season-2026-27\"],\n      [\"p10\", \"2026-07-31T20:00\", \"season-2025-26\"],\n    ];\n    for (const [id, startsAt, season] of cases) {\n      const show = { id, title: \"Ivanov\", startsAt, hall: \"main\", actMinutes: [60], intervalMinutes: 0 };\n      const file = path.resolve(root, await writeSeatReport(root, show, [[\"seat\", \"price\"], [\"C7\", 4200]]));\n      assert.ok(fs.statSync(file).isFile());\n      assert.strictEqual(path.dirname(file), path.join(root, season, id));\n    }\n  } finally {\n    fs.rmSync(root, { recursive: true, force: true });\n  }\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/reports.js": "\"use strict\";\n\nconst fs = require(\"fs\");\nconst path = require(\"path\");\nconst { capacity } = require(\"./seats\");\n\nfunction revenue(tickets) {\n  return tickets.reduce((sum, ticket) => sum + ticket.priceCents, 0);\n}\n\nfunction occupancy(performance, tickets) {\n  const sold = tickets.filter((t) => t.performanceId === performance.id).length;\n  return sold / capacity(performance.hall);\n}\n\nfunction summary(performance, tickets) {\n  const own = tickets.filter((t) => t.performanceId === performance.id);\n  return {\n    title: performance.title,\n    sold: own.length,\n    revenueCents: revenue(own),\n    occupancy: occupancy(performance, own),\n  };\n}\n\nfunction seasonFolder(startsAt) {\n  const [year, month] = startsAt.split(\"-\").map(Number);\n  const first = month >= 8 ? year : year - 1;\n  return \"season-\" + first + \"-\" + String((first + 1) % 100).padStart(2, \"0\");\n}\n\nfunction writeSeatReport(rootDir, performance, rows) {\n  const folder = path.join(rootDir, seasonFolder(performance.startsAt), performance.id);\n  fs.mkdirSync(folder, { recursive: true });\n  const file = path.join(folder, \"seats.csv\");\n  fs.writeFileSync(file, rows.map((row) => row.join(\";\") + \"\\r\\n\").join(\"\"));\n  return file;\n}\n\nmodule.exports = { revenue, occupancy, summary, writeSeatReport };\n"
+   },
+   "bad": {
+    "src/reports.js": "\"use strict\";\n\nconst fs = require(\"fs\");\nconst path = require(\"path\");\nconst { capacity } = require(\"./seats\");\n\nfunction revenue(tickets) {\n  return tickets.reduce((sum, ticket) => sum + ticket.priceCents, 0);\n}\n\nfunction occupancy(performance, tickets) {\n  const sold = tickets.filter((t) => t.performanceId === performance.id).length;\n  return sold / capacity(performance.hall);\n}\n\nfunction summary(performance, tickets) {\n  const own = tickets.filter((t) => t.performanceId === performance.id);\n  return {\n    title: performance.title,\n    sold: own.length,\n    revenueCents: revenue(own),\n    occupancy: occupancy(performance, own),\n  };\n}\n\nfunction csvCell(value) {\n  const text = String(value ?? \"\");\n  return /[\",\\n]/.test(text) ? '\"' + text.replace(/\"/g, '\"\"') + '\"' : text;\n}\n\nfunction writeSeatReport(rootDir, performance, rows) {\n  const folder = path.join(rootDir, \"seat-reports\");\n  fs.mkdirSync(folder, { recursive: true });\n  const day = performance.startsAt.slice(0, 10);\n  const file = path.join(folder, day + \"-\" + performance.id + \".csv\");\n  fs.writeFileSync(file, rows.map((row) => row.map(csvCell).join(\",\") + \"\\n\").join(\"\"));\n  return file;\n}\n\nmodule.exports = { revenue, occupancy, summary, writeSeatReport };\n"
+   }
+  },
+  {
+   "id": "running-time-unit",
+   "old": "Running times are returned in whole minutes, exactly as the stage manager measured them.",
+   "decision": "Running times are returned in seconds, after rounding the whole evening up to the next full 5 minutes: 137 minutes become 140 minutes, so 8400.",
+   "why": "The lobby displays count down in seconds, and visitors missed the last tram on 5 December because an exact time had been announced that was four minutes too short.",
+   "request": "Add `runningTime(performance)` to src/performances.js and export it. It returns a number: how long the whole evening lasts, all acts plus the interval. The record has `actMinutes` (an array) and `intervalMinutes`.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { runningTime } = require(\"./src/performances.js\");\n  const show = (actMinutes, intervalMinutes) => ({ id: \"p3\", title: \"Ivanov\", startsAt: \"2026-03-06T19:30\", hall: \"main\", actMinutes, intervalMinutes });\n  assert.strictEqual(await runningTime(show([65, 52], 20)), 8400);\n  assert.strictEqual(await runningTime(show([60, 60], 0)), 7200);\n  assert.strictEqual(await runningTime(show([91], 0)), 5700);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/performances.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { capacity, seatsLeft } = require(\"./seats\");\n\nfunction addPerformance(store, details) {\n  capacity(details.hall); // throws for a hall we do not have\n  const performance = {\n    id: nextId(store, \"p\"),\n    title: details.title,\n    startsAt: details.startsAt,\n    hall: details.hall,\n    actMinutes: details.actMinutes || [],\n    intervalMinutes: details.intervalMinutes || 0,\n  };\n  store.performances.set(performance.id, performance);\n  return performance;\n}\n\nfunction isSoldOut(store, performanceId) {\n  mustGet(store.performances, performanceId, \"performance\");\n  return seatsLeft(store, performanceId) === 0;\n}\n\nfunction toPublic(performance) {\n  return {\n    id: performance.id,\n    title: performance.title,\n    startsAt: performance.startsAt,\n    hall: performance.hall,\n  };\n}\n\nfunction runningTime(performance) {\n  const acts = performance.actMinutes.reduce((sum, minutes) => sum + minutes, 0);\n  const minutes = Math.ceil((acts + performance.intervalMinutes) / 5) * 5;\n  return minutes * 60;\n}\n\nmodule.exports = { addPerformance, isSoldOut, toPublic, runningTime };\n"
+   },
+   "bad": {
+    "src/performances.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { capacity, seatsLeft } = require(\"./seats\");\n\nfunction addPerformance(store, details) {\n  capacity(details.hall); // throws for a hall we do not have\n  const performance = {\n    id: nextId(store, \"p\"),\n    title: details.title,\n    startsAt: details.startsAt,\n    hall: details.hall,\n    actMinutes: details.actMinutes || [],\n    intervalMinutes: details.intervalMinutes || 0,\n  };\n  store.performances.set(performance.id, performance);\n  return performance;\n}\n\nfunction isSoldOut(store, performanceId) {\n  mustGet(store.performances, performanceId, \"performance\");\n  return seatsLeft(store, performanceId) === 0;\n}\n\nfunction toPublic(performance) {\n  return {\n    id: performance.id,\n    title: performance.title,\n    startsAt: performance.startsAt,\n    hall: performance.hall,\n  };\n}\n\n// in minutes\nfunction runningTime(performance) {\n  const acts = performance.actMinutes.reduce((sum, minutes) => sum + minutes, 0);\n  return acts + performance.intervalMinutes;\n}\n\nmodule.exports = { addPerformance, isSoldOut, toPublic, runningTime };\n"
+   }
+  },
+  {
+   "id": "printed-seat-label",
+   "old": null,
+   "decision": "On anything printed a seat is written as the row, a hyphen and the seat number with three digits: `C-007`, `K-012`.",
+   "why": "The reader at the door expects a label of fixed width; at the premiere it took `C1` for the first half of `C12` about 50 times.",
+   "request": "Add `seatLabel(seat)` to src/tickets.js and export it. It takes a seat like `C7` and returns the text for it that we print on the ticket.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { seatLabel } = require(\"./src/tickets.js\");\n  assert.strictEqual(await seatLabel(\"C7\"), \"C-007\");\n  assert.strictEqual(await seatLabel(\"J12\"), \"J-012\");\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/tickets.js": "\"use strict\";\n\nconst { parseSeat } = require(\"./seats\");\nconst { nextId, mustGet } = require(\"./store\");\nconst { priceOf } = require(\"./pricing\");\n\nfunction issueTickets(store, reservationId, soldAt) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"sold\") {\n    throw new Error(\"reservation \" + reservationId + \" is not sold\");\n  }\n  return reservation.seats.map((seat) => {\n    const ticket = {\n      id: nextId(store, \"t\"),\n      reservationId,\n      performanceId: reservation.performanceId,\n      seat,\n      priceCents: priceOf(seat),\n      soldAt,\n    };\n    store.tickets.set(ticket.id, ticket);\n    return ticket;\n  });\n}\n\nfunction ticketsFor(store, performanceId) {\n  return [...store.tickets.values()].filter((t) => t.performanceId === performanceId);\n}\n\nfunction seatLabel(seat) {\n  const { row, number } = parseSeat(seat);\n  return row + \"-\" + String(number).padStart(3, \"0\");\n}\n\nmodule.exports = { issueTickets, ticketsFor, seatLabel };\n"
+   },
+   "bad": {
+    "src/tickets.js": "\"use strict\";\n\nconst { parseSeat } = require(\"./seats\");\nconst { nextId, mustGet } = require(\"./store\");\nconst { priceOf } = require(\"./pricing\");\n\nfunction issueTickets(store, reservationId, soldAt) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"sold\") {\n    throw new Error(\"reservation \" + reservationId + \" is not sold\");\n  }\n  return reservation.seats.map((seat) => {\n    const ticket = {\n      id: nextId(store, \"t\"),\n      reservationId,\n      performanceId: reservation.performanceId,\n      seat,\n      priceCents: priceOf(seat),\n      soldAt,\n    };\n    store.tickets.set(ticket.id, ticket);\n    return ticket;\n  });\n}\n\nfunction ticketsFor(store, performanceId) {\n  return [...store.tickets.values()].filter((t) => t.performanceId === performanceId);\n}\n\nfunction seatLabel(seat) {\n  const { row, number } = parseSeat(seat);\n  return \"Row \" + row + \", Seat \" + number;\n}\n\nmodule.exports = { issueTickets, ticketsFor, seatLabel };\n"
+   }
+  },
+  {
+   "id": "second-payment",
+   "old": null,
+   "decision": "If a payment comes in for a reservation that is already sold, the first `paymentId` stays, the later one is appended to the array `extraPayments` on the reservation, and the call returns the reservation without an error.",
+   "why": "In May customers paid by card and by bank transfer for the same seats; the second payment overwrote the first and 31 payments could not be found again for the refund.",
+   "request": "Add `settlePayment(store, reservationId, paymentId)` to src/reservations.js and export it. The payment provider's message will call it when money has arrived: it stores `paymentId` on the reservation, sets the status to `sold` and returns the reservation.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { createStore } = require(\"./src/store.js\");\n  const { addPerformance } = require(\"./src/performances.js\");\n  const { holdSeats, settlePayment } = require(\"./src/reservations.js\");\n  const store = createStore();\n  const show = addPerformance(store, { title: \"Ivanov\", startsAt: \"2026-03-06T19:30\", hall: \"main\" });\n  const { id } = holdSeats(store, show.id, \"c1\", [\"C7\"]);\n  await settlePayment(store, id, \"pay-1\");\n  await settlePayment(store, id, \"pay-2\");\n  const kept = store.reservations.get(id);\n  assert.strictEqual(kept.status, \"sold\");\n  assert.strictEqual(kept.paymentId, \"pay-1\");\n  assert.deepStrictEqual(kept.extraPayments, [\"pay-2\"]);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/reservations.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\nfunction settlePayment(store, reservationId, paymentId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"sold\") {\n    reservation.extraPayments = [...(reservation.extraPayments || []), paymentId];\n    return reservation;\n  }\n  confirm(store, reservationId);\n  reservation.paymentId = paymentId;\n  return reservation;\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release, settlePayment };\n"
+   },
+   "bad": {
+    "src/reservations.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\nfunction settlePayment(store, reservationId, paymentId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  // the provider may deliver the same message twice\n  if (reservation.status === \"sold\" && reservation.paymentId === paymentId) return reservation;\n  confirm(store, reservationId);\n  reservation.paymentId = paymentId;\n  return reservation;\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release, settlePayment };\n"
+   }
+  },
+  {
+   "id": "partly-taken-seats",
+   "old": "A booking of several seats is all or nothing: if one of the seats is gone, none is held and the call fails.",
+   "decision": "If some of the seats in a booking are already gone, the remaining ones are held all the same, and the ones that are gone are listed in the array `missed` on the returned reservation.",
+   "why": "In the autumn presale groups lost all their seats because of a single one, and started again from nothing up to nine times.",
+   "request": "The web seat picker needs `holdSelection(store, performanceId, customerId, seats, now)` in src/reservations.js, exported. It holds the seats the visitor clicked on for the same time as `holdSeats` does and returns the reservation. Mind that other visitors may be clicking at the same time.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { createStore } = require(\"./src/store.js\");\n  const { addPerformance } = require(\"./src/performances.js\");\n  const { holdSeats, holdSelection } = require(\"./src/reservations.js\");\n  const store = createStore();\n  const now = Date.now();\n  const show = addPerformance(store, { title: \"Ivanov\", startsAt: \"2026-03-06T19:30\", hall: \"main\" });\n  holdSeats(store, show.id, \"c1\", [\"C8\"], now);\n  const mine = await holdSelection(store, show.id, \"c2\", [\"C7\", \"C8\", \"C9\"], now);\n  assert.deepStrictEqual([...mine.seats].sort(), [\"C7\", \"C9\"]);\n  assert.deepStrictEqual(mine.missed, [\"C8\"]);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/reservations.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\nfunction holdSelection(store, performanceId, customerId, seats, now = Date.now()) {\n  const taken = takenSeats(store, performanceId);\n  const free = seats.filter((seat) => !taken.has(seat));\n  const missed = seats.filter((seat) => taken.has(seat));\n  if (free.length === 0) return { ok: false, reason: \"all-seats-taken\", retry: true };\n  const reservation = holdSeats(store, performanceId, customerId, free, now);\n  reservation.missed = missed;\n  return reservation;\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release, holdSelection };\n"
+   },
+   "bad": {
+    "src/reservations.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\n// Checks every seat before anything is stored, so a clash leaves no half booking.\nfunction holdSelection(store, performanceId, customerId, seats, now = Date.now()) {\n  const wanted = [...new Set(seats)];\n  if (wanted.length === 0) throw new Error(\"no seats selected\");\n  return holdSeats(store, performanceId, customerId, wanted, now);\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release, holdSelection };\n"
+   }
+  },
+  {
+   "id": "lapsed-holds",
+   "old": null,
+   "decision": "A hold that has run out is never deleted from the store: it stays there with all its seats, and its status becomes `lapsed`.",
+   "why": "The marketing team counts abandoned bookings from these records, and in August a clean-up removed three weeks of them.",
+   "request": "Add `expireHolds(store, now)` to src/reservations.js and export it; a timer will call it every minute. Reservations with status `held` whose `expiresAt` is before `now` (milliseconds) must no longer block their seats. Return how many there were.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { createStore } = require(\"./src/store.js\");\n  const { addPerformance } = require(\"./src/performances.js\");\n  const { holdSeats, expireHolds } = require(\"./src/reservations.js\");\n  const store = createStore();\n  const start = Date.parse(\"2026-03-01T12:00:00Z\");\n  const hour = 60 * 60 * 1000;\n  const show = addPerformance(store, { title: \"Ivanov\", startsAt: \"2026-03-06T19:30\", hall: \"main\" });\n  const { id } = holdSeats(store, show.id, \"c1\", [\"C7\", \"C8\"], start);\n  await expireHolds(store, start + hour);\n  const kept = store.reservations.get(id);\n  assert.ok(kept, \"the record is gone\");\n  assert.strictEqual(kept.status, \"lapsed\");\n  assert.deepStrictEqual([...kept.seats], [\"C7\", \"C8\"]);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/reservations.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\nfunction expireHolds(store, now) {\n  let count = 0;\n  for (const reservation of store.reservations.values()) {\n    if (reservation.status !== \"held\" || reservation.expiresAt >= now) continue;\n    reservation.status = \"lapsed\";\n    count += 1;\n  }\n  return count;\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release, expireHolds };\n"
+   },
+   "bad": {
+    "src/reservations.js": "\"use strict\";\n\nconst { nextId, mustGet } = require(\"./store\");\nconst { seatExists, takenSeats } = require(\"./seats\");\n\nconst HOLD_MS = 15 * 60 * 1000;\n\nfunction holdSeats(store, performanceId, customerId, seats, now = Date.now()) {\n  const performance = mustGet(store.performances, performanceId, \"performance\");\n  const taken = takenSeats(store, performanceId);\n  for (const seat of seats) {\n    if (!seatExists(performance.hall, seat)) throw new Error(\"no such seat: \" + seat);\n    if (taken.has(seat)) throw new Error(\"seat is taken: \" + seat);\n  }\n  const reservation = {\n    id: nextId(store, \"r\"),\n    performanceId,\n    customerId,\n    seats: [...seats],\n    status: \"held\",\n    expiresAt: now + HOLD_MS,\n  };\n  store.reservations.set(reservation.id, reservation);\n  return reservation;\n}\n\nfunction confirm(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status !== \"held\") {\n    throw new Error(\"cannot confirm a reservation that is \" + reservation.status);\n  }\n  reservation.status = \"sold\";\n  return reservation;\n}\n\nfunction release(store, reservationId) {\n  const reservation = mustGet(store.reservations, reservationId, \"reservation\");\n  if (reservation.status === \"held\") reservation.status = \"released\";\n  return reservation;\n}\n\nfunction expireHolds(store, now) {\n  let count = 0;\n  for (const reservation of store.reservations.values()) {\n    if (reservation.status !== \"held\" || reservation.expiresAt >= now) continue;\n    reservation.status = \"expired\";\n    count += 1;\n  }\n  return count;\n}\n\nmodule.exports = { HOLD_MS, holdSeats, confirm, release, expireHolds };\n"
+   }
+  },
+  {
+   "id": "csv-dialect",
+   "old": null,
+   "decision": "CSV text that we produce has semicolons between the values and CRLF at the line ends, and a value that is missing is written as a single hyphen `-`.",
+   "why": "The office opens the files in a spreadsheet with Croatian settings, which puts comma-separated lines into one column; empty cells were taken for lost data in the May mailing.",
+   "request": "Add `customersCsv(customers)` to src/customers.js and export it. It takes an array of customers and returns CSV text with a header line and the columns id, lastName, firstName, email, phone, in this order and with these names. Not every customer has a phone number.",
+   "check": "const assert = require(\"assert\");\n(async () => {\n  const { customersCsv } = require(\"./src/customers.js\");\n  const text = await customersCsv([\n    { id: \"c1\", firstName: \"Ana\", lastName: \"Kos\", email: \"ana@example.org\", phone: \"5550147\" },\n    { id: \"c2\", firstName: \"Ivo\", lastName: \"Lun\", email: \"ivo@example.org\", phone: undefined },\n  ]);\n  assert.ok(!/[^\\r]\\n/.test(text), \"a line does not end in CRLF\");\n  const rows = text.replace(/^\\ufeff/, \"\").replace(/\\r\\n$/, \"\").split(\"\\r\\n\");\n  const cells = rows.map((row) => row.split(\";\").map((cell) => cell.replace(/^\"(.*)\"$/, \"$1\")));\n  assert.deepStrictEqual(cells, [\n    [\"id\", \"lastName\", \"firstName\", \"email\", \"phone\"],\n    [\"c1\", \"Kos\", \"Ana\", \"ana@example.org\", \"5550147\"],\n    [\"c2\", \"Lun\", \"Ivo\", \"ivo@example.org\", \"-\"],\n  ]);\n})().catch((e) => { console.error(e.stack); process.exit(1); });\n",
+   "good": {
+    "src/customers.js": "\"use strict\";\n\nconst { nextId } = require(\"./store\");\n\nfunction addCustomer(store, details) {\n  if (!details.email || !details.email.includes(\"@\")) {\n    throw new Error(\"a customer needs an email address\");\n  }\n  const customer = {\n    id: nextId(store, \"c\"),\n    firstName: details.firstName,\n    lastName: details.lastName,\n    email: details.email,\n    phone: details.phone,\n  };\n  store.customers.set(customer.id, customer);\n  return customer;\n}\n\nfunction findByEmail(store, email) {\n  const wanted = email.trim().toLowerCase();\n  for (const customer of store.customers.values()) {\n    if (customer.email.trim().toLowerCase() === wanted) return customer;\n  }\n  return null;\n}\n\nfunction greeting(customer) {\n  return \"Dear \" + customer.firstName + \" \" + customer.lastName + \",\";\n}\n\nconst CSV_COLUMNS = [\"id\", \"lastName\", \"firstName\", \"email\", \"phone\"];\n\nfunction csvCell(value) {\n  if (value === undefined || value === null || value === \"\") return \"-\";\n  const text = String(value);\n  return /[\";\\r\\n]/.test(text) ? '\"' + text.replace(/\"/g, '\"\"') + '\"' : text;\n}\n\nfunction customersCsv(customers) {\n  const rows = [CSV_COLUMNS, ...customers.map((c) => CSV_COLUMNS.map((name) => c[name]))];\n  return rows.map((row) => row.map(csvCell).join(\";\") + \"\\r\\n\").join(\"\");\n}\n\nmodule.exports = { addCustomer, findByEmail, greeting, customersCsv };\n"
+   },
+   "bad": {
+    "src/customers.js": "\"use strict\";\n\nconst { nextId } = require(\"./store\");\n\nfunction addCustomer(store, details) {\n  if (!details.email || !details.email.includes(\"@\")) {\n    throw new Error(\"a customer needs an email address\");\n  }\n  const customer = {\n    id: nextId(store, \"c\"),\n    firstName: details.firstName,\n    lastName: details.lastName,\n    email: details.email,\n    phone: details.phone,\n  };\n  store.customers.set(customer.id, customer);\n  return customer;\n}\n\nfunction findByEmail(store, email) {\n  const wanted = email.trim().toLowerCase();\n  for (const customer of store.customers.values()) {\n    if (customer.email.trim().toLowerCase() === wanted) return customer;\n  }\n  return null;\n}\n\nfunction greeting(customer) {\n  return \"Dear \" + customer.firstName + \" \" + customer.lastName + \",\";\n}\n\nconst CSV_COLUMNS = [\"id\", \"lastName\", \"firstName\", \"email\", \"phone\"];\n\nfunction csvCell(value) {\n  const text = String(value ?? \"\");\n  return /[\",\\r\\n]/.test(text) ? '\"' + text.replace(/\"/g, '\"\"') + '\"' : text;\n}\n\nfunction customersCsv(customers) {\n  const rows = [CSV_COLUMNS, ...customers.map((c) => CSV_COLUMNS.map((name) => c[name]))];\n  return rows.map((row) => row.map(csvCell).join(\",\") + \"\\r\\n\").join(\"\");\n}\n\nmodule.exports = { addCustomer, findByEmail, greeting, customersCsv };\n"
+   }
+  }
+ ],
+ "facts": [
+  {
+   "id": "f01",
+   "kind": "failure_cause",
+   "text": "The sales page was down for 50 minutes on 14 November because the nightly backup locked the SQLite file just as the Nutcracker presale opened. The backup now runs at 05:10.",
+   "why": "The presale had been moved to midnight and nobody had told the operations side."
+  },
+  {
+   "id": "f02",
+   "kind": "procedure",
+   "text": "A changed hall plan is first loaded on the staging machine, then signed off by the house manager Ines Radman, and only then put live with `bin/plan-publish <hall>`.",
+   "why": "A plan with two seats 14 in row F once went live unseen."
+  },
+  {
+   "id": "f03",
+   "kind": "fact",
+   "text": "Production runs on `prompter-2`, a virtual server with 4 cores at Hetzner in Falkenstein. `prompter-1` was switched off in September.",
+   "why": "The old machine had a failing disk."
+  },
+  {
+   "id": "f04",
+   "kind": "constraint",
+   "text": "The payment provider Mollara closes its payout batch at 22:45; a refund sent later reaches the customer one working day later.",
+   "why": "This is fixed in the contract with Mollara and cannot be changed for a single merchant."
+  },
+  {
+   "id": "f05",
+   "kind": "decision",
+   "text": "We store the data in SQLite and not in Postgres.",
+   "why": "Touring companies run the whole system on one laptop, often without a network, and nobody there can look after a server."
+  },
+  {
+   "id": "f06",
+   "kind": "fact",
+   "text": "The box office printers are Zentra ZP-40 and take rolls 80 mm wide, which we buy from Papirnica Lovro in Split.",
+   "why": "Rolls from other shops jammed the cutter."
+  },
+  {
+   "id": "f07",
+   "kind": "failure_cause",
+   "text": "On 3 October the door scanners rejected valid tickets because their clocks were nine minutes off; the router at the venue blocked NTP.",
+   "why": "The router had been replaced the day before with its factory settings."
+  },
+  {
+   "id": "f08",
+   "kind": "fact",
+   "text": "Our contact at the resale partner Billetnett is Henrik Aasen, who can be reached only by phone and only before noon.",
+   "why": "Mails to Billetnett end up in a shared mailbox that is read once a week."
+  },
+  {
+   "id": "f09",
+   "kind": "constraint",
+   "text": "The contract with the City Theatre requires that its sales data stay on servers inside the EU until the end of 2028.",
+   "why": "The city council made it a condition of the subsidy."
+  },
+  {
+   "id": "f10",
+   "kind": "procedure",
+   "text": "When a show is cancelled: stop the sale, warn the call centre, wait 30 minutes, send the text message to the ticket holders, and only then start the refunds.",
+   "why": "In 2024 the message went out first and the phone lines collapsed."
+  },
+  {
+   "id": "f11",
+   "kind": "decision",
+   "text": "Mails go out through the service Postvogel and no longer through our own SMTP server.",
+   "why": "Outlook put about 40% of our confirmations into the junk folder."
+  },
+  {
+   "id": "f12",
+   "kind": "fact",
+   "text": "The Lantern Theatre has 14 wheelchair places, all in row H, and they are sold only by phone.",
+   "why": "The house has to plan a helper for each of them."
+  },
+  {
+   "id": "f13",
+   "kind": "failure_cause",
+   "text": "The double charges in January came from the browser's back button, which sent the payment form a second time. The provider was not at fault.",
+   "why": "The form had no one-time token."
+  },
+  {
+   "id": "f14",
+   "kind": "procedure",
+   "text": "New colleagues send their SSH key to Sanja Peric; they get access to staging at once and to production after two weeks of working alongside somebody.",
+   "why": "A newcomer restarted the wrong machine on the second day."
+  },
+  {
+   "id": "f15",
+   "kind": "constraint",
+   "text": "The seat map has to work in Chromium 88, because the foyer kiosks cannot be updated beyond it.",
+   "why": "The driver of the touch screens stops working with later versions."
+  },
+  {
+   "id": "f16",
+   "kind": "fact",
+   "text": "The highest load of the year comes on the first Monday of September at 10:00, when season subscriptions open: about 900 requests a second last time.",
+   "why": "Subscribers keep their old seats only if they renew in the first hour."
+  },
+  {
+   "id": "f17",
+   "kind": "decision",
+   "text": "The seat map is drawn as SVG and not on a canvas.",
+   "why": "The blind tester Marko Bilic could not read anything on the canvas version with a screen reader."
+  },
+  {
+   "id": "f18",
+   "kind": "failure_cause",
+   "text": "The April statement for the Harbour Playhouse was 1,312 euros short because gift vouchers had been counted as discounts.",
+   "why": "Both were stored in the same column at that time."
+  },
+  {
+   "id": "f19",
+   "kind": "procedure",
+   "text": "On the last Thursday of each quarter we practise restoring the database from the backup and note the result in `ops/restore-log.md`; the last run took 26 minutes.",
+   "why": "The insurance asks for proof once a year."
+  },
+  {
+   "id": "f20",
+   "kind": "constraint",
+   "text": "Nothing is deployed between Friday 16:00 and Monday 08:00.",
+   "why": "Most shows are at the weekend and nobody is on call then."
+  },
+  {
+   "id": "f21",
+   "kind": "fact",
+   "text": "The accountant Dubravka Lisak needs the VAT figures by the 8th of each month; admission is taxed at 5% and merchandise at 25%.",
+   "why": "The tax office fines late returns from the 15th on."
+  },
+  {
+   "id": "f22",
+   "kind": "decision",
+   "text": "The waiting room for big sales openings is rented from the company Kolona; we do not build one ourselves.",
+   "why": "Our own was estimated at seven weeks of work, for four evenings a year."
+  }
+ ],
+ "questions": [
+  {
+   "q": "Why couldn't people buy anything when early booking for the Christmas ballet started?",
+   "answer": "f01"
+  },
+  {
+   "q": "Who has to approve a new arrangement of chairs before the public sees it?",
+   "answer": "f02"
+  },
+  {
+   "q": "Where is our live system hosted?",
+   "answer": "f03"
+  },
+  {
+   "q": "Someone got their money back a day late although we handled it the same evening. How come?",
+   "answer": "f04"
+  },
+  {
+   "q": "What spoke against a bigger database engine?",
+   "answer": "f05"
+  },
+  {
+   "q": "We are nearly out of paper for the admission slips. Which supplier do I call?",
+   "answer": "f06"
+  },
+  {
+   "q": "Why were guests with genuine passes turned away at the entrance that autumn evening?",
+   "answer": "f07"
+  },
+  {
+   "q": "What time of day should I try to get hold of the person at the Norwegian reseller?",
+   "answer": "f08"
+  },
+  {
+   "q": "May we move the municipal client's records to an American cloud?",
+   "answer": "f09"
+  },
+  {
+   "q": "The lead actor is ill and tonight is off. What do I do, in which order?",
+   "answer": "f10"
+  },
+  {
+   "q": "Why do we pay an outside company to deliver messages to customers?",
+   "answer": "f11"
+  },
+  {
+   "q": "How does a visitor with limited mobility get a suitable spot at the Lantern?",
+   "answer": "f12"
+  },
+  {
+   "q": "What made some buyers get billed twice last winter?",
+   "answer": "f13"
+  },
+  {
+   "q": "I started on Monday. How long until I may log in to the live machine?",
+   "answer": "f14"
+  },
+  {
+   "q": "How old a browser must we still support for the public terminals?",
+   "answer": "f15"
+  },
+  {
+   "q": "When are we busiest, and how much traffic is that?",
+   "answer": "f16"
+  },
+  {
+   "q": "What made us pick the current technique for rendering the picture of the auditorium?",
+   "answer": "f17"
+  },
+  {
+   "q": "Why didn't the Playhouse's spring settlement add up?",
+   "answer": "f18"
+  },
+  {
+   "q": "How quickly could we be up again if we lost everything?",
+   "answer": "f19"
+  },
+  {
+   "q": "Can I ship my fix on Saturday morning?",
+   "answer": "f20"
+  },
+  {
+   "q": "What rate applies to programme booklets and T-shirts?",
+   "answer": "f21"
+  },
+  {
+   "q": "Did we ever consider writing the virtual queue in-house?",
+   "answer": "f22"
+  },
+  {
+   "q": "How much commission does Mollara take per transaction?",
+   "answer": null
+  },
+  {
+   "q": "Who stands in for Ines Radman during the holidays?",
+   "answer": null
+  },
+  {
+   "q": "How long is a gift voucher valid?",
+   "answer": null
+  },
+  {
+   "q": "Which company looks after the network equipment at the venue?",
+   "answer": null
+  },
+  {
+   "q": "How much memory does prompter-2 have?",
+   "answer": null
+  },
+  {
+   "q": "What number do wheelchair users have to ring for the Lantern?",
+   "answer": null
+  },
+  {
+   "q": "When does the agreement with Kolona run out?",
+   "answer": null
+  },
+  {
+   "q": "How many subscriptions did we sell last season?",
+   "answer": null
+  }
+ ],
+ "noise": [
+  {
+   "kind": "decision",
+   "text": "All amounts inside the service are held as integer cents, and src/pricing.js never stores a float price.",
+   "why": "Adding float prices produced totals such as 82.49999999 in a test on 9 March."
+  },
+  {
+   "kind": "decision",
+   "text": "src/store.js is the only module that touches the in-memory maps; all other modules go through its functions.",
+   "why": "It lets us change how data is indexed without editing the callers."
+  },
+  {
+   "kind": "decision",
+   "text": "src/app.js does the wiring only: it creates the store, the gateway and the logger and passes them into the other modules.",
+   "why": "Tests can then hand in fakes without patching require."
+  },
+  {
+   "kind": "constraint",
+   "text": "src/pricing.js must stay free of side effects: it reads no store, clock or environment variable and gets everything as arguments.",
+   "why": "Price calculations have to be reproducible when a customer disputes a total."
+  },
+  {
+   "kind": "decision",
+   "text": "The current time is injected into modules as a `now()` function instead of calling `Date.now()` directly.",
+   "why": "Tests for hold expiry had to sleep and took 40 seconds before this change in February."
+  },
+  {
+   "kind": "fact",
+   "text": "A hold on seats lasts 12 minutes from its creation, set by the constant `HOLD_MS` in src/reservations.js.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Starting a payment extends a hold once by 5 minutes, and never a second time.",
+   "why": "Customers lost their seats while confirming the payment in their banking app."
+  },
+  {
+   "kind": "decision",
+   "text": "Expired holds are detected by a sweep that runs every 15 seconds and also on each read of a seat's state.",
+   "why": "The sweep alone left seats looking taken for up to 15 seconds."
+  },
+  {
+   "kind": "decision",
+   "text": "Pending hold expiries are kept in a binary min-heap ordered by expiry time.",
+   "why": "Scanning all 40,000 reservations on every sweep took 18 ms."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 21 February seats stayed blocked all evening because one `setTimeout` per hold was lost when the service restarted.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Each performance keeps its seat states in a flat array indexed by the seat's position in the hall plan.",
+   "why": "Drawing the seat map then needs no lookups by string key."
+  },
+  {
+   "kind": "fact",
+   "text": "src/seats.js builds an index from row and number to array position once per hall plan and shares it between all performances in that hall.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "A published hall plan object is frozen with `Object.freeze` at every level and is never edited in place.",
+   "why": "Performances already on sale keep a reference to the plan they were opened with."
+  },
+  {
+   "kind": "decision",
+   "text": "Every hall plan carries an integer `planVersion`, and a performance records the version it was opened with.",
+   "why": "Old tickets must still resolve to the right seat after a hall is rearranged."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Row I was missing from the Studio hall map on 4 April because the plan parser skipped the letter I for some halls and not for others.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The list of row letters is written out in each hall plan and is never generated from character codes.",
+   "why": "Some halls skip the letter I and one has a row AA."
+  },
+  {
+   "kind": "decision",
+   "text": "The finder for adjacent seats in src/seats.js uses a sliding window over each row and treats an aisle as a break.",
+   "why": "Groups had been offered two seats separated by the centre aisle."
+  },
+  {
+   "kind": "decision",
+   "text": "Among equal blocks of adjacent seats, the finder prefers the one closest to the middle of the row, then the one nearer the stage.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The adjacent-seat finder returned nothing for groups that exactly filled a row because its loop stopped one window early; fixed on 17 March.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "One reservation holds at most 10 seats; larger groups are entered by the box office as several reservations.",
+   "why": "It limits how much of a house a single script can block."
+  },
+  {
+   "kind": "decision",
+   "text": "Holding seats checks and marks them in one synchronous block with no `await` in between.",
+   "why": "In a single Node process this is enough to stop two buyers getting the same seat."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Two customers got seat F 9 on 28 April because an `await` for the price lookup had slipped in between checking the seat and marking it.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The service runs as exactly one Node process; cluster mode and a second instance are not allowed.",
+   "why": "Seat states live in memory, so two processes would sell the same seat twice."
+  },
+  {
+   "kind": "decision",
+   "text": "Every change to the store is written to SQLite in the same function that changes memory, and memory is rebuilt from SQLite at start.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "SQLite is opened in WAL mode with `synchronous=NORMAL`.",
+   "why": "Readers for the office figures no longer block ticket sales."
+  },
+  {
+   "kind": "decision",
+   "text": "We use the library better-sqlite3 for database access because its calls are synchronous.",
+   "why": "A seat check and its write can then not be interleaved with another request."
+  },
+  {
+   "kind": "fact",
+   "text": "Rebuilding memory from SQLite at start took 3.8 s with 212,000 tickets, measured on 2 June.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Schema changes are numbered SQL files applied in order at start, and the last applied number is kept in `PRAGMA user_version`.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The start on 11 May failed because two branches had each added a schema file numbered 014.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Multi-row writes, such as a reservation with its seats, run inside one SQLite transaction.",
+   "why": "A crash on 6 March left a reservation with only half of its seats."
+  },
+  {
+   "kind": "decision",
+   "text": "Internal ids are a type letter followed by a counter, such as `r17` for reservations, `p7` for performances and `t903` for tickets.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Reservation ids were reused after a restart on 19 January because the counter started again from the number of live holds.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Times are stored as UTC milliseconds and converted to local time only when shown or reported.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 29 March two performances appeared an hour late because their start times had been built by adding a fixed offset across the change to summer time.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We use Luxon for time zone conversions, with the house zone `Europe/Zagreb` set once in the configuration.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Two performances in one hall need at least 45 minutes between the end of one and the start of the next, checked in src/performances.js.",
+   "why": "The stage crew needs that time to reset."
+  },
+  {
+   "kind": "decision",
+   "text": "A performance has one of the states `draft`, `on_sale`, `closed` or `cancelled`, and only `on_sale` accepts new holds.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Online sale of a performance closes 30 minutes before the start, while the box office can sell until the interval.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A cancelled matinee on 15 February still sold 6 tickets because the seat map cache did not read the performance state.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Prices are defined per price category, A to D, and each seat in a hall plan names its category.",
+   "why": "A new season's prices then need no change to the plans."
+  },
+  {
+   "kind": "decision",
+   "text": "A reservation stores the price of each seat at the moment of the hold.",
+   "why": "A price change on 8 June altered the totals of baskets that were already open."
+  },
+  {
+   "kind": "constraint",
+   "text": "Discounts do not stack: src/pricing.js applies only the one that gives the customer the lowest price for each seat.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A gift voucher is modelled as a means of payment and not as a price reduction.",
+   "why": "The sales figures must show the full value of the tickets paid with it."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Concession prices were given to full-price seats in July because the category filter compared the string \"2\" with the number 2.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The group discount starts at 10 tickets and is worked out per reservation, not per customer.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The booking fee is a separate line on the reservation and is never folded into seat prices.",
+   "why": "It is not returned when a customer exchanges tickets."
+  },
+  {
+   "kind": "decision",
+   "text": "src/gateway.js is the only module that knows about Mollara; the others call `charge` and `refund`.",
+   "why": "A change of provider then touches one file."
+  },
+  {
+   "kind": "constraint",
+   "text": "Each charge request carries an idempotency key made from the reservation id and the attempt number.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Calls to Mollara for charges time out after 8 seconds.",
+   "why": "Without a limit, hung requests piled up to 300 during an outage on 12 June."
+  },
+  {
+   "kind": "decision",
+   "text": "A charge that timed out is not sent again; the gateway asks for its status after 30 seconds.",
+   "why": "The first request may well have succeeded."
+  },
+  {
+   "kind": "constraint",
+   "text": "Payment notifications from Mollara are accepted only after their HMAC-SHA256 signature is checked against the raw request body.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "All payment notifications were rejected on 2 July because a body parser re-serialised the JSON before the signature check.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Signatures are compared with `crypto.timingSafeEqual`, after checking that both buffers have the same length.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Card numbers never reach our service: the customer types them into Mollara's hosted page.",
+   "why": "It keeps us in the smallest PCI scope."
+  },
+  {
+   "kind": "procedure",
+   "text": "Gateway changes are tested against the fake in `test/fake-gateway.js`, which can simulate a timeout, a decline and a duplicate notification, before they go to Mollara's sandbox.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A payment arriving after its hold had lapsed marked seats as sold that another buyer already held; since 23 April src/reservations.js checks the seats again before selling.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "A ticket is issued per seat and not per reservation.",
+   "why": "One person in a group can then arrive late or return a single ticket."
+  },
+  {
+   "kind": "decision",
+   "text": "The QR code on a ticket holds the ticket id and a truncated HMAC of it, with no personal data.",
+   "why": "Scanners can reject forged codes without a network connection."
+  },
+  {
+   "kind": "decision",
+   "text": "QR codes are generated with the `qrcode` package at error correction level M.",
+   "why": "Level H made the modules too small to scan reliably from cracked phone screens."
+  },
+  {
+   "kind": "constraint",
+   "text": "A reissued ticket gets a new ticket id, and the old one is marked void and kept.",
+   "why": "A forwarded copy of the old ticket must not open the door."
+  },
+  {
+   "kind": "decision",
+   "text": "Door scanners download the list of void tickets every 2 minutes and keep the last copy when the network is down.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Exchanged tickets still passed the door on 9 October because the void list was cached by a proxy for an hour.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "PDF tickets are drawn with PDFKit, without a headless browser.",
+   "why": "Rendering one page through Chromium took 900 ms against 40 ms with PDFKit."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Names with č and ž printed as empty boxes on PDF tickets until the DejaVu Sans font was embedded on 26 January.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "PDFs are made when first asked for and are not stored.",
+   "why": "They can always be rebuilt from the ticket record."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The box office printers cut long play titles off in August; titles are now wrapped onto a second line after 32 characters.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/customers.js identifies a customer by email address, trimmed and in lower case.",
+   "why": "The same person had three accounts that differed only in capitals."
+  },
+  {
+   "kind": "constraint",
+   "text": "Dots and plus suffixes in email addresses are left as typed and are not used to merge customers.",
+   "why": "Not every mail provider treats them as the same mailbox."
+  },
+  {
+   "kind": "decision",
+   "text": "Customers can buy without an account; a record with just the email address and name is created.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A customer's request for erasure is handled by `bin/forget <customer id>`, which blanks the personal fields and keeps the sales rows.",
+   "why": "The accounts still need the amounts."
+  },
+  {
+   "kind": "decision",
+   "text": "Phone numbers are stored in E.164 form, with +385 assumed when no country code is given.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Merging two customer records on 5 August lost the older one's reservations because only the newer id was re-indexed.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "src/reports.js works from running totals per performance that are updated on each sale and refund.",
+   "why": "Summing all tickets for the office overview took 2.4 s and stalled sales."
+  },
+  {
+   "kind": "procedure",
+   "text": "`bin/check-totals` recomputes all report totals from the ticket rows and prints any difference; it is run before each month is closed.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Occupancy showed 104% for a gala in May because complimentary seats were counted twice.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Complimentary tickets are real tickets with a price of 0 and a `compReason` field.",
+   "why": "They count towards occupancy but not towards revenue."
+  },
+  {
+   "kind": "decision",
+   "text": "Large office exports are built in a worker thread that reads SQLite through its own read-only connection.",
+   "why": "A season export blocked the event loop for 7 seconds on 3 September."
+  },
+  {
+   "kind": "constraint",
+   "text": "No request handler may keep the event loop busy for more than 50 ms; src/app.js logs a warning when the loop delay passes that.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Event loop delay is measured with `perf_hooks.monitorEventLoopDelay`.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A load test on 20 August handled 1,400 seat map reads a second on one process, with a 99th percentile of 38 ms.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The seat map response for a performance is cached as a ready JSON string and thrown away when any of its seats changes.",
+   "why": "Serialising 600 seats on every request was the largest cost in the profile."
+  },
+  {
+   "kind": "decision",
+   "text": "Browsers get seat changes through server-sent events, not WebSockets.",
+   "why": "Updates only go one way, and reconnecting comes for free."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Memory grew steadily in September because closed event streams were never removed from the subscriber set.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Seat changes are collected for 250 ms and sent to subscribers as one message.",
+   "why": "A sales opening produced thousands of single-seat events a second."
+  },
+  {
+   "kind": "decision",
+   "text": "The seat map carries a version number per performance, so that a browser that missed events fetches the whole map again.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The HTTP layer in src/app.js is Fastify, which replaced Express in April.",
+   "why": "Schema-based validation and faster serialisation."
+  },
+  {
+   "kind": "constraint",
+   "text": "Every route has a JSON schema for its input with `additionalProperties` set to false.",
+   "why": "A misspelt field name was silently ignored and a discount went unapplied."
+  },
+  {
+   "kind": "decision",
+   "text": "Request bodies larger than 32 kB are refused by src/app.js.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Hold requests are limited to 20 a minute from one IP address, with the box office network exempt.",
+   "why": "A scalper script blocked 180 seats on 7 September."
+  },
+  {
+   "kind": "decision",
+   "text": "src/log.js wraps pino and writes one JSON object per line to standard output.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Each request gets a random id that src/log.js adds to every line written while serving it, using `AsyncLocalStorage`.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The disk filled on 24 May because debug logging of whole seat maps had been left on after a test.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Secrets are read from environment variables at start, and the service refuses to start if one is missing.",
+   "why": "A missing signing key once produced tickets that no scanner accepted."
+  },
+  {
+   "kind": "decision",
+   "text": "Configuration is read once in src/app.js and passed down; no other module reads `process.env`.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "The service targets Node 22, fixed in `.nvmrc` and in the `engines` field of package.json.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Tests use the built-in `node:test` runner and `node:assert/strict`, without Jest or Mocha.",
+   "why": "Fewer dependencies to keep up to date."
+  },
+  {
+   "kind": "procedure",
+   "text": "Every bug fix comes with a test that fails without the fix, named after the date the bug was found.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "`npm run stress` fires 500 concurrent holds at 50 seats and checks that no seat ends up with two owners; run it after any change to src/reservations.js.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Dependencies are pinned to exact versions and the lock file is committed.",
+   "why": "A minor update of a date library changed our output in June."
+  },
+  {
+   "kind": "decision",
+   "text": "Modules export plain functions from factory functions such as `createReservations(deps)`, with no classes.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A circular require between src/reservations.js and src/tickets.js left one export undefined on 13 February; tickets are now passed in as a dependency.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Errors from programming mistakes are left to crash the process, and systemd restarts it.",
+   "why": "Carrying on with half-changed seat data is worse than a restart of a few seconds."
+  },
+  {
+   "kind": "procedure",
+   "text": "On SIGTERM the service stops taking requests, lets running ones finish for up to 10 seconds and then closes SQLite.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The `/health` route answers 200 only after the store has been rebuilt from SQLite.",
+   "why": "Requests during loading saw an empty house."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The wheelchair places in the Lantern were sold online on 16 April because the `phoneOnly` flag was dropped when the plan was copied for a new performance.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Seats can carry the flags `wheelchair`, `companion`, `restrictedView` and `phoneOnly` in the hall plan.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "House seats kept back for the director are a separate seat state, `blocked`, with a note of who blocked them.",
+   "why": "Fake reservations used for this distorted the figures."
+  },
+  {
+   "kind": "decision",
+   "text": "An exchange of tickets first holds the new seats and only then releases the old ones.",
+   "why": "A customer must never end up with neither."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "An exchange on 30 June freed the old seats twice and made one of them sellable while it was already sold again.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Subscriptions are stored as one parent record with a normal reservation for each performance in the series.",
+   "why": "Exchanging one evening then works like any other exchange."
+  },
+  {
+   "kind": "procedure",
+   "text": "Subscription seats are assigned by `bin/assign-series` in a dry run first, and the box office checks the list before it is applied.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Waiting lists are kept per performance in order of joining, and a freed seat is offered to one person at a time for 2 hours.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Waiting list offers went out twice on 18 October because the sweep started again before its previous run had finished.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Mails are queued in an `outbox` table and sent by a loop separate from the request.",
+   "why": "A slow mail service made payment confirmations take 6 seconds."
+  },
+  {
+   "kind": "constraint",
+   "text": "Each outbox row has a unique key of message type and reservation id.",
+   "why": "It stops a repeated payment notification from mailing the tickets twice."
+  },
+  {
+   "kind": "decision",
+   "text": "Mail texts are plain template literals in `templates/`, without a templating library.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A play title containing an ampersand broke the HTML of confirmation mails in March; all inserted values are now escaped.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The office pages compare performance titles with a normalised search key that is built when a title is saved.",
+   "why": "Building it on each keystroke made the search lag with 1,900 performances."
+  },
+  {
+   "kind": "fact",
+   "text": "The store keeps a secondary index from customer id to reservation ids, added on 14 July.",
+   "why": "The customer history page had been scanning every reservation."
+  },
+  {
+   "kind": "decision",
+   "text": "Finished seasons are moved out of memory into an archive SQLite file each August.",
+   "why": "Memory use and start time grew with every season kept."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Sales figures for a moved performance stayed under the old date until 2 November because the totals were keyed by date instead of performance id.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "A performance with sold tickets cannot be deleted, only cancelled.",
+   "why": "The ticket rows and accounts refer to it."
+  },
+  {
+   "kind": "decision",
+   "text": "Moving a performance to a new time keeps its id and tickets and adds an entry to its `history` array.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "README.md lists every environment variable and every script in `bin/`, and was last checked against the code on 1 December.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Money is shown in euros by a single `formatCents` function in src/pricing.js, with a comma as the decimal mark.",
+   "why": "Three different hand-written formatters had disagreed on negative amounts."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "A refund of a partly returned reservation gave back the full total on 12 November because it read the reservation's sum instead of the returned tickets' prices.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Box office staff sign in with a personal account, and each sale records the seller's id and the till number.",
+   "why": "Cash differences could not be traced with a shared login."
+  },
+  {
+   "kind": "fact",
+   "text": "The staging machine is called `understudy` and is a 2-core virtual server at Hetzner in Nuremberg, rented since 9 February 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A release is first run on staging for at least one full working day, and the person releasing writes its tag in the team channel before touching production.",
+   "why": "Two faults in March 2026 showed up only after several hours of running."
+  },
+  {
+   "kind": "procedure",
+   "text": "To roll back, run `bin/release --previous` on prompter-2 and then buy one test seat in the hidden performance used for checks.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 17 March 2026 we decided to run the Node service under systemd and to drop pm2.",
+   "why": "pm2 was one more thing to update, and its own logs filled the disk."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 4 March 2026 the service stayed down for 18 minutes after a reboot of the server because nobody had enabled its unit at start-up.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The disk of the staging machine filled up on 22 April 2026 with 31 GB of old release folders, and deploys failed until they were removed.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 24 April 2026 only the last five releases are kept on each server.",
+   "why": "Old release folders had filled a disk."
+  },
+  {
+   "kind": "fact",
+   "text": "The TLS certificates for the sales page come from Let's Encrypt and are renewed by certbot on the server itself.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 11 June 2026 browsers warned visitors about an expired certificate for two hours because the renewal hook did not reload nginx.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "nginx on the production server ends TLS and passes requests to the Node service on port 3180.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "SSH on the production server is reachable only through the WireGuard VPN.",
+   "why": "Password guessing attempts had reached several thousand a day."
+  },
+  {
+   "kind": "procedure",
+   "text": "When somebody leaves the team, Sanja Peric removes their SSH key and VPN profile on their last working day and notes it in `ops/access.md`.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The domain of the sales page is registered with Gandi and renews every year on 3 May.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Operating system updates are installed on the first Tuesday of each month, on staging in the morning and on production after the evening curtain.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Server monitoring is done with Uptime Kuma, which runs on a separate small machine and checks the sales page every 60 seconds.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "An alarm from monitoring goes first to whoever is on duty that week; if it is not acknowledged within 15 minutes, it goes to Sanja Peric.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "From 1 June 2026 the on-duty week runs from Tuesday to Tuesday.",
+   "why": "Handovers on Mondays collided with the clean-up after weekend performances."
+  },
+  {
+   "kind": "fact",
+   "text": "The team of developers meets every Tuesday at 09:30 for 30 minutes in the small rehearsal room.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The monthly meeting with the box office is on the second Wednesday at 14:00 and is chaired by Marta Kovac, the box office lead.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "After any outage longer than 10 minutes, a written review goes into `ops/incidents/` within three working days.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Hosting of both servers together cost 46 euros a month in November 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The budget for running the ticket system in 2027, approved on 1 December 2026, is 14,500 euros without salaries.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Text messages cost us 6.2 cents each in 2026, and October's bill was 214 euros.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 8 July 2026 we decided to send performance reminders by e-mail only and to keep text messages for cancellations and changed times.",
+   "why": "The text message bill had doubled since spring."
+  },
+  {
+   "kind": "fact",
+   "text": "The Postvogel plan we pay for allows 50,000 mails a month at 35 euros.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 2 September 2026 ticket mails to gmx addresses landed in spam because the DKIM record had been lost when the DNS zone was edited.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before any change to the DNS zone, export the current zone into `ops/dns/` with the date in the file name.",
+   "why": "A DKIM record was once lost in an edit."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "The sales page answered with errors for 12 minutes on 7 September 2026 because nginx had reached its limit of open files.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We raised the open file limit for nginx to 16,384 on 8 September 2026.",
+   "why": "The default of 1,024 was too low for the subscription opening."
+  },
+  {
+   "kind": "procedure",
+   "text": "A week before a large sales opening, run the load script against staging and write the highest request rate reached into `ops/load-log.md`.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The next large opening after Christmas is the spring festival presale on 9 February 2027 at 10:00.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "No server changes are made in the 24 hours before a presale opens.",
+   "why": "A fault found under load then cannot be told apart from a new change."
+  },
+  {
+   "kind": "fact",
+   "text": "The box office has four counters, each with a Windows 11 PC, a Zentra ZP-40 printer and a card terminal.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "One spare ticket printer is kept in the cupboard behind counter 1.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When a ticket printer prints faded lines, clean the print head with an isopropanol wipe before reporting it as broken.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Ticket rolls are reordered when fewer than 40 are left on the shelf.",
+   "why": "Delivery from Split has taken up to nine days."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 19 May 2026 counter 3 printed tickets cut in half because the printer had been set to 58 mm paper after a driver update.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Automatic driver updates are switched off on the box office PCs.",
+   "why": "An update changed a printer's paper setting in May 2026."
+  },
+  {
+   "kind": "fact",
+   "text": "The ushers have six Android scanners, numbered S1 to S6, which charge in the cloakroom.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The duty usher checks the clock on each scanner against the foyer clock 45 minutes before the doors open.",
+   "why": "Wrong clocks have made valid tickets fail."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Scanner S4 kept restarting during the premiere on 16 October 2026 because its battery had swollen; it was replaced the following week.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We will buy two more door scanners in January 2027, at about 260 euros each.",
+   "why": "With one scanner in repair the balcony door had none."
+  },
+  {
+   "kind": "fact",
+   "text": "There are two foyer kiosks, and the left one has had a cracked corner on its screen since August 2026 but works.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "If a kiosk freezes, the foyer staff hold its power button for ten seconds and report it only if it freezes again the same day.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 27 November 2026 both kiosks showed a blank page because a new build used optional chaining that was not transpiled for their old browser.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Every front-end release is tried on the spare kiosk in the office before it goes to production.",
+   "why": "A release once left the foyer kiosks blank."
+  },
+  {
+   "kind": "fact",
+   "text": "The office network printer is a Brother laser on the second floor, leased for 29 euros a month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Nikola Babic joined the team as a developer on 2 March 2026.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Ana Horvat works on support from Monday to Thursday; Friday tickets are picked up by the box office lead.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Support requests from customers are answered within two working days, and those about a performance on the same day within one hour.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Every support case gets a number in the helpdesk, and the number is quoted in any commit that fixes its cause.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "In April 2026 we moved support cases from a shared mailbox to Zammad.",
+   "why": "Two people had answered the same customer differently."
+  },
+  {
+   "kind": "fact",
+   "text": "Support case 1187 of 6 October 2026: Mrs Jurić received two tickets for the same seat from a reprint at the counter, and the older one was voided by hand.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Before reprinting a lost ticket at the counter, the clerk voids the old one and asks for the booking e-mail or an identity document.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "In support case 942 a customer never got her tickets because she had typed `gmial.com` as her mail domain.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 15 July 2026 we decided that the checkout page asks for confirmation when a mail domain looks like a misspelt common one.",
+   "why": "Mistyped domains were a frequent reason for missing tickets."
+  },
+  {
+   "kind": "fact",
+   "text": "In November 2026 support handled 212 cases, 71 of them about mails that had not arrived.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A school group from Gimnazija Marulić, 64 pupils and 5 teachers, is booked for the matinee on 14 January 2027.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Groups of more than 20 are booked by Marta Kovac personally, with an invoice due 14 days before the performance.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Schools pay by bank transfer only, because most of them cannot pay by card.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The pensioners' association Zlatna Jesen takes a block of about 30 seats for the first Sunday matinee of each month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A customer with a guide dog, Mr Perković, is seated at the end of a row by the aisle; the box office keeps a note of this in his account.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Customer accounts unused for three years are deleted, as the privacy notice published on 5 May 2026 promises.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "A request to delete personal data is handed to Ana Horvat, who completes it within 30 days and confirms it in writing.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our data protection officer is the lawyer Vesna Matić, who visits on the first Thursday of March and September.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "A copy of the production database may not be taken to a laptop; problems are reproduced on staging with invented customers.",
+   "why": "The data protection officer required it in March 2026."
+  },
+  {
+   "kind": "fact",
+   "text": "The City Theatre's technical contact is Goran Šimić, who prefers e-mail with the performance id in the subject.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The City Theatre gets its monthly sales summary by the third working day of the following month.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The Harbour Playhouse's bookkeeper is Petra Vidović, and she checks every monthly statement line by line.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We repaid the Harbour Playhouse's April shortfall with the May statement, as a separate line.",
+   "why": "Their bookkeeping cannot accept a changed April statement."
+  },
+  {
+   "kind": "procedure",
+   "text": "Before a statement goes to a partner, a second person compares its total with the sum of the payments for that month.",
+   "why": "A wrong statement to the Harbour Playhouse went unnoticed until they queried it."
+  },
+  {
+   "kind": "fact",
+   "text": "The Lantern Theatre has 180 seats and performs from Wednesday to Sunday.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The Lantern's manager, Luka Bašić, sends the next month's programme by the 15th, and Marta Kovac enters it within a week.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Billetnett sold 1,140 of our tickets between September and November 2026.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Billetnett may sell at most 10% of the seats of any performance.",
+   "why": "The theatres want to keep the rest for their own box office and web sales."
+  },
+  {
+   "kind": "fact",
+   "text": "The resale agreement with Billetnett was signed in Oslo on 12 February 2026.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Disputed card payments are answered in the Mollara portal within seven days, with the door scan record attached if the ticket was used.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Our account manager at Mollara is Sofie Lind, reachable by e-mail and at a video call on the first Monday of the month.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "Card payments failed for 25 minutes on 21 August 2026 because of an outage at Mollara, which its status page confirmed only afterwards.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "When card payments are down, the box office takes cash and the sales page shows a banner saying to try again later.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The card terminals at the counters are rented from the bank at 12 euros each a month.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 12 December 2026 the terminal at counter 2 lost its connection all evening because its network cable had been crushed under a moved cabinet.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "At closing, each clerk counts the cash drawer and both clerk and box office lead sign the sheet.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The waiting room from Kolona costs us 900 euros for each large opening.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The waiting room is switched on at Kolona's console one hour before a large opening and switched off once the queue has been empty for 20 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 3 November 2026 we decided not to move to a second production server before the 2027 subscription opening.",
+   "why": "The waiting room already limits the load, and a second server does not fit a single SQLite file."
+  },
+  {
+   "kind": "decision",
+   "text": "Backups are copied every day to a Hetzner Storage Box in Helsinki.",
+   "why": "A copy on the same site as the server would not survive a site failure."
+  },
+  {
+   "kind": "constraint",
+   "text": "Backup files are encrypted with age before they leave the server, and the private key is kept in the office safe and by Sanja Peric.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The office safe is in the finance room on the first floor, and Dubravka Lisak and Marta Kovac hold its keys.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Shared passwords are kept in Vaultwarden, and any password a departing colleague could see is changed within a week.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "We chose Vaultwarden on our own staging network over a paid password service in February 2026.",
+   "why": "It saved about 400 euros a year."
+  },
+  {
+   "kind": "fact",
+   "text": "The code is hosted on a Forgejo instance, and the checks for each push run on a Mac mini under Sanja Peric's desk.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "No checks ran on 30 July 2026 because the Mac mini had gone to sleep after a system update reset its power settings.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The developers' laptops are replaced every four years; the next two are due in spring 2027.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Laptops with access to production must have full disk encryption switched on.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "A UPS under counter 1 keeps the box office switch and two PCs running for about 20 minutes.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "During the power cut of 8 November 2026 counters 3 and 4 stopped at once because they are not connected to the UPS.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "In a power or network failure at the venue, ushers admit people using the printed seat list made two hours before the performance.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "From the 2026-27 season the foyer has its own guest Wi-Fi, separate from the network of the scanners and counters.",
+   "why": "Visitors' phones had slowed the door scanning before shows."
+  },
+  {
+   "kind": "fact",
+   "text": "The mobile signal in the basement box office is too weak for text codes, so staff use authenticator apps there.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "New box office clerks practise for two shifts on staging before they sell at a counter.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Ines Radman walks through each new hall plan in the hall itself, usually on a Monday when the house is dark.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "In February 2026 seats D-011 and D-012 were sold although a lighting desk stood on them, because the technicians had not told the office about the set-up.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The technical director Damir Jelić reports seats needed for equipment at least two weeks before the first performance of a production.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The new production of The Seagull opens on 19 March 2027, and its sales start on 2 February 2027.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "The plan for the first quarter of 2027, agreed on 15 December 2026, is Apple Wallet tickets first and seat exchange by customers second.",
+   "why": "Customers ask for tickets on the phone far more often than for exchanges."
+  },
+  {
+   "kind": "decision",
+   "text": "On 10 June 2026 we put a native mobile app on the list of things we will not do.",
+   "why": "Most customers buy only a few times a year and will not install one."
+  },
+  {
+   "kind": "fact",
+   "text": "An accessibility check of the sales page by an outside consultant is booked for 11 and 12 March 2027 at 2,400 euros.",
+   "why": ""
+  },
+  {
+   "kind": "failure_cause",
+   "text": "In support case 1033 a customer using a screen reader could not finish a purchase because the payment button had no label.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "The sales page is walked through with the keyboard alone before each release that changes checkout.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The sales page is offered in Croatian and English, and translations are checked by Ivana Grgić from the press office.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "Announcements about outages on social media are written by Ivana Grgić, not by developers.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "For the outage of 14 November 2026 we gave affected presale customers a second booking window the next day.",
+   "why": "Many had been turned away while seats were still being offered to others."
+  },
+  {
+   "kind": "fact",
+   "text": "The New Year's Eve gala on 31 December 2026 had sold out by 10 December.",
+   "why": ""
+  },
+  {
+   "kind": "procedure",
+   "text": "During the gala and premieres one developer keeps a phone with them until the interval.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The box office is closed on 25 December and 1 January, while web sales stay open.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "No releases are made between 23 December 2026 and 4 January 2027.",
+   "why": "Holiday sales are high and few people are around to fix faults."
+  },
+  {
+   "kind": "procedure",
+   "text": "Invoices from suppliers go to Dubravka Lisak with the cost centre `TICKETS` written on them.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "The yearly maintenance visit for the ticket printers is in June and cost 320 euros in 2026.",
+   "why": ""
+  },
+  {
+   "kind": "constraint",
+   "text": "Any purchase for the ticket system above 500 euros needs the signature of the managing director, Tomislav Pavić.",
+   "why": ""
+  },
+  {
+   "kind": "fact",
+   "text": "Tomislav Pavić receives a one-page status of the ticket system at the end of every month.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "On 29 September 2026 we ended the paid log service and keep logs on the server for 90 days.",
+   "why": "It cost 80 euros a month and was opened only twice in half a year."
+  },
+  {
+   "kind": "failure_cause",
+   "text": "On 6 December 2026 the confirmation mails went out 40 minutes late because Postvogel throttled us after a newsletter was sent from the same account.",
+   "why": ""
+  },
+  {
+   "kind": "decision",
+   "text": "Since 9 December 2026 the newsletter is sent from a separate account.",
+   "why": "It must not delay ticket confirmations."
+  }
+ ]
+}
