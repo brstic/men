@@ -55,8 +55,9 @@ pub fn mirror(st: &Store, id: &Ident) -> Result<bool> {
     let mark = d.join(format!("{}.near.sig", id.project_id));
     let on = crate::judge::enabled(st);
     let sig: String = st.conn.query_row(
-        "SELECT COUNT(*)||':'||COALESCE(MAX(rid),0)||':'||COALESCE(MAX(superseded_ms),0)||':'||COALESCE(SUM(status='active' AND tombstoned=0),0) FROM memories WHERE project_id=? OR project_id IS NULL",
-        [&id.project_id],
+        "SELECT COUNT(*)||':'||COALESCE(MAX(rid),0)||':'||COALESCE(MAX(superseded_ms),0)||':'||COALESCE(SUM(status='active' AND tombstoned=0 AND (expires_ms IS NULL OR expires_ms>?2)),0)
+           ||':'||COALESCE(SUM(penalty>0),0) FROM memories WHERE project_id=?1 OR project_id IS NULL",
+        params![id.project_id, now_ms()],
         |r| r.get(0),
     )?;
     let sig = format!("{sig}:{on}:{}:{}:{}", crate::judge::model(st), crate::judge::daily_limit(st), crate::trial::percent(st));
@@ -65,9 +66,9 @@ pub fn mirror(st: &Store, id: &Ident) -> Result<bool> {
     }
     let (files, recs, news) = crate::judge::list(st, &id.project_id, false)?;
     let names: Vec<String> = files.iter().filter_map(|f| Some(f.file_name()?.to_string_lossy().into_owned())).collect();
-    let mut q = st.conn.prepare("SELECT key, kind, title, body, COALESCE(rationale,''), alternatives, created_ms FROM memories WHERE id=? AND tombstoned=0")?;
-    let text: Vec<String> = recs.iter().map(|r| q.query_row(params![r.id], |r| crate::judge::brief(r, "")).unwrap_or_default()).collect();
-    let v = json!({"files": names, "news": news, "text": text, "ids": recs.iter().map(|r| &r.id).collect::<Vec<_>>(), "on": on, "model": crate::judge::model(st), "limit": crate::judge::daily_limit(st), "held": crate::trial::percent(st)});
+    let mut q = st.conn.prepare(&format!("SELECT {}, penalty>0 AND project_id IS NOT NULL FROM memories WHERE id=? AND tombstoned=0", crate::judge::BRIEF))?;
+    let (text, vain): (Vec<String>, Vec<bool>) = recs.iter().map(|r| q.query_row(params![r.id], |r| Ok((crate::judge::brief(r, "")?, r.get::<_, bool>(8)?))).unwrap_or_default()).unzip();
+    let v = json!({"files": names, "news": news, "text": text, "vain": vain, "until": recs.iter().map(|r| r.until).collect::<Vec<_>>(), "ids": recs.iter().map(|r| &r.id).collect::<Vec<_>>(), "on": on, "model": crate::judge::model(st), "limit": crate::judge::daily_limit(st), "held": crate::trial::percent(st)});
     put(&main, v.to_string().as_bytes())?;
     put(&mark, sig.as_bytes())?;
     // what sessions said is only needed while they last
@@ -167,6 +168,15 @@ pub fn early(home: &Path, event: &str, inp: &Value) -> bool {
 }
 
 impl Copy {
+    /// What was said before this message, newest first.
+    pub fn before(&self) -> Vec<String> {
+        session(&self.dir, &self.sid).1["before"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
+    }
+
+    pub fn has_reminder(&self) -> bool {
+        self.v["ids"].as_array().into_iter().flatten().any(|i| i.as_str().is_some_and(crate::judge::is_reminder))
+    }
+
     /// Numbers and reasons, asked without the store.
     pub fn ask(&self, about: &str, question: &str) -> Result<Value> {
         let day = crate::util::local_minute(now_ms())[..10].to_string();
@@ -175,13 +185,16 @@ impl Copy {
         anyhow::ensure!(n < self.v["limit"].as_i64().unwrap_or(0), "the daily limit is reached");
         put(&f, format!("{day} {}", n + 1).as_bytes())?;
         let files: Vec<PathBuf> = self.v["files"].as_array().context("files")?.iter().filter_map(|x| x.as_str()).map(|x| self.dir.join(x)).collect();
-        let before: Vec<String> = session(&self.dir, &self.sid).1["before"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
-        let ask = crate::judge::question(&before, about, self.v["news"].as_str().unwrap_or(""));
+        let ask = crate::judge::question(&self.before(), about, self.v["news"].as_str().unwrap_or(""));
         crate::judge::ask_parts(self.v["model"].as_str().unwrap_or("sonnet"), &files, &ask, question, Duration::from_secs(40))
     }
 
     pub fn id(&self, n: &Value) -> Option<String> {
-        self.v["ids"].get(n.as_u64()?.checked_sub(1)? as usize)?.as_str().filter(|t| !t.is_empty()).map(String::from)
+        let n = n.as_u64()?.checked_sub(1)? as usize;
+        if self.v["until"][n].as_i64().is_some_and(|e| e <= now_ms()) {
+            return None; // it held until yesterday
+        }
+        self.v["ids"].get(n)?.as_str().filter(|t| !t.is_empty()).map(String::from)
     }
 
     fn text(&self, id: &str) -> Option<&str> {
@@ -190,13 +203,19 @@ impl Copy {
     }
 
     /// The chosen records as text, without those this context already has.
-    pub fn deliver(&self, prompt: &str, ids: &[String]) -> String {
+    pub fn deliver(&self, prompt: &str, before: &[String], ids: &[String]) -> String {
         if crate::trial::held_back(self.v["held"].as_i64().unwrap_or(0), &format!("{}:{}", self.sid, sha256_hex(prompt.as_bytes()))) {
             return String::new();
         }
         let seen = session(&self.dir, &self.sid).1["shown"].clone();
-        let l: Vec<&str> = ids.iter().filter(|i| seen[key(i)] != json!(i)).filter_map(|i| self.text(i)).collect();
-        if l.is_empty() { String::new() } else { crate::judge::heading("for this request", &l.join("\n")) }
+        let said = format!("{prompt}\n{}", before.join("\n"));
+        let vain = |i: &String| self.v["ids"].as_array().and_then(|a| a.iter().position(|x| x == i)).is_some_and(|n| self.v["vain"][n] == true);
+        let l: Vec<(bool, String)> = ids
+            .iter()
+            .filter(|i| seen[key(i)] != json!(i))
+            .filter_map(|i| self.text(i).filter(|t| !vain(i) || crate::judge::named(&said, t)).map(|t| (crate::judge::is_reminder(i), t.to_string())))
+            .collect();
+        crate::judge::both("for this request", &l)
     }
 
     pub fn shown(&self, ids: &[String]) {

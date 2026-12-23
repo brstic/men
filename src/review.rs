@@ -32,7 +32,7 @@ const INSTRUCTIONS: &str = r#"You are the curator of a developer's long-term mem
 - keep: true, useful later (a decision and why, a constraint, a cause of a failure, a procedure, a fact about the user, their projects, people, servers, devices), and not already covered.
 - edit: worth keeping but the title is vague, wrong or too long, or the kind/scope is wrong. Give the corrected "title" (one clear sentence, same language as the original) and/or "kind"/"scope". Never invent facts that are not in the candidate or its evidence.
 - merge: says the same as an EXISTING entry (or another candidate) — give its key in "merge_into"; the other one stays.
-- drop: noise — transient task chatter ("now we will fix X"), a status that was only true for a moment, something obvious or generic, a guess with no basis in the evidence, something contradicted by the evidence, or a secret/credential.
+- drop: noise — transient task chatter ("now we will fix X"), a status that was only true for a moment (one that says until when it holds is not noise: it ends by itself), something obvious or generic, a guess with no basis in the evidence, something contradicted by the evidence, or a secret/credential.
 - unsure: ONLY when a human must decide (e.g. two candidates contradict each other and the evidence does not say which holds). Use it rarely.
 
 Scope: "personal" = about the user themselves (preferences, setup, how they like to work) and valid in every project; "project" = about this project; "global" = general technical knowledge worth having everywhere.
@@ -58,7 +58,7 @@ fn effort(st: &Store) -> Option<String> {
 pub fn pending(st: &Store) -> i64 {
     st.conn
         .query_row(
-            "SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active' AND tombstoned=0 AND kind<>'instruction' AND created_ms<=?",
+            "SELECT COUNT(*) FROM memories WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active' AND tombstoned=0 AND kind NOT IN ('instruction','reminder') AND created_ms<=?",
             [now_ms() - MIN_AGE_MS],
             |r| r.get(0),
         )
@@ -86,6 +86,7 @@ struct Cand {
     body: String,
     rationale: Option<String>,
     project: Option<String>,
+    ends: Option<i64>,
 }
 
 /// One review pass over at most `BATCH` pending entries (one model call).
@@ -99,12 +100,12 @@ pub fn run(st: &mut Store) -> Result<Value> {
     st.meta_set("auto_review_ms", &now_ms().to_string())?;
     let cands: Vec<Cand> = {
         let mut s = st.conn.prepare(
-            "SELECT id, key, kind, scope, title, body, rationale, project_id FROM memories
-             WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active' AND tombstoned=0 AND kind<>'instruction' AND created_ms<=?
+            "SELECT id, key, kind, scope, title, body, rationale, project_id, expires_ms FROM memories
+             WHERE origin LIKE 'auto:%' AND reviewed=0 AND status='active' AND tombstoned=0 AND kind NOT IN ('instruction','reminder') AND created_ms<=?
              ORDER BY created_ms LIMIT ?",
         )?;
         s.query_map(params![now_ms() - MIN_AGE_MS, BATCH as i64], |r| {
-            Ok(Cand { id: r.get(0)?, key: r.get(1)?, kind: r.get(2)?, scope: r.get(3)?, title: r.get(4)?, body: r.get(5)?, rationale: r.get(6)?, project: r.get(7)? })
+            Ok(Cand { id: r.get(0)?, key: r.get(1)?, kind: r.get(2)?, scope: r.get(3)?, title: r.get(4)?, body: r.get(5)?, rationale: r.get(6)?, project: r.get(7)?, ends: r.get(8)? })
         })?
         .flatten()
         .collect()
@@ -120,6 +121,9 @@ pub fn run(st: &mut Store) -> Result<Value> {
         text.push_str(&format!("\n### {} [{}|{}] project {}\n{}", c.key, c.kind, c.scope, pname, one_line(&c.title, 300)));
         if !c.body.trim().is_empty() {
             text.push_str(&format!("\n  body: {}", one_line(&c.body, 400)));
+        }
+        if let Some(e) = c.ends {
+            text.push_str(&format!("\n  holds until: {}", &crate::util::local_minute(e)[..10]));
         }
         if let Some(r) = c.rationale.as_deref().filter(|r| !r.trim().is_empty()) {
             text.push_str(&format!("\n  why: {}", one_line(r, 200)));
@@ -171,7 +175,7 @@ fn apply(st: &mut Store, cands: &[Cand], out: &Value) -> Result<Value> {
     let (mut kept, mut edited, mut merged, mut dropped, mut unsure, mut failed) = (0, 0, 0, 0, 0, 0);
     let mut log = vec![];
     for d in out["decisions"].as_array().cloned().unwrap_or_default() {
-        let key = d["key"].as_str().unwrap_or("");
+        let Some(key) = crate::util::meant(d["key"].as_str().unwrap_or(""), cands.iter().map(|c| c.key.as_str())) else { continue };
         let Some(c) = cands.iter().find(|c| c.key == key) else { continue };
         let reason = one_line(d["reason"].as_str().unwrap_or(""), 160);
         let action = d["action"].as_str().unwrap_or("unsure");

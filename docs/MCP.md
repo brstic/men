@@ -172,7 +172,7 @@ Exact content by ID: event (E-…), memory (D-…/R-…/key.vN), task (T-…), c
 
 ### `men_remember` — MEN: remember
 
-Record a decision, constraint, failure cause, attempt, preference or proposed rule. Call when the user corrects a request, when a decision is made, or when a failure cause is established. Rules (kind=instruction) are only a PROPOSAL until the user confirms them. To update an existing record, pass key + expected_version.
+Record a decision, constraint, failure cause, attempt, preference or proposed rule. Call when the user corrects a request, when a decision is made, or when a failure cause is established. Rules (kind=instruction) are only a PROPOSAL until the user confirms them. kind=reminder: the user wants to be told something when a situation comes ("next time we work on billing, remind me of the VAT"); text = "When <situation>: <what>". To update an existing record, pass key + expected_version.
 
 ```json
 {
@@ -194,7 +194,8 @@ Record a decision, constraint, failure cause, attempt, preference or proposed ru
         "fact",
         "instruction",
         "note",
-        "attempt"
+        "attempt",
+        "reminder"
       ]
     },
     "text": {
@@ -254,7 +255,7 @@ Record a decision, constraint, failure cause, attempt, preference or proposed ru
     },
     "expires": {
       "type": "string",
-      "description": "expiry (ISO or '14d')"
+      "description": "last day it holds (YYYY-MM-DD) or '14d', for what ends by itself: a temporary state, a meeting, a deadline"
     },
     "key": {
       "type": "string"

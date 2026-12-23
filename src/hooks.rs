@@ -672,8 +672,9 @@ fn session_start_event(id: &Ident, inp: &Value, raw_sha: &str, at_ms: i64) -> Ne
 }
 
 fn session_start(c: &mut Ctx) -> Result<(String, i32)> {
-    if let Some(st) = c.st.as_ref() {
+    if let Some(st) = c.st.as_mut() {
         ensure_ui(st);
+        knowledge::retire_expired(st);
     }
     let id = c.id.clone().unwrap();
     // Idempotency key: the payload of a second compaction (or resume) of the same session is
@@ -918,7 +919,8 @@ fn user_prompt(c: &mut Ctx) -> Result<(String, i32)> {
                 if r.durability.contains("duplicate") {
                     continue;
                 }
-                let _ = st.conn.execute("UPDATE memories SET reviewed=0 WHERE id=?", [&r.id]);
+                // (a reminder has nothing to review: it is the user's sentence, and it ends when it is told)
+                let _ = st.conn.execute("UPDATE memories SET reviewed=? WHERE id=?", rusqlite::params![if s.kind == "reminder" { 2 } else { 0 }, r.id]);
                 noted.push(if rule {
                     format!("proposed rule {} “{}” (the user confirms with `men confirm {}`)", r.key, s.text, r.key)
                 } else {
@@ -988,7 +990,6 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool, par
     let mut used = 0;
     // deliveries are written once, in one commit (each autocommit write would be its own fsync)
     let mut delivered: Vec<(String, String)> = vec![];
-    let mut touched: Vec<String> = vec![];
     // what the trial is about: project memories, recipes and paths (rules and personal knowledge always go in)
     let mut tried: Vec<String> = vec![];
     let mut tried_tokens = 0;
@@ -1017,7 +1018,8 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool, par
         let kind = h["kind"].as_str().unwrap_or("").to_string();
         let penalty: f64 = st.conn.query_row("SELECT penalty FROM memories WHERE id=?", [&mid], |r| r.get(0)).unwrap_or(0.0);
         let score = h["score"].as_f64().unwrap_or(0.0) - penalty;
-        if score < 4.5 || h["freshness"].as_str() != Some("active") {
+        // words alone cannot tell whether the situation of a reminder has come: the judge says that
+        if score < 4.5 || h["freshness"].as_str() != Some("active") || kind == "memory:reminder" {
             continue;
         }
         if seen(st, &format!("mem:{key}")).as_deref() == Some(mid.as_str()) {
@@ -1060,7 +1062,6 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool, par
         used += t;
         lines.push(line);
         delivered.push((format!("mem:{key}"), mid.clone()));
-        touched.push(mid);
     }
     crate::util::mark("delta: entities and lines");
     // how a similar request was handled before (only a clearly similar one, once per context)
@@ -1111,10 +1112,6 @@ pub fn delta(st: &mut Store, id: &Ident, sid: &str, prompt: &str, dry: bool, par
             let now = crate::util::now_iso();
             for (item, ver) in &delivered {
                 tx.execute("INSERT OR REPLACE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)", rusqlite::params![sid, epoch, item, ver, now])?;
-            }
-            // used knowledge gains importance (see maintain::importance_sql)
-            for mid in &touched {
-                tx.execute("UPDATE memories SET access_count=access_count+1, last_access_ms=? WHERE id=?", rusqlite::params![crate::util::now_ms(), mid])?;
             }
             if !tried.is_empty() {
                 crate::trial::record(&tx, &crate::trial::Entry { session: sid, project: &id.project_id, place: "prompt", arm: if held { "held" } else { "on" }, items: &tried, tokens: if held { 0 } else { tried_tokens } })?;

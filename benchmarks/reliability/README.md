@@ -66,5 +66,27 @@ The real prompts are private: neither they nor the grades are in this repository
 versions showed, so another version could still find records nobody has graded. The breadth of the choice was tuned on the
 other half of the prompts. The 90 questions had been used for one earlier measurement.
 
+Repeated on 2026-12-23 with the same version: 97 and 98 of 132 (73–74 %), and 38–41 of the records shown had never been graded.
+So the 83 % above is partly luck of the graded pool (it held everything that very run had shown); 73 % is the careful number.
+
+## Reminders, end dates, use (2026-12-23)
+
+Real Claude (Haiku talks, Opus reads the conversation, Sonnet chooses) on temporary projects; `tests/v3.rs` covers the same with a fake model.
+
+| | |
+|---|---|
+| A reminder said in a sentence becomes a record (repeated readings of 2 conversations) | 20/20 |
+| … comes when its situation comes, and Claude says it | 3/3 |
+| … stays silent in other work before and after | 6/6 |
+| "every time…" and "tomorrow at 10…" do not become reminders | 4/4 |
+| "This week X is away" gets its last day | 8/8 |
+| Six real conversations read again: new records that got an end they should not have | 0 of 10 |
+| Readings where a slip in copying an event's ID threw away what rested on it | 1 of 8 before, 0 of 30 since events carry short numbers |
+
+Verdicts on what had been shown in those six conversations, given twice: of 205 records 189 got the same verdict, 16 moved one step,
+none went from *used* to *beside the point* or back (first reading: 82 used, 71 fitting, 30 beside the point, rules not judged). For about
+two thirds of the 30 the subject is nowhere in the conversation; for the rest it is mentioned and the verdict can be disputed. That is
+why it takes three conversations, one shared word is enough to be shown all the same, and one use clears it.
+
 **Cost.** One question to the model per prompt (Sonnet), and one per batch of changes: about 35k cached tokens on a project
 of 700 records, 230k on one of 2,900 (three parts at once). It answers in 4–6 s, p95 under 8 s. Limit: `men settings set judge_daily_limit N`.

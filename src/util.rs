@@ -80,6 +80,41 @@ pub fn date_of(ms: i64) -> String {
     iso(ms)[..10].to_string()
 }
 
+/// The last moment of a calendar day ("YYYY-MM-DD") where the user is.
+pub fn day_end(day: &str) -> Option<i64> {
+    let utc = parse_iso(day.trim().get(..10)?)?;
+    Some(utc - local_offset_ms(utc) + 86_399_999)
+}
+
+/// The ID a model meant: itself, or the only one that differs by a letter or two. (Copying sixteen random
+/// characters, a model gets one wrong now and then; everything resting on that ID would be lost.)
+pub fn meant<'a>(id: &str, among: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let a: Vec<char> = id.trim().chars().collect();
+    let mut near: Vec<&str> = vec![];
+    for x in among {
+        if x == id.trim() {
+            return Some(x);
+        }
+        let b: Vec<char> = x.chars().collect();
+        if a.len() < 14 || a.len().abs_diff(b.len()) > 2 || a[..2] != b[..2] {
+            continue;
+        }
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.iter().enumerate() {
+            let mut diag = std::mem::replace(&mut row[0], i + 1);
+            for (j, cb) in b.iter().enumerate() {
+                let up = row[j + 1];
+                row[j + 1] = (diag + (ca != cb) as usize).min(up + 1).min(row[j] + 1);
+                diag = up;
+            }
+        }
+        if row[b.len()] <= 2 && !near.contains(&x) {
+            near.push(x);
+        }
+    }
+    (near.len() == 1).then(|| near[0])
+}
+
 /// weekday 0=Monday
 pub fn weekday(ms: i64) -> i64 {
     let days = ms.div_euclid(86_400_000);
@@ -296,6 +331,13 @@ mod tests {
     fn iso_roundtrip() {
         let ms = 1_764_400_000_123;
         assert_eq!(parse_iso(&iso(ms)), Some(ms));
+        let ids = ["E-01MAGZTYT69T6E8X", "E-01MAGZV4PW2C5MHW", "D-01MAGZTYT69T6E8X"];
+        assert_eq!(meant("E-01MAGZYTT69T6E8X", ids), Some(ids[0]), "two letters swapped");
+        assert_eq!(meant("E-01MAGZV4PW2C5MHW", ids), Some(ids[1]));
+        assert_eq!(meant("E-01MAGZQQQQ9T6E8X", ids), None);
+        assert_eq!(meant("E-01MAGZTYT69T6E8Y", ["E-01MAGZTYT69T6E8X", "E-01MAGZTYT69T6E8Z"]), None, "two are as near: neither");
+        let end = day_end("2026-12-26").unwrap();
+        assert!(local_minute(end) == "2026-12-26 23:59" && local_minute(end + 1) == "2026-12-27 00:00");
         assert_eq!(&iso(0)[..10], "1970-01-01");
     }
     #[test]

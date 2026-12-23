@@ -4,6 +4,27 @@ This file is the durable list of what is done and what is open, so the next Clau
 Location: everything lives under `/Volumes/WORK/MEN` (`engine/` = repo + build, `data/` = default store, `bench/` = corpora, test and benchmark directories).
 Original request: `~/Downloads/MEN_MemoryEngine_Claude_Code.md`. Architecture: `docs/ADR-001-architecture.md`.
 
+## Changes 2026-12-23: reminders, end dates, learning from use (schema unchanged, v9)
+
+Three ideas taken from another assistant's memory. Measurements: `benchmarks/reliability/README.md`.
+
+- **Reminder by situation** (`kind=reminder`, key `RM-…`): kept at once from a clear sentence (`src/extract.rs`) or when the conversation
+  is read, only from the user's own words. The judge brings it when its situation comes (search never does), under its own
+  heading (`heading_remind` in `src/judge.rs`), also from the copy near. Closed by `finish_reminders` in `src/consolidate.rs` when it
+  was really handed over and Claude said it, or when the user called it off; otherwise it stays and comes in another conversation.
+  The question to the judge mentions reminders only where the project has one.
+- **End dates**: `until` from the conversation → `expires_ms` (end of that local day), only when the cited message speaks about time.
+  `knowledge::retire_expired` turns what is over into history; it runs in the background, at session start, before the judge and
+  before a conversation is read.
+- **Learning from use**: the reading of a conversation gives each shown record a verdict (`use:<key>` in `delivered`). `access_count`
+  used to rise whenever a record was shown, so what was shown by mistake rose too; now only on use. Beside the point in three
+  conversations → `penalty` (`in_vain` in `src/trial.rs`).
+- **Found on the way**: a model copying a 16-character event ID got it wrong in 1 of 8 readings, and everything resting on that ID was
+  dropped without a word. Events now carry short numbers (`E-12`), and a key with a slip of a letter or two is understood
+  (`util::meant`), also in the automatic review.
+- Known: a reminder tied to a thing that takes several conversations (a first deploy) may be said once in each until it is done.
+- 122 tests.
+
 ## Installed 2026-12-22 14:04: v3 (schema v9)
 
 - Real store migrated in about a minute; every record of the backup is still there. Way back: `backups/pre-v3-2026-12-22`

@@ -49,6 +49,14 @@ const ASK_CHANGE: &str = r#"While working on the user's request the agent has ju
 "needed": at most 3 records the agent must know to finish this very part right and is not likely to know from the code or from the request. Not records that are merely about the same area.
 Usually both are empty. Answer: {"against":[{"n":number,"why":"one short sentence: what the record says and what the change does instead"}],"needed":[numbers]}"#;
 
+/// Said only where the list holds a reminder: everywhere else the question stays as it was measured.
+const ON_REMINDERS: &str = r#"
+The list also holds reminders (kind "reminder"): the user asked to be told something when a certain situation comes. Besides the rest, name in "needed" a reminder whose very situation this work starts or continues. One that only shares the project, the area or some words is not named."#;
+
+pub fn with_reminders(question: &str, any: bool) -> String {
+    format!("{question}{}", if any { ON_REMINDERS } else { "" })
+}
+
 /// Changes are looked at together, at most this often per session.
 const CHANGE_EVERY: Duration = Duration::from_secs(90);
 
@@ -58,6 +66,17 @@ pub struct Rec {
     line: String,
     born: i64,
     ended: Option<i64>,
+    /// the last moment it holds, when that was said
+    pub until: Option<i64>,
+}
+
+/// " (until 2026-12-26)" for what holds only for a time.
+fn until(ms: Option<i64>) -> String {
+    ms.map(|e| format!(" (until {})", &crate::util::local_minute(e)[..10])).unwrap_or_default()
+}
+
+pub fn is_reminder(id: &str) -> bool {
+    id.starts_with("RM-")
 }
 
 fn dir(home: &Path) -> PathBuf {
@@ -93,15 +112,16 @@ pub fn enabled(st: &Store) -> bool {
 /// that new ones only add to the end. `past`: also the ones replaced since (for questions about the past).
 fn records(st: &Store, project: &str, past: bool) -> Result<Vec<Rec>> {
     let mut q = st.conn.prepare(
-        "SELECT id, key, kind, title, created_ms, superseded_ms FROM memories WHERE tombstoned=0 AND kind<>'recipe'
+        "SELECT id, key, kind, title, created_ms, superseded_ms, expires_ms FROM memories WHERE tombstoned=0 AND kind<>'recipe'
          AND (status='active' OR (?2 AND status='superseded')) AND (project_id=?1 OR project_id IS NULL)
          AND (expires_ms IS NULL OR expires_ms>?3) ORDER BY created_ms, rid",
     )?;
     let mut v: Vec<(bool, Rec)> = q
         .query_map(params![project, past, now_ms()], |r| {
             let (kind, title, born): (String, String, i64) = (r.get(2)?, r.get(3)?, r.get(4)?);
-            let line = format!("{kind} {} {}", crate::util::iso(born).get(..10).unwrap_or(""), trunc(&one_line(&title, 260), 260));
-            Ok((matches!(kind.as_str(), "instruction" | "constraint" | "preference" | "decision"), Rec { id: r.get(0)?, key: r.get(1)?, line, born, ended: r.get(5)? }))
+            let ends: Option<i64> = r.get(6)?;
+            let line = format!("{kind} {} {}{}", crate::util::iso(born).get(..10).unwrap_or(""), trunc(&one_line(&title, 260), 260), until(ends));
+            Ok((matches!(kind.as_str(), "instruction" | "constraint" | "preference" | "decision" | "reminder"), Rec { id: r.get(0)?, key: r.get(1)?, line, born, ended: r.get(5)?, until: ends }))
         })?
         .flatten()
         .collect();
@@ -151,7 +171,7 @@ pub fn list(st: &Store, project: &str, past: bool) -> Result<(Vec<PathBuf>, Vec<
     }
     // numbers of the written list first, then the new ones
     let mut by: std::collections::HashMap<String, Rec> = now.into_iter().map(|r| (r.id.clone(), r)).collect();
-    let mut out: Vec<Rec> = old.iter().map(|i| by.remove(i).unwrap_or(Rec { id: String::new(), key: String::new(), line: String::new(), born: i64::MAX, ended: None })).collect();
+    let mut out: Vec<Rec> = old.iter().map(|i| by.remove(i).unwrap_or(Rec { id: String::new(), key: String::new(), line: String::new(), born: i64::MAX, ended: None, until: None })).collect();
     let mut news: Vec<Rec> = by.into_values().collect();
     news.sort_by_key(|r| r.born);
     let mut note = String::new();
@@ -162,7 +182,7 @@ pub fn list(st: &Store, project: &str, past: bool) -> Result<(Vec<PathBuf>, Vec<
         note.push_str("Newer records:\n");
         for r in &news {
             note.push_str(&format!("{}. {}\n", out.len() + 1, r.line));
-            out.push(Rec { id: r.id.clone(), key: r.key.clone(), line: String::new(), born: r.born, ended: r.ended });
+            out.push(Rec { id: r.id.clone(), key: r.key.clone(), line: String::new(), born: r.born, ended: r.ended, until: r.until });
         }
     }
     Ok((parts(&old), out, note))
@@ -261,7 +281,7 @@ impl Reply {
         out
     }
     fn against(&self, at: Option<i64>) -> Vec<(String, String)> {
-        self.v["against"].as_array().into_iter().flatten().filter_map(|x| Some((self.id(&x["n"], at)?, one_line(x["why"].as_str()?, 300)))).take(3).collect()
+        self.v["against"].as_array().into_iter().flatten().filter_map(|x| Some((self.id(&x["n"], at)?, one_line(x["why"].as_str()?, 300)))).filter(|x| !is_reminder(&x.0)).take(3).collect()
     }
 }
 
@@ -341,7 +361,8 @@ fn consult(st: &Store, id: &Ident, about: &str, before: &[String], search: &str,
             ask = format!("<more-records>\n{s}</more-records>\n{ask}");
         }
     }
-    Ok(Reply { v: ask_parts(&model(st), &files, &ask, question, GIVE_UP)?, recs, extra })
+    let any = matches!(question, ASK_PROMPT | ASK_CHANGE) && recs.iter().any(|r| is_reminder(&r.id) && r.ended.is_none());
+    Ok(Reply { v: ask_parts(&model(st), &files, &ask, &with_reminders(question, any), GIVE_UP)?, recs, extra })
 }
 
 /// Ids of the records needed for a request, the most important first.
@@ -504,15 +525,17 @@ fn show(st: &Store, id: &Ident, mid: &str) -> Option<String> {
         crate::validity::State::Gone(_) => return None,
     };
     st.conn
-        .query_row("SELECT key, kind, title, body, COALESCE(rationale,''), alternatives, created_ms FROM memories WHERE id=? AND tombstoned=0", [mid], |r| brief(r, &note))
+        .query_row(&format!("SELECT {BRIEF} FROM memories WHERE id=? AND tombstoned=0"), [mid], |r| brief(r, &note))
         .ok()
 }
 
-/// key, kind, title, body, why, alternatives, created → the text
+pub const BRIEF: &str = "key, kind, title, body, COALESCE(rationale,''), alternatives, created_ms, expires_ms";
+
+/// The columns of `BRIEF` → the text
 pub fn brief(r: &rusqlite::Row, note: &str) -> rusqlite::Result<String> {
     let (key, kind, title, body, why, alt, ms): (String, String, String, String, String, String, i64) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?);
     let alt: Vec<String> = serde_json::from_str(&alt).unwrap_or_default();
-    let mut l = format!(" - {key} {kind} “{}” [{}]{note}", one_line(&title, 400), crate::util::iso(ms).get(..10).unwrap_or(""));
+    let mut l = format!(" - {key} {kind} “{}” [{}]{}{note}", one_line(&title, 400), crate::util::iso(ms).get(..10).unwrap_or(""), until(r.get(7)?));
     for (name, t, n) in [("", body, 420), ("why: ", why, 260), ("rejected: ", alt.join("; "), 200)] {
         if !t.trim().is_empty() {
             l.push_str(&format!("\n   {name}{}", one_line(&t, n)));
@@ -647,7 +670,8 @@ const STORE_MS: u64 = 700;
 fn run_near(c: crate::near::Copy, job: &Path, v: &Value) -> Result<bool> {
     let (sid, prompt, action) = (v["session"].as_str().unwrap_or("").to_string(), v["prompt"].as_str().unwrap_or("").to_string(), v["kind"] == "action");
     let (home, cwd) = (PathBuf::from(v["home"].as_str().unwrap_or("")), PathBuf::from(v["cwd"].as_str().unwrap_or("")));
-    let asked = if action { c.ask(&about_action(&prompt, &remotes(&cwd, &prompt)), ASK_ACTION) } else { c.ask(&about_prompt(&prompt), ASK_PROMPT) };
+    let before = c.before();
+    let asked = if action { c.ask(&about_action(&prompt, &remotes(&cwd, &prompt)), ASK_ACTION) } else { c.ask(&about_prompt(&prompt), &with_reminders(ASK_PROMPT, c.has_reminder())) };
     if !action {
         crate::near::heard(&home, &sid, &prompt);
     }
@@ -667,16 +691,17 @@ fn run_near(c: crate::near::Copy, job: &Path, v: &Value) -> Result<bool> {
         }
     }
     ids.truncate(MAX_PICKS);
-    let why: Vec<(String, String)> = r["against"].as_array().into_iter().flatten().filter_map(|x| Some((c.id(&x["n"])?, one_line(x["why"].as_str()?, 300)))).take(3).collect();
+    let why: Vec<(String, String)> = r["against"].as_array().into_iter().flatten().filter_map(|x| Some((c.id(&x["n"])?, one_line(x["why"].as_str()?, 300)))).filter(|x| !is_reminder(&x.0)).take(3).collect();
     let (tx, rx) = std::sync::mpsc::channel();
     let store = {
-        let (sid, prompt, ids, why, cwd) = (sid.clone(), prompt.clone(), ids.clone(), why.clone(), cwd.clone());
+        let (sid, prompt, ids, why, cwd, before) = (sid.clone(), prompt.clone(), ids.clone(), why.clone(), cwd.clone(), before.clone());
         std::thread::spawn(move || {
             let r = (|| -> Result<String> {
                 let mut st = Store::open(20_000)?;
                 st.group_commits()?; // nothing here is worth waiting for the disk
+                crate::knowledge::retire_expired(&mut st);
                 let id = crate::ident::resolve(&st, &cwd)?.context("not a MEN project")?;
-                let t = if action { object(&mut st, &id, &sid, &why, AGAINST_COMMAND)? } else { deliver(&mut st, &id, &sid, &prompt, &ids, "for this request")? };
+                let t = if action { object(&mut st, &id, &sid, &why, AGAINST_COMMAND)? } else { deliver(&mut st, &id, &sid, &prompt, &before, &ids, "for this request")? };
                 let _ = tx.send(t.clone());
                 let _ = st.meta_set("judge_calls", &format!("{} {}", today(), calls_today(&st) + 1));
                 let _ = st.meta_set("judge_ok", &crate::util::now_iso());
@@ -689,7 +714,7 @@ fn run_near(c: crate::near::Copy, job: &Path, v: &Value) -> Result<bool> {
     let text = match rx.recv_timeout(Duration::from_millis(STORE_MS)) {
         Ok(t) => t,
         Err(_) if action => c.object(&why),
-        Err(_) => c.deliver(&prompt, &ids),
+        Err(_) => c.deliver(&prompt, &before, &ids),
     };
     let stop = action && !text.is_empty();
     if stop {
@@ -723,6 +748,7 @@ pub fn run_job(job: &Path) -> Result<()> {
     let r = (|| -> Result<String> {
         let mut st = Store::open(5000)?;
         st.group_commits()?;
+        crate::knowledge::retire_expired(&mut st);
         let id = crate::ident::resolve(&st, Path::new(v["cwd"].as_str().unwrap_or("")))?.context("not a MEN project")?;
         let seq: i64 = st.conn.query_row("SELECT seq FROM events WHERE id=?", [v["event"].as_str().unwrap_or("")], |r| r.get(0)).unwrap_or(i64::MAX);
         if by_search {
@@ -748,13 +774,13 @@ pub fn run_job(job: &Path) -> Result<()> {
             "change" => match consult(&st, &id, &format!("<changes>\n{prompt}</changes>"), &before, &trunc(prompt, 600), ASK_CHANGE, None) {
                 Ok(r) => {
                     let mut t = object(&mut st, &id, sid, &r.against(None), "one of the last changes seems to go against what was decided here")?;
-                    t.push_str(&deliver(&mut st, &id, sid, prompt, &r.needed(None, 3), "for the part being changed now")?);
+                    t.push_str(&deliver(&mut st, &id, sid, prompt, &before, &r.needed(None, 3), "for the part being changed now")?);
                     t
                 }
                 Err(e) => { failed(&st, &e); return Ok(String::new()) }
             },
-            _ => match choose(&st, &id, &Ask { prompt, before, at: None }) {
-                Ok(p) => deliver(&mut st, &id, sid, prompt, &p, "for this request")?,
+            _ => match choose(&st, &id, &Ask { prompt, before: before.clone(), at: None }) {
+                Ok(p) => deliver(&mut st, &id, sid, prompt, &before, &p, "for this request")?,
                 Err(e) => { failed(&st, &e); return crate::hooks::delta(&mut st, &id, sid, prompt, false, crate::hooks::Part::Records) }
             },
         };
@@ -792,6 +818,24 @@ pub fn heading_against(what: &str, lines: &str) -> String {
     format!("{SENTINEL} {what} (a check by a model: it can be wrong; the records are cited, what the user says now comes first):\n{lines}\n")
 }
 
+/// What the user asked to be told when this comes: said by the agent, in its own reply.
+pub fn heading_remind(lines: &str) -> String {
+    format!("{SENTINEL} the user asked earlier to be reminded of this when this situation comes. It has come: tell them in your reply (one sentence, in their language) and take it into account in the work:\n{lines}\n")
+}
+
+/// The chosen records and the reminders, each under its own heading.
+pub fn both(what: &str, lines: &[(bool, String)]) -> String {
+    let of = |r: bool| lines.iter().filter(|l| l.0 == r).map(|l| l.1.as_str()).collect::<Vec<_>>().join("\n");
+    let (remind, rest) = (of(true), of(false));
+    format!("{}{}", if remind.is_empty() { String::new() } else { heading_remind(&remind) }, if rest.is_empty() { String::new() } else { heading(what, &rest) })
+}
+
+/// A record that keeps being shown in vain (trial.rs) needs a word in common with what is being said.
+pub fn named(said: &str, record: &str) -> bool {
+    let long = |s: &str| crate::handoff::words(s).into_iter().filter(|w| w.chars().count() >= 5).collect();
+    crate::handoff::fuzzy_overlap(&long(record), &long(said)) > 0
+}
+
 /// "This goes against …": each record at most twice per session, so a disagreement cannot turn into a loop.
 fn object(st: &mut Store, id: &Ident, sid: &str, a: &[(String, String)], what: &str) -> Result<String> {
     let (mut lines, mut marks) = (vec![], vec![]);
@@ -810,7 +854,7 @@ fn object(st: &mut Store, id: &Ident, sid: &str, a: &[(String, String)], what: &
     Ok(heading_against(what, &lines.join("\n")))
 }
 
-fn deliver(st: &mut Store, id: &Ident, sid: &str, prompt: &str, picks: &[String], what: &str) -> Result<String> {
+fn deliver(st: &mut Store, id: &Ident, sid: &str, prompt: &str, before: &[String], picks: &[String], what: &str) -> Result<String> {
     let epoch: i64 = st.conn.query_row("SELECT context_epoch FROM sessions WHERE id=?", [sid], |r| r.get(0)).unwrap_or(0);
     let held = crate::trial::held_back(crate::trial::percent(st), &format!("{sid}:{}", crate::util::sha256_hex(prompt.as_bytes())));
     let (mut lines, mut shown, mut tried, mut tokens) = (vec![], vec![], vec![], 0);
@@ -821,22 +865,31 @@ fn deliver(st: &mut Store, id: &Ident, sid: &str, prompt: &str, picks: &[String]
             continue; // already in the agent's context
         }
         let Some(l) = show(st, id, mid) else { continue };
-        let always: bool = st.conn.query_row("SELECT project_id IS NULL OR scope='personal' OR kind IN ('instruction','preference','constraint') FROM memories WHERE id=?", [mid], |r| r.get(0)).unwrap_or(false);
+        let (always, vain, text): (bool, bool, String) = st
+            .conn
+            .query_row(
+                "SELECT project_id IS NULL OR scope='personal' OR kind IN ('instruction','preference','constraint','reminder'), penalty>0, title||' '||substr(body,1,400) FROM memories WHERE id=?",
+                [mid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or_default();
         if !always {
+            if vain && !named(&format!("{prompt}\n{}", before.join("\n")), &text) {
+                continue;
+            }
             tried.push(key.clone());
             tokens += crate::util::est_tokens(&l);
             if held {
                 continue;
             }
         }
-        lines.push(l);
+        lines.push((is_reminder(mid), l));
         shown.push((key, mid.clone()));
     }
     st.relaxed(|st| {
         let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (key, mid) in &shown {
             tx.execute("INSERT OR REPLACE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)", params![sid, epoch, format!("mem:{key}"), mid, crate::util::now_iso()])?;
-            tx.execute("UPDATE memories SET access_count=access_count+1, last_access_ms=? WHERE id=?", params![now_ms(), mid])?;
         }
         if !tried.is_empty() {
             crate::trial::record(&tx, &crate::trial::Entry { session: sid, project: &id.project_id, place: "prompt", arm: if held { "held" } else { "on" }, items: &tried, tokens: if held { 0 } else { tokens } })?;
@@ -844,7 +897,7 @@ fn deliver(st: &mut Store, id: &Ident, sid: &str, prompt: &str, picks: &[String]
         tx.commit()?;
         Ok(())
     })?;
-    Ok(if lines.is_empty() { String::new() } else { heading(what, &lines.join("\n")) })
+    Ok(both(what, &lines))
 }
 
 /// Hook side: finished answers of this session; a prompt first waits for the one it asked for.

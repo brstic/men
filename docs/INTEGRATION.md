@@ -140,7 +140,7 @@ Not confirmed live: interactive MCP server approval, `PreCompact`/`compact` (cov
 | Hook | New |
 |---|---|
 | SessionStart | before the handoff: "MEN — durable knowledge": the user profile (`scope: personal`), what matters most about the project, the project's people/machines (≈700 tokens) |
-| UserPromptSubmit | delta via hybrid search (words + meaning); cards for people/things mentioned in the request; delivered memories get `access_count` |
+| UserPromptSubmit | delta via hybrid search (words + meaning); cards for people/things mentioned in the request (`access_count` rises only when a record was used, see `learn` in `src/consolidate.rs`) |
 | Stop | in the background, `men consolidate --session <id>` (debounce 15 min, threshold 1200 new characters) |
 | PreCompact, SessionEnd | `men consolidate --session <id> --final` |
 

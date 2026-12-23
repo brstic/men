@@ -4,7 +4,7 @@
 use anyhow::Result;
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::store::Store;
 use crate::util::{now_ms, sha256_hex};
@@ -154,12 +154,54 @@ fn demoted(st: &Store) -> i64 {
     st.conn.query_row("SELECT COUNT(*) FROM memories WHERE penalty>0 AND tombstoned=0", [], |r| r.get(0)).unwrap_or(0)
 }
 
-/// A memory after which things went worse than when it was held back loses priority (nothing is deleted;
-/// the penalty is recomputed from scratch each time, so it also goes away).
+/// Verdicts older than this no longer count against a record: it gets another chance.
+const FORGIVE_MS: i64 = 120 * 86_400_000;
+
+/// Records shown again and again to work they have nothing to do with (the verdicts are given when a
+/// conversation is read, `consolidate.rs`): key → what it loses. One real use clears a record, and it takes
+/// three different conversations to blame it. Rules, wishes of the user, constraints, reminders and what holds
+/// everywhere are never blamed: they are quiet by nature.
+fn in_vain(st: &Store) -> Result<HashMap<String, f64>> {
+    let mut q = st.conn.prepare(
+        "SELECT substr(d.item,5), d.session_id, d.item_ver FROM delivered d WHERE d.item LIKE 'use:%' AND d.delivered_at>=?1
+         AND EXISTS(SELECT 1 FROM memories m WHERE m.key=substr(d.item,5) AND m.project_id IS NOT NULL AND m.kind NOT IN ('instruction','preference','constraint','reminder'))
+         ORDER BY d.delivered_at, d.rowid",
+    )?;
+    let rows: Vec<(String, String, String)> = q.query_map([crate::util::iso(now_ms() - FORGIVE_MS)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten().collect();
+    // key → conversations since its last real use: beside the point, fitting
+    let mut by: HashMap<String, (HashSet<String>, HashSet<String>)> = HashMap::new();
+    for (key, sid, how) in rows {
+        let e = by.entry(key).or_default();
+        match how.as_str() {
+            "used" => *e = Default::default(),
+            "unrelated" => drop(e.0.insert(sid)),
+            _ => drop(e.1.insert(sid)),
+        }
+    }
+    Ok(by.into_iter().filter(|(_, (x, f))| x.len() >= 3 && x.len() >= 3 * f.len()).map(|(k, (x, _))| (k, (1.0 + 0.5 * (x.len() as f64 - 3.0)).min(3.0))).collect())
+}
+
+/// A memory that is shown in vain, or after which things went worse than when it was held back, loses
+/// priority (nothing is deleted; it is recomputed from scratch each time, so it also goes away).
 pub fn update_penalties(st: &mut Store) -> Result<usize> {
+    let mut lost = in_vain(st)?;
+    for (k, d) in worse(st)? {
+        let e = lost.entry(k).or_default();
+        *e = e.max(d);
+    }
+    let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("UPDATE memories SET penalty=0 WHERE penalty<>0", [])?;
+    for (k, d) in &lost {
+        tx.execute("UPDATE memories SET penalty=? WHERE key=?", params![d, k])?;
+    }
+    tx.commit()?;
+    Ok(lost.len())
+}
+
+fn worse(st: &Store) -> Result<Vec<(String, f64)>> {
     let ts = turns(st, None)?;
     if ts.iter().filter(|t| t.held).count() < 4 {
-        return Ok(0);
+        return Ok(vec![]);
     }
     let bad = |t: &Turn| t.y[1].min(5.0) + 2.0 * t.y[3];
     let mut by: HashMap<&str, (Vec<f64>, Vec<f64>)> = HashMap::new();
@@ -173,7 +215,7 @@ pub fn update_penalties(st: &mut Store) -> Result<usize> {
         let m = mean(v);
         v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (v.len() as f64 - 1.0)
     };
-    let worse: Vec<(String, f64)> = by
+    Ok(by
         .iter()
         .filter(|(_, (a, b))| a.len() >= 8 && b.len() >= 4)
         .filter_map(|(k, (a, b))| {
@@ -181,14 +223,7 @@ pub fn update_penalties(st: &mut Store) -> Result<usize> {
             let se = (var(a) / a.len() as f64 + var(b) / b.len() as f64).sqrt();
             (d > 2.0 * se && d > 0.25).then(|| (k.to_string(), d.min(3.0)))
         })
-        .collect();
-    let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute("UPDATE memories SET penalty=0 WHERE penalty<>0", [])?;
-    for (k, d) in &worse {
-        tx.execute("UPDATE memories SET penalty=? WHERE key=?", params![d, k])?;
-    }
-    tx.commit()?;
-    Ok(worse.len())
+        .collect())
 }
 
 #[cfg(test)]

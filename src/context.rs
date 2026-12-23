@@ -29,7 +29,7 @@ const COLS: &str = "id, key, kind, title, body, created_ms, importance, origin, 
 pub fn profile(st: &Store, limit: usize) -> Result<Vec<Value>> {
     mem_rows(
         st,
-        &format!("SELECT {COLS} FROM memories WHERE scope='personal' AND status='active' AND tombstoned=0 ORDER BY importance DESC, created_ms DESC LIMIT ?"),
+        &format!("SELECT {COLS} FROM memories WHERE scope='personal' AND kind<>'reminder' AND status='active' AND tombstoned=0 ORDER BY importance DESC, created_ms DESC LIMIT ?"),
         &[&(limit as i64)],
     )
 }

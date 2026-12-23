@@ -1,6 +1,6 @@
 //! Deterministic extraction (no LLM, no cost, always on): clear statements in the user's own prompt
 //! become memories right away — "remember that …", "always/never …" (a rule *proposal*), "my e-mail
-//! is …", "reply in English". Precision over recall: only sentence-initial, unambiguous forms.
+//! is …", "reply in English", "remind me of … when …". Precision over recall: only sentence-initial, unambiguous forms.
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -21,6 +21,8 @@ static MY: OnceLock<Regex> = OnceLock::new();
 static REPLY: OnceLock<Regex> = OnceLock::new();
 static NAME: OnceLock<Regex> = OnceLock::new();
 static PREFER: OnceLock<Regex> = OnceLock::new();
+static REMIND: OnceLock<Regex> = OnceLock::new();
+static VAGUE: OnceLock<Regex> = OnceLock::new();
 
 const PERSONAL_NOUNS: &[&str] = &[
     "email", "e-mail", "mail", "phone", "phone number", "name", "birthday", "timezone", "time zone", "address", "company", "role", "job", "title",
@@ -71,6 +73,7 @@ pub fn statements(prompt: &str) -> Vec<Stmt> {
         "please", "molim", "hey", "remember", "note", "keep", "zapamti", "upamti", "zabele", "imaj", "from", "always", "never", "don't", "do not",
         "ne diraj", "ne menjaj", "nemoj", "od sada", "uvek", "nikad", "my", "moj", "reply", "answer", "respond", "write", "talk", "odgovaraj",
         "call me", "zovem", "ja sam", "i ", "više", "vise", "volim", "ne volim", "preferiram",
+        "podseti", "remind", "kad", "sledeć", "sledec", "next time", "when ",
     ];
     let starts = |c: &str| {
         let l = c.trim_start_matches(['-', '*', '•', ' ']).to_lowercase();
@@ -85,6 +88,10 @@ pub fn statements(prompt: &str) -> Vec<Stmt> {
     let reply = re(&REPLY, r"(?i)^(?:please\s+)?(?:(?:always\s+)?(?:reply|answer|respond|write|talk)(?: to me)?\s+(?:in|on)\s+(english|serbian|srpski|engleski|german|french|spanish|[a-z]+ish)\b.*|odgovaraj(?: mi)?(?: uvek)?\s+(?:na\s+)?(srpskom|engleskom|kratko|ukratko|detaljno)\b.*)$");
     let name = re(&NAME, r"(?i)^(?:my name is|call me|zovem se|ja sam)\s+([\p{Lu}][\p{L}'-]+(?:\s+[\p{Lu}][\p{L}'-]+)?)\s*$");
     let prefer = re(&PREFER, r"(?i)^(?:i (?:always )?prefer|i like|i hate|i don't like|više volim|vise volim|volim|ne volim|preferiram)\s+(.+)$");
+    // a situation, not an hour: "podseti me na PDV kad budemo radili naplatu", "next time we deploy, remind me to …"
+    let remind = re(&REMIND, r"(?i)^(?:(?:please\s+|molim te\s+)?(?:podseti me|remind me)\b.{3,}?\b(?:kad|kada|čim|cim|when|once|next time|(?:sledeć|sledec)\w*\s+put)\b.{4,}|(?:(?:sledeć|sledec)\w*\s+put(?:,?\s+kada?)?|kada?|next time|when)\b.{4,}\b(?:podseti me|remind me)\b.{4,})$");
+    // "to", "that": what is meant stands elsewhere, the reading of the whole conversation will find it
+    let vague = re(&VAGUE, r"(?i)\bpodseti me\s+(?:na\s+)?(?:to|ovo|toga|ovoga)\b|\bremind me\s+(?:of\s+|about\s+)?(?:that|this|it)\b|\b(?:\d+\s*(?:h|sati|sata|min\w*|hours?)|prođe|prodje|passes)\b");
     for raw in clauses.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()) {
         if out.len() >= 4 || raw.contains('`') && raw.len() > 200 {
             break;
@@ -94,7 +101,11 @@ pub fn statements(prompt: &str) -> Vec<Stmt> {
         if !(8..=260).contains(&n) {
             continue;
         }
-        if let Some(c) = remember.captures(s) {
+        if remind.is_match(s) {
+            if !vague.is_match(s) && !s.ends_with('?') {
+                out.push(Stmt { kind: "reminder", scope: "project", text: first_upper(&clean(s)) });
+            }
+        } else if let Some(c) = remember.captures(s) {
             let t = clean(&c[1]);
             let lt = t.to_lowercase();
             let personal = ["i ", "i'm", "my ", "me ", "ja ", "moj", "volim", "radim", "živim", "zivim"].iter().any(|p| lt.starts_with(p));
@@ -146,6 +157,14 @@ mod tests {
         assert_eq!(k("odgovaraj mi na srpskom"), vec![("preference", "personal")]);
         assert_eq!(k("My name is Ana Kovač"), vec![("fact", "personal")]);
         assert_eq!(k("I prefer short answers with code first"), vec![("preference", "personal")]);
+        assert_eq!(k("podseti me na PDV kad budemo radili naplatu"), vec![("reminder", "project")]);
+        assert_eq!(k("Sledeći put kad budemo pravili račune, podseti me da proverimo PDV za Hrvatsku."), vec![("reminder", "project")]);
+        assert_eq!(k("next time we deploy the shop, remind me to rotate the logs"), vec![("reminder", "project")]);
+        assert!(k("podseti me na to kad budemo radili naplatu").is_empty(), "what is meant stands elsewhere");
+        assert!(k("remind me of that when we work on billing").is_empty());
+        assert!(k("podseti me kad prođe sat vremena da proverim peglu").is_empty(), "a time is not a situation");
+        assert!(k("podseti me kako se pokreću testovi").is_empty());
+        assert!(k("kad kliknem na dugme, ništa se ne desi").is_empty());
         // not statements
         assert!(k("my test is failing again, can you look?").is_empty());
         assert!(k("it always fails on CI").is_empty());

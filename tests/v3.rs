@@ -698,3 +698,172 @@ fn decisions_arrive_while_the_disk_does_not_answer() {
     let any = String::from_utf8_lossy(&any.stdout).into_owned();
     assert!(!any.contains("/near/"), "{any}");
 }
+
+/// A stand-in for the model that reads conversations: answers what stands in read.json, keeps what it got.
+fn reads(e: &Env, r: &std::path::Path, sid: &str, answer: Value) -> (Value, String) {
+    let p = e.base.join("reader.sh");
+    fs::write(&p, format!("#!/bin/sh\ncat > {0}/got.txt\ncat {0}/read.json\n", e.base.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut a = json!({"memories": [], "entities": []});
+    a.as_object_mut().unwrap().extend(answer.as_object().unwrap().clone());
+    fs::write(e.base.join("read.json"), json!({"is_error": false, "structured_output": a}).to_string()).unwrap();
+    let o = e.run(r, &["consolidate", "--session", sid, "--final", "--json"], "", &[("MEN_CLAUDE_BIN", p.to_str().unwrap())]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    (serde_json::from_str(&o.stdout).unwrap(), fs::read_to_string(e.base.join("got.txt")).unwrap_or_default())
+}
+
+/// The event of a message, by its words.
+fn event(e: &Env, words: &str) -> String {
+    e.db().query_row("SELECT id FROM events WHERE kind IN ('user_prompt','assistant_message') AND instr(summary,?1) ORDER BY seq DESC LIMIT 1", [words], |x| x.get(0)).unwrap()
+}
+
+#[test]
+fn a_reminder_comes_with_its_situation_and_only_once() {
+    let mut e = Env::new("remind");
+    let r = repo(&e);
+    judged(&mut e);
+    conf(&e, "PICK=nothing-at-all");
+    let start = |s: &str| e.hook_ctx(&r, "SessionStart", json!({"session_id": s, "source": "startup"}));
+    let ask = |s: &str, t: &str| e.hook_ctx(&r, "UserPromptSubmit", json!({"session_id": s, "prompt": t}));
+    let answer = |s: &str, t: &str| e.hook(&r, "Stop", json!({"session_id": s, "last_assistant_message": t}));
+    e.tool(&r, "men_remember", json!({"kind": "decision", "text": "Fakture za Hrvatsku idu preko banke"}));
+    start("s0");
+    let c = ask("s0", "Podseti me na PDV za Hrvatsku kad budemo radili naplatu.");
+    assert!(c.contains("already recorded") && c.contains("reminder"), "at once, not after the session: {c}");
+    answer("s0", "Važi, podsetiću te.");
+    let (key, scope): (String, String) = e.db().query_row("SELECT key, provenance FROM memories WHERE kind='reminder'", [], |x| Ok((x.get(0)?, x.get(1)?))).unwrap();
+    assert!(key.starts_with("RM-") && scope == "user_claim");
+    let told = |w: &str| json!({"done": [{"key": key, "why": "told", "evidence": [event(&e, w)]}]});
+    // a promise is not a reminder: nothing was handed over in that conversation
+    let (o, got) = reads(&e, &r, "s0", told("podsetiću te"));
+    assert!(o[0]["result"]["reminders_over"] == 0 && got.contains(&key) && got.contains("DAYS: 20"), "{o}");
+
+    // neither the start of a session nor words in common bring it; the model names the situation
+    assert!(!start("s1").contains("RM-"));
+    conf(&e, "DOWN=1");
+    assert!(!ask("s1", "PDV za Hrvatsku: naplata").contains("PDV za Hrvatsku kad"), "search does not know the situation");
+    conf(&e, "PICK=PDV");
+    let c = ask("s1", "hajde da sredimo naplatu");
+    let (a, b) = (c.find("asked earlier to be reminded").expect(&c), c.find("Podseti me na PDV").expect(&c));
+    assert!(a < b && !c.contains("earlier decisions and facts"), "{c}");
+    assert!(!ask("s1", "i jos malo oko naplate").contains("PDV"), "once in a conversation");
+    // not told (the answer does not mention it): it comes again in the next one, also when the disk stands still
+    answer("s1", "Naplata radi.");
+    reads(&e, &r, "s1", json!({}));
+    start("s2");
+    let v = json!({"prompt": "naplata opet", "session_id": "s2", "hook_event_name": "UserPromptSubmit", "cwd": r});
+    let o = e.run(&r, &["hook", "UserPromptSubmit"], &v.to_string(), &[("MEN_TEST_HOOK_STALL_MS", "20000"), ("MEN_HOOK_LIMIT_MS", "300")]);
+    assert!(o.stdout.contains("asked earlier to be reminded") && o.stdout.contains("PDV"), "{}{}", o.stdout, o.stderr);
+    e.men(&r, &["drain"]);
+    start("s3");
+    assert!(ask("s3", "ajde naplatu").contains("PDV"));
+    answer("s3", "Tražio si da te podsetim na PDV za Hrvatsku. Krećem.");
+    let (o, got) = reads(&e, &r, "s3", told("Tražio si"));
+    assert!(o[0]["result"]["reminders_over"] == 1 && got.contains(&format!("{key} [reminder] ")), "{o}{got}");
+    let (st, by): (String, i64) = e.db().query_row("SELECT status, (SELECT COUNT(*) FROM links WHERE from_id=m.id AND rel='done_in') FROM memories m WHERE kind='reminder'", [], |x| Ok((x.get(0)?, x.get(1)?))).unwrap();
+    assert_eq!((st.as_str(), by), ("superseded", 1));
+    start("s4");
+    assert!(!ask("s4", "jos malo oko naplate pa smo gotovi").contains("Podseti me"), "told: it does not come back");
+
+    // from a conversation: only what the user asked for, and the user can call it off
+    let u = event(&e, "pa smo gotovi");
+    answer("s4", "Mogu da te podsetim na logove kad budemo radili deploy. Do sada su sređeni obračun, izmena stavki, slanje računa i pregled uplata, a ostalo je da se proveri kako se storniraju fakture koje su već poslate knjigovođi.");
+    let a = event(&e, "Mogu da te");
+    let (o, _) = reads(&e, &r, "s4", json!({"memories": [
+        {"kind": "reminder", "scope": "project", "title": "Kad budemo radili deploy: rotiraj logove", "evidence": [a]},
+        {"kind": "reminder", "scope": "project", "title": "Kad budemo pisali Miri: pitaj za ugovor", "evidence": [u]}]}));
+    assert!(o[0]["result"]["added"] == 1 && o[0]["result"]["rejected"][0].as_str().unwrap().contains("nobody asked"), "{o}");
+    let k: String = e.db().query_row("SELECT key FROM memories WHERE kind='reminder' AND status='active'", [], |x| x.get(0)).unwrap();
+    start("s5");
+    ask("s5", "za Miru me ipak nemoj podsećati, sređeno je sve što se tiče ugovora: potpisan je juče i poslat pravnoj službi, tako da na to više ne treba da mislimo ni ti ni ja");
+    let (o, _) = reads(&e, &r, "s5", json!({"done": [{"key": k, "why": "called_off", "evidence": [event(&e, "za Miru")]}]}));
+    assert_eq!(o[0]["result"]["reminders_over"], 1, "{o}");
+}
+
+#[test]
+fn what_holds_for_a_time_ends_by_itself() {
+    let mut e = Env::new("until");
+    let r = repo(&e);
+    judged(&mut e);
+    conf(&e, "PICK=nothing-at-all");
+    let ask = |s: &str, t: &str| e.hook_ctx(&r, "UserPromptSubmit", json!({"session_id": s, "prompt": t}));
+    e.hook(&r, "SessionStart", json!({"session_id": "s1", "source": "startup"}));
+    ask("s1", "Do kraja nedelje radim od kuće, ne zovite me na fiksni telefon.");
+    ask("s1", "Baza sluša na portu 5544 i to je to što se nje tiče.");
+    let day = |ms: i64| -> String { e.db().query_row("SELECT date(?1/1000,'unixepoch','localtime')", [ms], |x| x.get(0)).unwrap() };
+    let last = day(now() + 3 * 86_400_000);
+    // cited by its number, by the ID with two letters swapped, and by the ID itself
+    let b = event(&e, "5544");
+    let slip = format!("{}{}{}{}", &b[..13], &b[14..15], &b[13..14], &b[15..]);
+    let (_, got) = reads(&e, &r, "s1", json!({"memories": [
+        {"kind": "fact", "scope": "project", "title": "Korisnik radi od kuće", "until": last, "evidence": ["E-1"]},
+        {"kind": "fact", "scope": "project", "title": "Baza sluša na portu 5544", "until": last, "evidence": [slip]},
+        {"kind": "failure_cause", "scope": "project", "title": "Telefon ne zvoni jer je centrala ugašena", "until": last, "evidence": [event(&e, "od kuće")]}]}));
+    assert!(got.contains("[E-1] 20") && !got.contains(&b), "short numbers are easier to copy: {got}");
+    let ends = |t: &str| -> Option<i64> { e.db().query_row("SELECT expires_ms FROM memories WHERE instr(title,?1)", [t], |x| x.get(0)).unwrap() };
+    let end = ends("od kuće").expect("the end that was said");
+    assert_eq!((day(end), day(end + 1) == last), (last.clone(), false), "through the whole of the last day");
+    assert!(ends("5544").is_none(), "nothing in the conversation speaks about time: it lasts");
+    assert!(ends("centrala").is_none(), "a cause does not stop being true");
+    conf(&e, "PICK=od.kuće");
+    let c = ask("s1", "gde sam danas");
+    assert!(c.contains(&format!("(until {last})")), "{c}");
+    assert!(fs::read_to_string(e.base.join("asked.txt")).unwrap().contains(&format!("until {last}")) || c.contains("until"));
+
+    // the day passes while the copy near still has it
+    e.db().execute("UPDATE memories SET expires_ms=?1 WHERE instr(title,'od kuće')", [now() + 2500]).unwrap();
+    e.tool(&r, "men_remember", json!({"kind": "fact", "text": "Kafa je u kuhinji"}));
+    std::thread::sleep(std::time::Duration::from_millis(2700));
+    e.hook(&r, "SessionStart", json!({"session_id": "s2", "source": "startup"}));
+    e.db().execute("UPDATE memories SET status='active', superseded_ms=NULL WHERE instr(title,'od kuće')", []).unwrap();
+    let v = json!({"prompt": "gde sam sutra", "session_id": "s2", "hook_event_name": "UserPromptSubmit", "cwd": r});
+    let o = e.run(&r, &["hook", "UserPromptSubmit"], &v.to_string(), &[("MEN_TEST_HOOK_STALL_MS", "20000"), ("MEN_HOOK_LIMIT_MS", "300")]);
+    assert!(!o.stdout.contains("radi od kuće"), "{}", o.stdout);
+    e.men(&r, &["drain"]);
+    assert!(!ask("s2", "gde sam prekosutra").contains("radi od kuće"));
+    let (st, at): (String, i64) = e.db().query_row("SELECT status, superseded_ms-expires_ms FROM memories WHERE instr(title,'od kuće')", [], |x| Ok((x.get(0)?, x.get(1)?))).unwrap();
+    assert_eq!((st.as_str(), at), ("superseded", 0), "history from the moment it ended, still searchable");
+    assert!(e.men(&r, &["search", "ko radi od kuće"]).contains("radi od kuće"));
+}
+
+#[test]
+fn a_record_shown_in_vain_steps_back_and_one_use_brings_it_back() {
+    let mut e = Env::new("vain");
+    let r = repo(&e);
+    judged(&mut e);
+    e.tool(&r, "men_remember", json!({"kind": "decision", "text": "Omotnica proizvoda je plava boja RAL 5010"}));
+    e.tool(&r, "men_remember", json!({"kind": "constraint", "text": "Omotnica nikad ne ide u crvenoj"}));
+    let row = |k: &str| -> (String, f64, i64, f64) { e.db().query_row("SELECT key, penalty, access_count, importance FROM memories WHERE kind=?1 AND status='active'", [k], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?))).unwrap() };
+    let (d, k) = (row("decision").0, row("constraint").0);
+    let turn = |s: &str, pick: &str, t: &str| {
+        conf(&e, &format!("PICK={pick}"));
+        e.hook(&r, "SessionStart", json!({"session_id": s, "source": "startup"}));
+        let c = e.hook_ctx(&r, "UserPromptSubmit", json!({"session_id": s, "prompt": t}));
+        e.hook(&r, "Stop", json!({"session_id": s, "last_assistant_message": format!("Popravljeno ({t}), testovi prolaze.")}));
+        c
+    };
+    let weigh = || {
+        e.db().execute("DELETE FROM meta WHERE k='importance_ms'", []).unwrap();
+        e.men(&r, &["maintain"]);
+    };
+    for s in ["s1", "s2", "s3"] {
+        assert!(turn(s, "RAL", "popravi prijavu korisnika na sajt").contains("RAL 5010"));
+        turn(s, "crvenoj", "i odjavu takođe popravi");
+        let (o, got) = reads(&e, &r, s, json!({"shown": [{"key": d, "use": "unrelated"}, {"key": k, "use": "unrelated"}, {"key": "D-NIJEPRIKAZAN", "use": "used"}]}));
+        assert!(got.contains("RECORDS SHOWN TO CLAUDE") && got.contains(&format!("{d} [decision]")), "{got}");
+        assert_eq!(o[0]["result"]["shown"], json!({"used": 0, "fitting": 0, "unrelated": 2}), "{got}");
+        weigh();
+        assert_eq!(row("decision").1 > 0.0, s == "s3", "three different conversations, not one");
+    }
+    assert!(row("decision").2 == 0 && row("constraint").1 == 0.0, "showing is not use; a constraint is never blamed");
+    let low = row("decision").3;
+    assert!(!turn("s4", "RAL", "popravi pretragu na sajtu").contains("RAL 5010"), "nothing in common with it");
+    assert!(turn("s5", "RAL", "koja beše boja omotnice?").contains("RAL 5010"), "a word in common is enough");
+    let (o, _) = reads(&e, &r, "s5", json!({"shown": [{"key": d, "use": "used"}]}));
+    assert_eq!(o[0]["result"]["shown"]["used"], 1, "{o}");
+    weigh();
+    let (_, p, used, imp) = row("decision");
+    assert!(p == 0.0 && used == 1 && imp > low, "{p} {used} {imp} {low}");
+    assert!(turn("s6", "RAL", "popravi pretragu na sajtu").contains("RAL 5010"), "forgiven");
+}

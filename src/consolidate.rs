@@ -46,14 +46,18 @@ pub fn calls_today(st: &Store) -> i64 {
 
 const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["memories","entities"],"properties":{
 "memories":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["kind","scope","title"],"properties":{
- "kind":{"type":"string","enum":["fact","decision","constraint","failure_cause","procedure","preference","attempt","instruction"]},
+ "kind":{"type":"string","enum":["fact","decision","constraint","failure_cause","procedure","preference","attempt","instruction","reminder"]},
  "scope":{"type":"string","enum":["project","personal"]},
  "title":{"type":"string"},"body":{"type":"string"},"rationale":{"type":"string"},
  "alternatives":{"type":"array","items":{"type":"string"}},
  "evidence":{"type":"array","items":{"type":"string"}},
  "updates":{"type":"string"},
- "valid_from":{"type":"string"},
+ "valid_from":{"type":"string"},"until":{"type":"string"},
  "entities":{"type":"array","items":{"type":"string"}}}}},
+"done":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["key","why","evidence"],"properties":{
+ "key":{"type":"string"},"why":{"type":"string","enum":["told","called_off"]},"evidence":{"type":"array","items":{"type":"string"}}}}},
+"shown":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["key","use"],"properties":{
+ "key":{"type":"string"},"use":{"type":"string","enum":["used","fitting","unrelated"]}}}},
 "entities":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["type","name"],"properties":{
  "type":{"type":"string","enum":["person","organization","server","device","account","site","product","place","service"]},
  "name":{"type":"string"},"aliases":{"type":"array","items":{"type":"string"}},"summary":{"type":"string"},
@@ -70,16 +74,20 @@ Extract ONLY what is worth knowing a week or a month from now and is not obvious
 - procedure: how something is done (commands, order of steps) — concretely;
 - preference: how the user likes work done (tone, language, format, tools, level of autonomy);
 - attempt: what was tried and did not work;
-- instruction: ONLY when the user explicitly sets a standing rule ("always…", "never…", "from now on…") — it will only be a proposal.
+- instruction: ONLY when the user explicitly sets a standing rule ("always…", "never…", "from now on…") — it will only be a proposal;
+- reminder: ONLY when the USER asks to be told, asked or helped with something WHEN A SITUATION COMES ("next time we work on billing, check the VAT", "podseti me na ugovor kad budemo pisali Miri"). Title: "When <situation>: <what>" in the user's language ("Kad <situacija>: <šta>"), in full words, understandable alone. It is said once, when that comes. Not for a date or an hour, not for the work going on now, not for what is to be done every time (that is an instruction).
 scope "personal" = about the user themselves and valid in every project (personal preferences, their devices, accounts, people they work with, life facts they stated themselves); otherwise "project".
 Rules:
-- Do not invent anything; every item must have evidence with exact E-IDs from the input.
+- Do not invent anything; every item must have evidence with the E-numbers from the input ("E-3").
 - A short agreement ("yes", "da", "1. yes 2. no", "go ahead") is the user's decision about what CLAUDE proposed or asked just before it: record WHAT was agreed or refused, in full words, with both events as evidence. What Claude only proposed and the user did not answer is not a decision.
 - Do not record Claude's claims of success as fact unless the user or a tool's output confirmed them.
 - Do not repeat what is already remembered; if something CHANGED or a new decision goes against an old record, put the existing record's key in "updates" (e.g. D-01AB…) and give the new version.
 - Write title and body in the language the conversation uses (e.g. Serbian Latin script if the conversation is in Serbian, English if it is in English).
 - Title: one precise sentence (up to ~140 characters). Body: details, names, numbers, paths.
 - valid_from: the date the fact started to hold, if stated (YYYY-MM-DD).
+- until: the last day it holds (YYYY-MM-DD). Give it whenever what was said ends by itself: a temporary state ("this week I work from home": the Sunday of that week; "the server is down until Friday") or a thing on a day (a meeting, a deadline, a trip). After that day it is no longer shown, so never put it on anything lasting (what was done or decided on a day lasts), and never when the end is your guess. Count relative days from the day of the message (see DAYS), and write the date itself in the title or body instead of "tomorrow" or "this week".
+- done: reminders from ALREADY REMEMBERED that are over: "told" = in this part CLAUDE reminded the user of it because its situation came; "called_off" = the user no longer wants it. A promise to remind is not "told".
+- shown: when there is a list RECORDS SHOWN TO CLAUDE, one entry for each of its keys: "used" = the answer or the work follows it, relies on it or mentions it; "fitting" = it is about what was worked on, but nothing shows that it made a difference; "unrelated" = it speaks about something this part does not touch at all. When you hesitate: "fitting".
 - entities: people, companies, servers/hosts, devices (laptops, boards, ECUs), accounts/services, sites, products — with a short summary and attrs (e.g. email, ip, role, company).
 - No secrets (passwords, tokens, keys) — not even partially.
 - If there is nothing worth keeping, return empty arrays. Better 3 excellent items than 15 weak ones. At most 20 memories."#;
@@ -94,6 +102,60 @@ struct Batch {
     worktree: Option<String>,
     /// there is more of the conversation after this part
     more: bool,
+    shown: Vec<Shown>,
+    /// what was run and changed meanwhile, one per line (only to judge what was shown)
+    work: String,
+    /// the days of this part with their weekday: "until Friday" can only be counted from them
+    days: String,
+}
+
+/// A record put into Claude's context during this part.
+struct Shown {
+    key: String,
+    epoch: i64,
+    line: String,
+}
+
+/// What was shown between two moments and has no verdict yet. Rules are not judged: they always stay.
+fn shown_between(st: &Store, sid: &str, from: i64, to: i64) -> Result<Vec<Shown>> {
+    let mut q = st.conn.prepare(
+        "SELECT substr(d.item,5), d.epoch, m.kind, m.title FROM delivered d JOIN memories m ON m.id=d.item_ver AND m.tombstoned=0
+         WHERE d.session_id=?1 AND d.item LIKE 'mem:%' AND d.delivered_at>=?2 AND d.delivered_at<=?3 AND m.kind<>'instruction'
+           AND NOT EXISTS(SELECT 1 FROM delivered u WHERE u.session_id=d.session_id AND u.epoch=d.epoch AND u.item='use:'||substr(d.item,5))
+         ORDER BY d.delivered_at DESC LIMIT 60",
+    )?;
+    let v = q
+        .query_map(params![sid, crate::util::iso(from), crate::util::iso(to)], |r| {
+            let (key, epoch, kind, title): (String, i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            Ok(Shown { line: format!("{key} [{kind}] {}", one_line(&title, 180)), key, epoch })
+        })?
+        .flatten()
+        .collect();
+    Ok(v)
+}
+
+/// The commands and changed files between two moments, briefly.
+fn work_between(st: &Store, sid: &str, worktree: &str, from: i64, to: i64) -> Result<String> {
+    let mut q = st.conn.prepare("SELECT tool_name, COALESCE(command,''), files FROM tool_calls WHERE worktree_id=? AND started_ms BETWEEN ? AND ? AND session_id=? ORDER BY started_ms DESC LIMIT 200")?;
+    let mut out: Vec<String> = vec![];
+    for (tool, cmd, files) in q.query_map(params![worktree, from, to, sid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?.flatten() {
+        let l = if cmd.is_empty() { format!("{tool} {}", serde_json::from_str::<Vec<String>>(&files).unwrap_or_default().join(" ")) } else { cmd };
+        let l = one_line(&l, 160);
+        if l.contains(' ') && !out.contains(&l) {
+            out.push(l);
+        }
+        if out.len() >= 50 {
+            break;
+        }
+    }
+    out.reverse();
+    Ok(out.join("\n"))
+}
+
+fn day_of(ms: i64) -> String {
+    const D: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    let l = ms + crate::util::local_offset_ms(ms);
+    format!("{} {}", crate::util::date_of(l), D[crate::util::weekday(l) as usize])
 }
 
 /// Fewer characters from the user than this are not worth a call, unless they answer a question.
@@ -139,6 +201,9 @@ fn gather(st: &Store, sid: &str, after: i64) -> Result<Batch> {
     let (mut proj, mut wt) = (None, None);
     let mut size = 0usize;
     let mut more = false;
+    let mut days: Vec<String> = vec![];
+    // from the first message to the last answer: what was shown after it has had no chance to be used yet
+    let (mut from, mut to) = (None, None);
     for (seq, id, kind, summary, p, w, ms) in rows {
         if proj.is_none() {
             proj = p.clone();
@@ -164,13 +229,21 @@ fn gather(st: &Store, sid: &str, after: i64) -> Result<Batch> {
         // (what is proposed to the user usually stands at the end of a long answer)
         let len = summary.chars().count();
         let body: String = if who == "CLAUDE" && len > cap { head_and_end(&summary, cap) } else { summary.chars().take(cap).collect() };
-        let part = format!("[{id}] {} {who}: {body}", crate::util::iso(ms).get(..16).unwrap_or("").replace('T', " "));
+        let part = format!("[{id}] {} {who}: {body}", crate::util::local_minute(ms));
         // a long conversation is read in parts, oldest first: nothing said in it is left out
         if size + part.len() > MAX_INPUT_CHARS && !parts.is_empty() {
             more = true;
             break;
         }
         last = seq;
+        from = from.or(Some(ms));
+        if who == "CLAUDE" {
+            to = Some(ms);
+        }
+        let d = day_of(ms);
+        if days.last() != Some(&d) {
+            days.push(d);
+        }
         size += part.len() + 2;
         if who == "USER" {
             // an answer to a question counts however short it is
@@ -188,7 +261,12 @@ fn gather(st: &Store, sid: &str, after: i64) -> Result<Batch> {
         ids.extend(before.into_iter().map(|b| b.0));
     }
     let (text, _) = crate::policy::redact(&parts.join("\n\n"), "consolidate");
-    Ok(Batch { text, ids, last_seq: last, user_chars, new_chars: size, project_id: proj, worktree: wt, more })
+    let shown = match (from, to) {
+        (Some(a), Some(b)) => shown_between(st, sid, a, b)?,
+        _ => vec![],
+    };
+    let work = if shown.is_empty() { String::new() } else { crate::policy::redact(&work_between(st, sid, wt.as_deref().unwrap_or(""), from.unwrap_or(0), to.unwrap_or(0))?, "consolidate").0 };
+    Ok(Batch { text, ids, last_seq: last, user_chars, new_chars: size, project_id: proj, worktree: wt, more, shown, work, days: days.join(", ") })
 }
 
 fn known_context(st: &Store, b: &Batch) -> Result<String> {
@@ -340,7 +418,13 @@ pub fn run_session(st: &mut Store, sid: &str, final_run: bool, force: bool) -> R
     Ok(all)
 }
 
+/// Short numbers instead of long IDs: a model copies "E-12" without a slip.
+fn numbered(b: &Batch) -> String {
+    b.ids.iter().enumerate().fold(b.text.clone(), |t, (i, id)| t.replace(&format!("[{id}]"), &format!("[E-{}]", i + 1)))
+}
+
 fn run_part(st: &mut Store, sid: &str, final_run: bool, force: bool) -> Result<Value> {
+    knowledge::retire_expired(st);
     if !enabled(st) && !force {
         return Ok(json!({"skipped": "disabled"}));
     }
@@ -355,13 +439,15 @@ fn run_part(st: &mut Store, sid: &str, final_run: bool, force: bool) -> Result<V
     if b.ids.is_empty() {
         return Ok(json!({"skipped": "no new content"}));
     }
-    if b.user_chars < MIN_USER_CHARS && b.more {
+    // a reminder that was handed over must be closed even when the user only said "ajde naplatu"
+    let reminded = b.shown.iter().any(|s| crate::judge::is_reminder(&s.key));
+    if b.user_chars < MIN_USER_CHARS && !reminded && b.more {
         // a stretch without the user (long autonomous work): go on with what follows
         set_state(st, sid, b.project_id.as_deref(), Some(b.last_seq), "idle", "", 0, false);
         return Ok(json!({"skipped": "nothing from the user in this part", "more": true}));
     }
-    if b.user_chars < MIN_USER_CHARS || (!final_run && !force && b.new_chars < MIN_NEW_CHARS) {
-        if final_run && b.user_chars < MIN_USER_CHARS {
+    if (b.user_chars < MIN_USER_CHARS && !reminded) || (!final_run && !force && b.new_chars < MIN_NEW_CHARS) {
+        if final_run && b.user_chars < MIN_USER_CHARS && !reminded {
             set_state(st, sid, b.project_id.as_deref(), Some(b.last_seq), "idle", "too little content", 0, false);
         }
         return Ok(json!({"skipped": "too little new content", "chars": b.text.len()}));
@@ -371,7 +457,13 @@ fn run_part(st: &mut Store, sid: &str, final_run: bool, force: bool) -> Result<V
         return Ok(json!({"skipped": "daily LLM call limit reached"}));
     }
     let pname: String = b.project_id.as_deref().and_then(|p| st.conn.query_row("SELECT name FROM projects WHERE id=?", [p], |r| r.get(0)).ok()).unwrap_or_else(|| "?".into());
-    let prompt = format!("{INSTRUCTIONS}\n\nPROJECT: {pname}\nTODAY: {}\n\n{}\n\nNEW PART OF THE CONVERSATION:\n{}\n", today(), known_context(st, &b)?, b.text);
+    let shown = if b.shown.is_empty() {
+        String::new()
+    } else {
+        let l = crate::policy::redact(&b.shown.iter().map(|s| s.line.as_str()).collect::<Vec<_>>().join("\n"), "consolidate").0;
+        format!("\nRECORDS SHOWN TO CLAUDE (key [kind] title):\n{l}\n\nWHAT WAS RUN AND CHANGED MEANWHILE (only to judge the records shown):\n{}\n", b.work)
+    };
+    let prompt = format!("{INSTRUCTIONS}\n\nPROJECT: {pname}\nTODAY: {}\nDAYS: {}\n\n{}\n\nNEW PART OF THE CONVERSATION:\n{}\n{shown}", day_of(now_ms()), b.days, known_context(st, &b)?, numbered(&b));
     set_state(st, sid, b.project_id.as_deref(), None, "running", "", 0, false);
     // MEN_LLM_REPLAY=<file written by MEN_DEBUG_LLM>: apply a recorded answer again (debugging, tests)
     let replay = std::env::var("MEN_LLM_REPLAY").ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| v["output"].clone());
@@ -402,7 +494,6 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
     let Some(proj) = b.project_id.clone() else { bail!("session without a project") };
     let wt = b.worktree.clone().unwrap_or_default();
     let id = crate::ident::ident_for_worktree(st, &wt).context("the session's worktree")?;
-    let valid_ids: std::collections::HashSet<&str> = b.ids.iter().map(|s| s.as_str()).collect();
     let (mut added, mut dup, mut updated, mut ents) = (0, 0, 0, 0);
     let mut rejected: Vec<String> = vec![];
     let mut new_ids: Vec<String> = vec![];
@@ -413,22 +504,18 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
             continue;
         }
         let scope = if m["scope"] == "personal" { "personal" } else { "project" };
-        // models sometimes cite the whole line ("[E-01…] USER: …") instead of the bare ID: take the IDs out of it
-        let mut evidence: Vec<String> = vec![];
-        for x in m["evidence"].as_array().cloned().unwrap_or_default() {
-            for tok in x.as_str().unwrap_or("").split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
-                if valid_ids.contains(tok) && !evidence.iter().any(|e| e == tok) {
-                    evidence.push(tok.to_string());
-                }
-            }
-        }
+        let evidence = cited(&m["evidence"], &b.ids);
         if evidence.is_empty() {
             rejected.push(format!("no valid citation: {}", one_line(&title, 80)));
             continue; // nothing without a citation
         }
         let body = m["body"].as_str().unwrap_or("").to_string();
+        if kind == "reminder" && !from_user(st, &evidence) {
+            rejected.push(format!("a reminder nobody asked for: {}", one_line(&title, 80)));
+            continue;
+        }
         // update of a known key (same project or personal)
-        let upd: Option<(String, i64)> = m["updates"].as_str().filter(|k| !k.is_empty()).and_then(|k| {
+        let upd: Option<(String, i64)> = m["updates"].as_str().filter(|k| !k.is_empty()).and_then(|k| existing_key(st, k, &proj)).and_then(|k| {
             st.conn
                 .query_row(
                     "SELECT key, version FROM memories WHERE key=?1 AND tombstoned=0 AND status IN ('active','proposed') AND (project_id IS ?2 OR project_id IS NULL) ORDER BY version DESC LIMIT 1",
@@ -442,6 +529,7 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
             continue;
         }
         let valid_from_ms = m["valid_from"].as_str().and_then(crate::util::parse_iso);
+        let expires_ms = m["until"].as_str().filter(|_| may_end(&kind) && speaks_of_time(st, &evidence)).and_then(crate::util::day_end).filter(|e| *e < now_ms() + 400 * 86_400_000);
         let r = knowledge::remember(
             st,
             &id,
@@ -459,6 +547,7 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
                 session_id: Some(sid.to_string()),
                 origin: Some("auto:llm".into()),
                 valid_from_ms,
+                expires_ms,
                 idem_key: Some(format!("cons:{sid}:{}", crate::util::sha256_hex(m["title"].as_str().unwrap_or("").as_bytes()).get(..16).unwrap_or(""))),
                 ..Default::default()
             },
@@ -469,6 +558,9 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
                     updated += 1;
                 } else {
                     added += 1;
+                }
+                if kind == "reminder" {
+                    let _ = st.conn.execute("UPDATE memories SET reviewed=2 WHERE id=?", [&r.id]);
                 }
                 new_ids.push(r.id.clone());
                 for n in m["entities"].as_array().cloned().unwrap_or_default() {
@@ -494,17 +586,120 @@ pub fn apply(st: &mut Store, sid: &str, b: &Batch, out: &Value) -> Result<Value>
             attrs = json!({});
         }
         let eid = crate::entities::upsert(st, typ, name, &attrs, Some(&summary), &aliases, "llm", now_ms())?;
-        for ev in e["evidence"].as_array().cloned().unwrap_or_default() {
-            if let Some(ev) = ev.as_str().filter(|x| valid_ids.contains(x)) {
-                crate::entities::mention(st, &eid, ev, "event", Some(&proj), now_ms())?;
-            }
+        for ev in cited(&e["evidence"], &b.ids) {
+            crate::entities::mention(st, &eid, &ev, "event", Some(&proj), now_ms())?;
         }
         ents += 1;
     }
+    let over = finish_reminders(st, sid, &proj, &b.ids, &out["done"])?;
+    let learned = learn(st, sid, &b.shown, &out["shown"])?;
+    knowledge::retire_expired(st);
     if crate::near::exists(&st.home) {
         let _ = crate::near::mirror(st, &id);
     }
-    Ok(json!({"memories": added + updated, "added": added, "updated": updated, "duplicates": dup, "entities": ents, "ids": new_ids, "rejected": rejected}))
+    Ok(json!({"reminders_over": over, "shown": learned, "memories": added + updated, "added": added, "updated": updated, "duplicates": dup, "entities": ents, "ids": new_ids, "rejected": rejected}))
+}
+
+/// The events a model cites: by their number in the part it read ("E-12"), or by the whole ID. Sometimes it cites
+/// the whole line ("[E-12] … USER: …"): the IDs are taken out of it.
+fn cited(evidence: &Value, ids: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for x in evidence.as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+        for tok in x.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).filter(|t| t.starts_with("E-")) {
+            let n = tok[2..].parse::<usize>().ok().filter(|_| tok.len() < 8).and_then(|n| ids.get(n.checked_sub(1)?)).map(|s| s.as_str());
+            if let Some(e) = n.or_else(|| crate::util::meant(tok, ids.iter().map(|s| s.as_str()))).filter(|e| !out.iter().any(|o| o == e)) {
+                out.push(e.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The key of a record in force, also when the model copied it with a slip.
+fn existing_key(st: &Store, key: &str, project: &str) -> Option<String> {
+    let mut q = st.conn.prepare("SELECT DISTINCT key FROM memories WHERE tombstoned=0 AND status IN ('active','proposed') AND (project_id=?1 OR project_id IS NULL)").ok()?;
+    let keys: Vec<String> = q.query_map([project], |r| r.get(0)).ok()?.flatten().collect();
+    crate::util::meant(key, keys.iter().map(|k| k.as_str())).map(String::from)
+}
+
+fn from_user(st: &Store, evidence: &[String]) -> bool {
+    evidence.iter().any(|e| st.conn.query_row("SELECT kind='user_prompt' FROM events WHERE id=?", [e], |r| r.get(0)).unwrap_or(false))
+}
+
+/// Kinds that can stop holding by themselves. A rule, a procedure or the cause of a failure does not.
+fn may_end(kind: &str) -> bool {
+    matches!(kind, "fact" | "decision" | "constraint" | "preference" | "reminder")
+}
+
+/// An end is believed only when the conversation itself speaks about time.
+fn speaks_of_time(st: &Store, evidence: &[String]) -> bool {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let r = R.get_or_init(|| {
+        regex::Regex::new(
+            r"(?ix)\b(?: \d{1,2}\s?[./-]\s?(?:\d{1,2}|jan|feb|mar|apr|maj|may|jun|jul|avg|aug|sep|okt|oct|nov|dec) | \d{4}-\d\d-\d\d
+              | danas|sutra\w*|prekosutra|ve[čc]eras|no[ćc]as|nedelj\w*|sedmic\w*|vikend\w*|mesec\w*|godin\w*|dan[ai]?|ponedelj\w*|utor\w*|sred[aeu]|[čc]etvrt\w*|pet(?:ak|ka|kom)|subot\w*
+              | privremen\w*|trenutno|zasad|za\s+sada|januar\w*|februar\w*|mart\w*|april\w*|maj[au]?|jun[aie]?\w*|jul[aiu]?\w*|avgust\w*|septemb\w*|oktob\w*|novemb\w*|decemb\w*|praznik\w*|odmor\w*
+              | today|tonight|tomorrow|weeks?|weekend|months?|years?|days?|until|till|temporar\w*|currently|for\s+now|(?:mon|tues|wednes|thurs|fri|satur|sun)day|january|february|march|june|july|august|september|october|november|december|holidays?|vacation)\b",
+        )
+        .unwrap()
+    });
+    evidence.iter().any(|e| st.conn.query_row("SELECT summary FROM events WHERE id=?", [e], |x| x.get::<_, String>(0)).is_ok_and(|t| r.is_match(&t)))
+}
+
+/// Reminders that were told or called off leave the list. "Told" is believed only when MEN really handed it
+/// over in this conversation, "called off" only from the user's own words; otherwise it stays and comes again.
+fn finish_reminders(st: &mut Store, sid: &str, project: &str, ids: &[String], done: &Value) -> Result<usize> {
+    let mut n = 0;
+    for d in done.as_array().into_iter().flatten().take(20) {
+        let Some(key) = existing_key(st, d["key"].as_str().unwrap_or(""), project) else { continue };
+        let evidence = cited(&d["evidence"], ids);
+        let row: Option<String> = st
+            .conn
+            .query_row("SELECT id FROM memories WHERE key=?1 AND kind='reminder' AND status='active' AND tombstoned=0 AND (project_id=?2 OR project_id IS NULL)", params![key, project], |r| r.get(0))
+            .optional()?;
+        let (Some(id), false) = (row, evidence.is_empty()) else { continue };
+        let believed = match d["why"].as_str() {
+            Some("told") => st.conn.query_row("SELECT EXISTS(SELECT 1 FROM delivered WHERE session_id=? AND item=?)", params![sid, format!("mem:{key}")], |r| r.get(0))?,
+            _ => from_user(st, &evidence),
+        };
+        if !believed {
+            continue;
+        }
+        st.relaxed(|st| {
+            st.conn.execute("UPDATE memories SET status='superseded', superseded_ms=? WHERE id=?", params![now_ms(), id])?;
+            for e in &evidence {
+                st.conn.execute("INSERT OR IGNORE INTO links(from_id,rel,to_kind,to_id,created_at) VALUES(?,'done_in','event',?,?)", params![id, e, crate::util::now_iso()])?;
+            }
+            Ok(())
+        })?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// What each shown record was good for (trial.rs weighs it): only a real use makes a record more important.
+fn learn(st: &mut Store, sid: &str, shown: &[Shown], verdicts: &Value) -> Result<Value> {
+    let (mut used, mut fitting, mut unrelated) = (0, 0, 0);
+    st.relaxed(|st| {
+        let tx = st.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for v in verdicts.as_array().into_iter().flatten() {
+            let key = crate::util::meant(v["key"].as_str().unwrap_or(""), shown.iter().map(|s| s.key.as_str()));
+            let (Some(s), Some(u)) = (shown.iter().find(|s| key == Some(s.key.as_str())), v["use"].as_str()) else { continue };
+            match u {
+                "used" => used += 1,
+                "unrelated" => unrelated += 1,
+                "fitting" => fitting += 1,
+                _ => continue,
+            }
+            tx.execute("INSERT OR IGNORE INTO delivered(session_id,epoch,item,item_ver,delivered_at) VALUES(?,?,?,?,?)", params![sid, s.epoch, format!("use:{}", s.key), u, crate::util::now_iso()])?;
+            if u == "used" && tx.changes() > 0 {
+                tx.execute("UPDATE memories SET access_count=access_count+1, last_access_ms=? WHERE key=? AND status='active'", params![now_ms(), s.key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(json!({"used": used, "fitting": fitting, "unrelated": unrelated}))
 }
 
 /// Same meaning already recorded in this project or personally (semantic if available, else words).

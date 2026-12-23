@@ -10,7 +10,7 @@ use crate::policy::redact;
 use crate::store::Store;
 use crate::util::{iso, new_id, now_iso, now_ms, one_line};
 
-pub const KINDS: &[&str] = &["decision", "constraint", "preference", "procedure", "failure_cause", "fact", "instruction", "note", "attempt", "recipe"];
+pub const KINDS: &[&str] = &["decision", "constraint", "preference", "procedure", "failure_cause", "fact", "instruction", "note", "attempt", "recipe", "reminder"];
 
 /// Kinds Claude, the CLI and the consolidation may write; a recipe is written only by MEN, from evidence.
 pub fn writable_kinds() -> Vec<&'static str> {
@@ -40,6 +40,7 @@ pub fn key_prefix(kind: &str) -> &'static str {
         "attempt" => "A",
         "note" => "N",
         "recipe" => "RC",
+        "reminder" => "RM",
         _ => "M",
     }
 }
@@ -155,7 +156,7 @@ pub fn base_importance(kind: &str, provenance: &str) -> f64 {
         "instruction" => 3.0,
         "decision" | "constraint" => 2.0,
         "failure_cause" | "preference" => 1.8,
-        "procedure" | "recipe" => 1.5,
+        "procedure" | "recipe" | "reminder" => 1.5,
         "fact" => 1.2,
         "attempt" => 1.0,
         _ => 0.6,
@@ -385,6 +386,17 @@ pub fn remember(st: &mut Store, id: &Ident, a: RememberArgs) -> Result<RememberO
         },
         conflict_with,
     })
+}
+
+/// What held only until a day that has passed ("this week I work from home") becomes history on its own: still
+/// found by a question about that time, no longer shown as true. Every reader already leaves out what is replaced.
+pub fn retire_expired(st: &mut Store) -> usize {
+    let now = now_ms();
+    let due = "expires_ms IS NOT NULL AND expires_ms<=? AND status IN ('active','proposed') AND tombstoned=0";
+    if !st.conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM memories WHERE {due})"), [now], |r| r.get::<_, bool>(0)).unwrap_or(false) {
+        return 0;
+    }
+    st.relaxed(|st| Ok(st.conn.execute(&format!("UPDATE memories SET status='superseded', superseded_ms=expires_ms WHERE {due}"), [now])?)).unwrap_or(0)
 }
 
 /// Records in force that speak about nearly the same thing as a new one: on a large project nobody

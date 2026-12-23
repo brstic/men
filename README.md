@@ -23,7 +23,7 @@
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-0f80cc?style=flat-square&logo=sqlite&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
   <img alt="Offline" src="https://img.shields.io/badge/works-offline-34c759?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-118%20passing-34c759?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-122%20passing-34c759?style=flat-square">
   <img alt="Recall" src="https://img.shields.io/badge/recall%405%20unseen%20questions-90%25-34c759?style=flat-square">
 </p>
 
@@ -89,6 +89,7 @@ only MEN's own entries.
 | 🗓️ **Time** | *"what did we do last week"*, *"in November"*, *"the last 3 days"* — a day-by-day timeline with commits, releases and deploys |
 | 🔐 **Secrets** | passwords, API keys, tokens, `.env` values and key files it sees — kept in an encrypted vault (key in the macOS Keychain), so *"what's the staging DB password?"* has an answer; everywhere else only a reference `V-…` is stored |
 | ✍️ **What you say** | *"remember that…"*, *"my e-mail is…"*, *"always / never / don't touch…"*, *"reply in Serbian"* — kept the moment you say it, no LLM needed (rules stay proposals until you confirm) |
+| ⏰ **Reminders by situation** | *"when we get to billing, remind me of the VAT"* — silent until that work comes, then Claude tells you, once |
 
 Claude reaches it through thirteen MCP tools — `men_resume`, `men_recall`, `men_read`, `men_remember`, `men_checkpoint`,
 `men_changes`, `men_entity`, `men_profile`, `men_timeline`, `men_forget_request`, `men_vault_find`, `men_vault_get`,
@@ -205,6 +206,11 @@ flowchart TB
   records (230k at 2,900); at most 300 questions a day (`judge_daily_limit`), off: `men feature judge off`.
 - **A slow disk does not silence it.** Lists of records and the state of the session are kept in `~/.config/men/near`, so the
   decisions arrive while the disk with the store does not answer; what happened is written down and added later.
+- **What ends, ends by itself.** *"This week I work from home"* is kept with its last day. After it the record is history: found by
+  a question about that time, no longer shown as true.
+- **It learns from what was used.** When a conversation is read, each record that had been shown gets a verdict: used, fitting or
+  beside the point. Only real use makes a record more important; one that was beside the point in three different conversations is
+  shown only when its subject is mentioned, until it is used again. Rules, preferences and constraints are never pushed back.
 - **It measures itself, if you want.** With `men impact --hold-back 15`, in a share of prompts MEN only notes what it would have added; *Impact* compares how the work
   went with and without. A memory after which work goes worse moves back; nothing is deleted.
 - **Trust model.** Everything is labelled with provenance. Rules only become binding when *you* confirm them —
@@ -289,7 +295,7 @@ profile · timeline · vault · settings · vectors · remote · server · ui` �
 ## Development
 
 ```sh
-cargo test --release                       # 118 tests: unit, acceptance, authority, scenarios, memory, hub, UI
+cargo test --release                       # 122 tests: unit, acceptance, authority, scenarios, memory, hub, UI
 men eval run tests/eval/dataset-v3.json    # retrieval quality on 193 labelled questions
 men eval capture tests/eval/capture-v1.json --llm   # what MEN keeps from a conversation by itself
 men bench hooks <store> <repo>             # whole-hook latency, with and without search by meaning

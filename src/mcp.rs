@@ -52,7 +52,7 @@ pub fn tool_defs() -> Vec<Value> {
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["id"], "properties": {
                 "id": {"type": "string", "minLength": 1}, "max_bytes": {"type": "integer", "minimum": 256, "maximum": 200000}, "offset": {"type": "integer", "minimum": 0}}}}),
         json!({"name": "men_remember", "title": "MEN: remember",
-            "description": "Record a decision, constraint, failure cause, attempt, preference or proposed rule. Call when the user corrects a request, when a decision is made, or when a failure cause is established. Rules (kind=instruction) are only a PROPOSAL until the user confirms them. To update an existing record, pass key + expected_version.",
+            "description": "Record a decision, constraint, failure cause, attempt, preference or proposed rule. Call when the user corrects a request, when a decision is made, or when a failure cause is established. Rules (kind=instruction) are only a PROPOSAL until the user confirms them. kind=reminder: the user wants to be told something when a situation comes (\"next time we work on billing, remind me of the VAT\"); text = \"When <situation>: <what>\". To update an existing record, pass key + expected_version.",
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["kind", "text"], "properties": {
                 "kind": {"type": "string", "enum": knowledge::writable_kinds()},
                 "text": {"type": "string", "minLength": 1, "description": "short claim (title)"},
@@ -63,7 +63,7 @@ pub fn tool_defs() -> Vec<Value> {
                 "sources": {"type": "array", "items": {"type": "string"}, "description": "evidence IDs (E-… events, memories)"},
                 "affects": {"type": "array", "items": {"type": "string"}, "description": "symbols/paths it applies to"},
                 "revalidate_paths": {"type": "array", "items": {"type": "string"}, "description": "if these files change, the claim must be re-verified"},
-                "expires": {"type": "string", "description": "expiry (ISO or '14d')"},
+                "expires": {"type": "string", "description": "last day it holds (YYYY-MM-DD) or '14d', for what ends by itself: a temporary state, a meeting, a deadline"},
                 "key": {"type": "string"}, "expected_version": {"type": "integer"}, "idem_key": {"type": "string"}}}}),
         json!({"name": "men_checkpoint", "title": "MEN: checkpoint",
             "description": "Durable checkpoint tied to a real snapshot: done, tried, open, next verifiable step and evidence. Call when pausing significant work.",
@@ -334,7 +334,7 @@ pub fn call_tool(name: &str, args: &Value, ctx: &ToolCtx) -> Result<Value> {
                 Some(w) => {
                     let l = w.trim().to_lowercase();
                     let fut = l.strip_suffix('d').and_then(|n| n.parse::<i64>().ok()).map(|n| now_ms() + n * 86_400_000);
-                    Some(fut.or_else(|| crate::util::parse_iso(&w)).ok_or_else(|| anyhow!("INVALID_ARGUMENT: expires"))?)
+                    Some(fut.or_else(|| (l.len() == 10).then(|| crate::util::day_end(&l)).flatten()).or_else(|| crate::util::parse_iso(&w)).ok_or_else(|| anyhow!("INVALID_ARGUMENT: expires"))?)
                 }
                 None => None,
             };
