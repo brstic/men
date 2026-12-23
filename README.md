@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>Claude wakes up every session with amnesia. MEN does the heavy lifting.</b><br>
-  Every decision and the reason behind it. Every version of your code. Every person, server and secret.<br>
+  Every decision and the reason behind it. Every code change Claude made. Every person, server and site.<br>
   Carried from session to session, and dropped in front of Claude the moment it matters.<br>
   About to break a rule you set last month? <b>MEN steps in before the push.</b><br><br>
   <i>Your disk, not our cloud. No new habits. No “as I mentioned earlier”. Never skips memory day.</i> 💪
@@ -24,7 +24,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/Rust-single%20binary-dea584?style=flat-square&logo=rust&logoColor=white">
   <img alt="SQLite" src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-0f80cc?style=flat-square&logo=sqlite&logoColor=white">
   <img alt="MCP" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7c5cff?style=flat-square">
-  <img alt="Offline" src="https://img.shields.io/badge/works-offline-34c759?style=flat-square">
+  <img alt="Search works offline" src="https://img.shields.io/badge/search-offline-34c759?style=flat-square">
   <img alt="Tests" src="https://img.shields.io/badge/tests-122%20passing-34c759?style=flat-square">
   <img alt="Recall" src="https://img.shields.io/badge/recall%405%20unseen%20questions-90%25-34c759?style=flat-square">
 </p>

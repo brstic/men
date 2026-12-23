@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" width="1280" height="520" role="img" aria-label="MEN — long-term memory for Claude Code">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" width="1280" height="520" role="img" aria-label="MEN: Claude forgets. MEN doesn't.">
 <defs>
 <radialGradient id="bg" cx="72%" cy="45%" r="80%"><stop offset="0" stop-color="#1d1638"/><stop offset=".55" stop-color="#0d0b18"/><stop offset="1" stop-color="#07070b"/></radialGradient>
 <radialGradient id="glow" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#8b7bff" stop-opacity=".55"/><stop offset="1" stop-color="#8b7bff" stop-opacity="0"/></radialGradient>
@@ -11,7 +11,7 @@
 .n{animation:pulse 3.2s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:.55}50%{opacity:1}}
 </style></defs>
-<rect width="1280" height="520" fill="url(#bg)"/>
+<rect width="1280" height="520" rx="28" fill="url(#bg)"/>
 <circle cx="930" cy="260" r="250" fill="url(#glow)" opacity=".55"/>
 <line class="e" x1="877.9" y1="326.0" x2="886.8" y2="326.8"/>
 <line class="e" x1="877.9" y1="326.0" x2="873.4" y2="305.2"/>
@@ -254,5 +254,5 @@
 <text x="92" y="312" font-size="21" fill="#a1a1aa">Jacked long-term memory for Claude Code.</text>
 <text x="92" y="342" font-size="21" fill="#a1a1aa">One binary. Your machine. Never skips memory day.</text>
 <rect x="92" y="380" width="250" height="44" rx="22" fill="url(#pill)"/>
-<text x="217" y="408" font-size="17" font-weight="600" fill="#fff" text-anchor="middle">men integrate claude</text>
+<text x="217" y="408" font-size="17" font-weight="600" fill="#fff" text-anchor="middle">men setup</text>
 </g></svg>
